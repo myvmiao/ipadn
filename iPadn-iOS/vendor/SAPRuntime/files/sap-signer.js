@@ -133,6 +133,14 @@
       if (typeof root.Go !== "function") await timed("runtime.go.script", () => loadScript(wasmExecURL));
       if (typeof root.Go !== "function") throw new Error("Go WASM runtime is unavailable");
 
+      const allowStreaming = (() => {
+        const ua = typeof navigator !== "undefined" ? (navigator.userAgent || "") : "";
+        const match = ua.match(/OS (\d+)[_.](\d+)/);
+        if (!match) return true;
+        // Safari 15.0-15.x streaming WASM compilation is unreliable; use the
+        // byte-buffer path that the iOS 15 port already validated.
+        return Number(match[1]) >= 16;
+      })();
       const go = new root.Go();
       const compiled = await timed("runtime.sap.instantiate", async () => {
         const response = await fetch(wasmURL, { cache: "no-store" });
@@ -140,15 +148,13 @@
         const contentType = response.headers && typeof response.headers.get === "function"
           ? (response.headers.get("content-type") || "").toLowerCase()
           : "";
-        if (typeof WebAssembly.instantiateStreaming === "function" && response.body && contentType.includes("application/wasm")) {
+        if (allowStreaming && typeof WebAssembly.instantiateStreaming === "function" && response.body && contentType.includes("application/wasm")) {
           try {
             return await WebAssembly.instantiateStreaming(response, go.importObject);
           } catch (_) {
-            if (response.bodyUsed) {
-              const fallback = await fetch(wasmURL, { cache: "no-store" });
-              if (!fallback.ok) throw new Error("load SAP WASM failed: " + fallback.status);
-              return await WebAssembly.instantiate(await fallback.arrayBuffer(), go.importObject);
-            }
+            const fallback = await fetch(wasmURL, { cache: "no-store" });
+            if (!fallback.ok) throw new Error("load SAP WASM failed: " + fallback.status);
+            return await WebAssembly.instantiate(await fallback.arrayBuffer(), go.importObject);
           }
         }
         const bytes = await response.arrayBuffer();
