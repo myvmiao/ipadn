@@ -31,7 +31,7 @@ jobs:
       - name: Apply 2.5.6 overlay
         run: |
           test -f ipadn-ios15-256-overlay.tar.gz || { echo 'ipadn-ios15-256-overlay.tar.gz not found in the repository root'; exit 1; }
-          echo "e77464d6da8d8327609756efae36027f6875a303f7001b78e625727019f21fef  ipadn-ios15-256-overlay.tar.gz" | shasum -a 256 -c -
+          echo "fe4671590e38416f532d2cdac18a5c3a74fcc5e2946a8430857e0addd24ca7be  ipadn-ios15-256-overlay.tar.gz" | shasum -a 256 -c -
           tar -xzf ipadn-ios15-256-overlay.tar.gz
           rm -f ipadn-ios15-256-overlay.tar.gz
           rm -f HANDOVER.md iPadn-iOS/iPadnLiveActivity/ShortcutsWidget.swift
