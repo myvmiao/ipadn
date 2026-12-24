@@ -231,7 +231,7 @@ enum InAppPriceService {
         switch await fetchPage(appID: appID, country: country, language: language) {
         case .failure(let reason): return .failure(reason)
         case .success(let html):
-            let currency = Locale(identifier: "en_\(country.uppercased())").currency?.identifier
+            let currency = Locale(identifier: "en_\(country.uppercased())").compatCurrencyCode
             guard let items = items(fromPage: html, currency: currency) else { return .failure(.notJSON) }
             return .success(items)
         }
@@ -570,7 +570,7 @@ enum ReleaseNotesService {
             }
             var summary = PageSummary(notes: [:], inAppPrices: [])
             if case .success(let html) = await InAppPriceService.fetchPage(appID: appID, country: country, language: language) {
-                let currency = Locale(identifier: "en_\(country.uppercased())").currency?.identifier
+                let currency = Locale(identifier: "en_\(country.uppercased())").compatCurrencyCode
                 // The page's data runs to megabytes: parse both release notes and IAP off the main thread.
                 summary = await Task.detached(priority: .utility) {
                     let parsedNotes = parse(html)

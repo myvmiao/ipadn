@@ -5010,22 +5010,43 @@ final class ToolStore: ObservableObject {
             DiagnosticRedactor.sanitize(raw, secrets: secrets)
         }
         let installLog = InstallLog.shared.text.isEmpty ? "(empty)" : cleanBlock(InstallLog.shared.text)
-        return [
-            "iPadn " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""), "Platform: \(settings.store.platform.title)", "Region: \(settings.store.country)",
-            "Jobs: \(downloads.jobs.count)", "Concurrent limit: \(settings.maxConcurrentDownloads)",
-            "Version sources: \(settings.versionSources.filter(\.enabled).count)",
-            "Task states: " + downloads.jobs.map { "\($0.id.uuidString.prefix(8)): \($0.status.rawValue)" }.joined(separator: ", "),
-            "Installation: " + (settings.nativeInstallation ? "native" : settings.automaticInstallation ? "one-tap" : settings.localInstallation ? "local certificate" : "proxy"),
-            "Native installer: " + (NativeInstaller.isAvailable ? "linked" : "not linked") + ", pairing file: " + (NativeInstaller.hasPairingFile ? "yes" : "no"),
-            "Runs inside LiveContainer: " + (InstallLog.insideLiveContainer ? "yes" : "no"),
-            "Proxy or VPN on: " + (LocalHostRecord.proxyOrVPNActive ? "yes" : "no"),
-            "iOS " + UIDevice.current.systemVersion,
-            "Last login (metadata only):", cleanBlock(apple.loginDiagnostic),
-            "Last update check (metadata only):", cleanBlock(appUpdateDiagnostic),
-            "Recent request failures (metadata only):", cleanBlock(RequestFailureLog.text),
-            "Installation server log:", installLog,
-            "Contains no credentials, cookies, Apple account names or download URLs."
-        ].joined(separator: "\n")
+        var lines: [String] = []
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        lines.append("iPadn " + version)
+        lines.append("Platform: \(settings.store.platform.title)")
+        lines.append("Region: \(settings.store.country)")
+        lines.append("Jobs: \(downloads.jobs.count)")
+        lines.append("Concurrent limit: \(settings.maxConcurrentDownloads)")
+        lines.append("Version sources: \(settings.versionSources.filter(\.enabled).count)")
+        let taskStates = downloads.jobs.map { "\($0.id.uuidString.prefix(8)): \($0.status.rawValue)" }.joined(separator: ", ")
+        lines.append("Task states: " + taskStates)
+        let installation: String
+        if settings.nativeInstallation {
+            installation = "native"
+        } else if settings.automaticInstallation {
+            installation = "one-tap"
+        } else if settings.localInstallation {
+            installation = "local certificate"
+        } else {
+            installation = "proxy"
+        }
+        lines.append("Installation: " + installation)
+        let nativeInstaller = "Native installer: " + (NativeInstaller.isAvailable ? "linked" : "not linked")
+            + ", pairing file: " + (NativeInstaller.hasPairingFile ? "yes" : "no")
+        lines.append(nativeInstaller)
+        lines.append("Runs inside LiveContainer: " + (InstallLog.insideLiveContainer ? "yes" : "no"))
+        lines.append("Proxy or VPN on: " + (LocalHostRecord.proxyOrVPNActive ? "yes" : "no"))
+        lines.append("iOS " + UIDevice.current.systemVersion)
+        lines.append("Last login (metadata only):")
+        lines.append(cleanBlock(apple.loginDiagnostic))
+        lines.append("Last update check (metadata only):")
+        lines.append(cleanBlock(appUpdateDiagnostic))
+        lines.append("Recent request failures (metadata only):")
+        lines.append(cleanBlock(RequestFailureLog.text))
+        lines.append("Installation server log:")
+        lines.append(installLog)
+        lines.append("Contains no credentials, cookies, Apple account names or download URLs.")
+        return lines.joined(separator: "\n")
     }
 }
 

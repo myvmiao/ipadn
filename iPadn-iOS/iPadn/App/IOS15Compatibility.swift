@@ -604,3 +604,44 @@ struct CompatMenuChip: View {
         }
     }
 }
+
+// MARK: - Additional iOS 16 modifiers
+
+extension View {
+    /// `contextMenu(menuItems:preview:)` for iOS 15+; iOS 15 shows the menu without the custom preview.
+    @ViewBuilder
+    func compatContextMenu<Menu: View, Preview: View>(
+        @ViewBuilder menuItems: () -> Menu,
+        @ViewBuilder preview: () -> Preview
+    ) -> some View {
+        if #available(iOS 16.0, *) {
+            contextMenu {
+                menuItems()
+            } preview: {
+                preview()
+            }
+        } else {
+            contextMenu {
+                menuItems()
+            }
+        }
+    }
+
+    /// `HorizontalAlignment.listRowSeparatorLeading` is iOS 16-only.
+    @ViewBuilder
+    func compatListRowSeparatorLeading() -> some View {
+        if #available(iOS 16.0, *) {
+            alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        } else {
+            self
+        }
+    }
+}
+
+extension UIApplication {
+    /// `openNotificationSettingsURLString` is iOS 16; older systems fall back to app settings.
+    static var compatOpenNotificationSettingsURLString: String {
+        if #available(iOS 16.0, *) { return openNotificationSettingsURLString }
+        return openSettingsURLString
+    }
+}

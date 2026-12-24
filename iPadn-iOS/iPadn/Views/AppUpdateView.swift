@@ -350,8 +350,8 @@ struct SponsorUpdateAuthSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                if isBound {
-                    ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .confirmationAction) {
+                    if isBound {
                         Button {
                             Task { await loadStatus() }
                         } label: {
@@ -422,7 +422,7 @@ struct SponsorUpdateAuthSheet: View {
                 .buttonStyle(.borderless)
                 .font(.subheadline.weight(.medium))
             }
-            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+            .compatListRowSeparatorLeading()
             Button {
                 Task { await submitBind() }
             } label: {

@@ -203,7 +203,7 @@ struct SettingsView: View {
             }
             Section {
                 Button {
-                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                    if let url = URL(string: UIApplication.compatOpenNotificationSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
                 } label: {

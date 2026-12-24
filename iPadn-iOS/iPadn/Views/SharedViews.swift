@@ -1455,6 +1455,12 @@ private struct AccountRouteDestination: View {
                 WiFiTransferView()
             case .testFlight:
                 TestFlightRouteDestination()
+            case .testFlightAccount:
+                TestFlightAccountRouteDestination()
+            case .testFlightDiagnostics:
+                TestFlightDiagnosticsRouteDestination()
+            case .testFlightInvites:
+                TestFlightInvitesRouteDestination()
             case .settings(let page):
                 SettingsView(page: page)
             case .searchRegions:
@@ -1471,6 +1477,8 @@ private struct AccountRouteDestination: View {
                 AppUpdateRouteDestination()
             case .support:
                 SupportView()
+            case .feedback:
+                FeedbackView()
             }
         }
         .onAppear { store.accountNav.notePresented(route) }

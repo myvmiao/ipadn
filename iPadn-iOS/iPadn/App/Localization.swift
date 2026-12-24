@@ -68,4 +68,10 @@ extension Locale {
     var compatScriptCode: String? {
         (self as NSLocale).scriptCode
     }
+
+    /// `Locale.currency` is iOS 16; NSLocale exposes the same code earlier.
+    var compatCurrencyCode: String? {
+        if #available(iOS 16.0, *) { return currency?.identifier }
+        return (self as NSLocale).currencyCode
+    }
 }

@@ -70,8 +70,8 @@ struct DecryptDetailView: View {
         .navigationTitle("解密详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let record {
-                ToolbarItem(placement: .compatibleTopBarTrailing) {
+            ToolbarItem(placement: .compatibleTopBarTrailing) {
+                if let record {
                     Menu {
                         if let source = ui.source(for: record, manager: manager), !live {
                             Button("重新解密", systemImage: "arrow.clockwise") {

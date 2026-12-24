@@ -134,8 +134,8 @@ struct PackageSourceDetailView: View {
         .navigationTitle("原始 IPA")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if fileAvailable, let resolvedURL {
-                ToolbarItem(placement: .compatibleTopBarTrailing) {
+            ToolbarItem(placement: .compatibleTopBarTrailing) {
+                if fileAvailable, let resolvedURL {
                     Menu {
                         Button("重新检查", systemImage: "arrow.clockwise") {
                             Task { await ui.detect(resolvedURL, force: true) }

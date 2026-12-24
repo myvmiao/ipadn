@@ -1343,8 +1343,8 @@ struct TFSourceBrowseView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索应用、分类或邀请码")
         .toolbar {
-            if hasStatusHints {
-                ToolbarItem(placement: .compatibleTopBarTrailing) {
+            ToolbarItem(placement: .compatibleTopBarTrailing) {
+                if hasStatusHints {
                     Button {
                         UX.feedback()
                         onlyPossiblyOpen.toggle()

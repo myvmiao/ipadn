@@ -228,6 +228,7 @@ struct FollowAppIntent: AppIntent {
     }
 }
 
+@available(iOS 16.0, *)
 enum BuiltInLoopbackOperation: String, AppEnum {
     case turnOn
     case turnOff
@@ -241,6 +242,7 @@ enum BuiltInLoopbackOperation: String, AppEnum {
     ]
 }
 
+@available(iOS 16.0, *)
 struct SetBuiltInLoopbackIntent: AppIntent {
     static var title: LocalizedStringResource = "设定内置回环"
     static var description = IntentDescription("开启、关闭或切换 iPadn 内置 10.7.0.1 本机回环。可在快捷指令中先开启内置回环、再关闭「蜂窝数据」，实现无 Wi-Fi 一键原生安装准备与恢复。")

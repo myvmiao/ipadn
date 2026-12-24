@@ -193,7 +193,7 @@ private struct AccountsListContent: View {
                         MicroHintStore.shared.complete(.accountsRowGestures)
                         deleting = account
                     }
-                    .contextMenu {
+                    .compatContextMenu {
                         accountCustomizationMenu(for: account)
                     } preview: {
                         AccountContextPreview(account: account, nameOrder: nameOrder, privacyMode: privacyMode, isActive: true)
@@ -503,7 +503,7 @@ private struct AccountsListContent: View {
                       grouping: isFirst ? .first : .middle,
                       // Text starts after the 20pt margin, 36pt avatar and 12pt gap.
                       separatorInset: 68, title: "移除") { deleting = account }
-        .contextMenu {
+        .compatContextMenu {
             accountCustomizationMenu(for: account)
         } preview: {
             AccountContextPreview(account: account, nameOrder: nameOrder, privacyMode: privacyMode, isActive: isActive)
@@ -1436,14 +1436,17 @@ private struct GiftCardRedeemSheet: View {
                             .buttonStyle(.borderless)
                             .accessibilityLabel("清除")
                         } else if !submitting {
-                            PasteButton(payloadType: String.self) { items in
+                            Button {
                                 UX.tapLight()
-                                if let pasted = items.first {
+                                if let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !pasted.isEmpty {
                                     codeInput = AppleService.normalizeGiftCardCode(pasted)
                                     errorMessage = nil
                                 }
+                            } label: {
+                                Text("粘贴")
                             }
-                            .labelStyle(.titleOnly)
+                            .buttonStyle(.borderless)
                             .buttonBorderShape(.capsule)
                             .controlSize(.small)
                             .tint(UX.tint)
