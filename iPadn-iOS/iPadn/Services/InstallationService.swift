@@ -15,7 +15,11 @@ final class InstallationService: ObservableObject {
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     func stopHosting() {
-        hosted = []; profileFiles = nil; isHosting = false
+        let servers = hosted + (profileFiles.map { [$0] } ?? []) + [files]
+        hosted = []; profileFiles = nil; installServer = nil; isHosting = false
+        for server in servers {
+            Task { await server.reset() }
+        }
         if backgroundTask != .invalid { UIApplication.shared.endBackgroundTask(backgroundTask); backgroundTask = .invalid }
     }
     private func keepHosting(_ server: LoopbackServer) {
@@ -53,6 +57,16 @@ final class InstallationService: ObservableObject {
         let url = try ManifestBuilder.externalInstallURL(app: job.app, packageURL: packageURL)
         keepHosting(server)
         return url
+    }
+
+    /// Serves a local IPA on `127.0.0.1` (protected by a random capability token)
+    /// for direct handoff to an installed sideloading tool such as Feather or SideStore.
+    func handoffPackageURL(file: URL) async throws -> URL {
+        let server = LoopbackServer()
+        try await server.start()
+        let packageURL = try server.register(file)
+        keepHosting(server)
+        return packageURL
     }
 
     func localInstallURL(job: DownloadJob, file: URL, host: String, icon: URL? = nil) async throws -> URL {
@@ -160,6 +174,7 @@ final class InstallationService: ObservableObject {
         try await files.start()
         _ = try files.register(file)
         installServer = files
+        isHosting = true
         keepServingInBackground()
         return url
     }
@@ -167,6 +182,7 @@ final class InstallationService: ObservableObject {
     func localURL(file: URL) async throws -> URL {
         try await files.start()
         let url = try files.register(file)
+        isHosting = true
         keepServingInBackground()
         return url
     }
@@ -199,10 +215,16 @@ enum ManifestBuilder {
         }
         private let lock = NSLock()
         private var entries: [Key: Entry] = [:]
-        private var inFlight: [Key: Task<String?, Never>] = [:]
+        private var inFlight: [Key: (id: UUID, task: Task<String?, Never>)] = [:]
+        private var pathMonitor: NWPathMonitor?
         private let ttl: TimeInterval
 
         init(ttl: TimeInterval = 30) { self.ttl = ttl }
+
+        func attachPathMonitor(_ monitor: NWPathMonitor) {
+            lock.lock(); defer { lock.unlock() }
+            pathMonitor = monitor
+        }
 
         func freshHost(for key: Key, now: Date = Date()) -> String? {
             lock.lock(); defer { lock.unlock() }
@@ -225,12 +247,32 @@ enum ManifestBuilder {
 
         func existingTask(for key: Key) -> Task<String?, Never>? {
             lock.lock(); defer { lock.unlock() }
-            return inFlight[key]
+            return inFlight[key]?.task
         }
 
         func setTask(_ task: Task<String?, Never>?, for key: Key) {
             lock.lock(); defer { lock.unlock() }
-            inFlight[key] = task
+            if let task {
+                inFlight[key] = (UUID(), task)
+            } else {
+                inFlight.removeValue(forKey: key)
+            }
+        }
+
+        func getOrCreateTask(for key: Key, create: (UUID) -> Task<String?, Never>) -> Task<String?, Never> {
+            lock.lock(); defer { lock.unlock() }
+            if let existing = inFlight[key] { return existing.task }
+            let id = UUID()
+            let created = create(id)
+            inFlight[key] = (id, created)
+            return created
+        }
+
+        func clearTask(id: UUID, for key: Key) {
+            lock.lock(); defer { lock.unlock() }
+            if inFlight[key]?.id == id {
+                inFlight.removeValue(forKey: key)
+            }
         }
     }
 
@@ -242,6 +284,7 @@ enum ManifestBuilder {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { _ in cache.invalidate() }
         monitor.start(queue: DispatchQueue(label: "app.local.iPadn.loopback-path-monitor"))
+        cache.attachPathMonitor(monitor)
         return cache
     }()
 
@@ -261,16 +304,14 @@ enum ManifestBuilder {
         if let cached = loopbackHostCache.freshHost(for: key) {
             return cached
         }
-        if let running = loopbackHostCache.existingTask(for: key) {
-            return await running.value
+        let task = loopbackHostCache.getOrCreateTask(for: key) { taskID in
+            Task<String?, Never> {
+                defer { loopbackHostCache.clearTask(id: taskID, for: key) }
+                let resolved = await probeFirstLoopbackHost(hosts, timeout: timeout)
+                loopbackHostCache.store(resolved, for: key)
+                return resolved
+            }
         }
-        let task = Task<String?, Never> {
-            defer { loopbackHostCache.setTask(nil, for: key) }
-            let resolved = await probeFirstLoopbackHost(hosts, timeout: timeout)
-            loopbackHostCache.store(resolved, for: key)
-            return resolved
-        }
-        loopbackHostCache.setTask(task, for: key)
         return await task.value
     }
 
@@ -392,7 +433,7 @@ enum ManifestBuilder {
         return """
         <!doctype html><html lang="\(language)"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <meta http-equiv="refresh" content="0;url=\(link)"><title>\(escape(AppText.text("安装 \(title)")))</title>
+        <meta http-equiv="refresh" content="0;url=\(link)"><title>\(escape(AppText.text("安装 \(name)")))</title>
         <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,system-ui;background:#f2f2f7;color:#000}
         main{text-align:center;padding:24px;max-width:420px}p{color:#6e6e73;line-height:1.5}
         a{display:inline-block;margin-top:12px;padding:12px 40px;border-radius:999px;background:#007aff;color:#fff;font-weight:600;text-decoration:none}

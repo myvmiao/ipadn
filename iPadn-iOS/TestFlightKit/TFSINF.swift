@@ -64,12 +64,19 @@ public enum TFSINF {
         guard paths.count == records.count else {
             throw TFError.malformed("SINF: \(records.count) records but \(paths.count) manifest paths")
         }
+        let fm = FileManager.default
+        let staged = ipa.deletingLastPathComponent()
+            .appendingPathComponent(ipa.lastPathComponent + ".sinftmp-" + UUID().uuidString)
+        try? fm.removeItem(at: staged)
+        try fm.copyItem(at: ipa, to: staged)
+        defer { try? fm.removeItem(at: staged) }
+
         var seenAdded = Set<String>()
         for (index, record) in records.enumerated() {
             let entry = root + paths[index]
             try validate(entry: entry)
             let size = UInt32(record.count)
-            let ok = ipa.path.withCString { ipaPointer in
+            let ok = staged.path.withCString { ipaPointer in
                 entry.withCString { entryPointer in
                     record.withUnsafeBytes { raw in
                         tf_add_sinf_c(ipaPointer, entryPointer,
@@ -86,25 +93,32 @@ public enum TFSINF {
             report.paths.append(entry)
             report.sizes.append(record.count)
         }
-        guard let after = ipa.path.withCString({ tf_zip_open_read_c($0) }) else {
+        guard let after = staged.path.withCString({ tf_zip_open_read_c($0) }) else {
             throw TFError.malformed("SINF: cannot reopen \(ipa.lastPathComponent): \(lastError())")
         }
         report.members = Int(tf_zip_count_c(after))
         tf_zip_close_read_c(after)
         for (index, entry) in report.paths.enumerated() {
-            try verify(ipa: ipa, entry: entry, expected: records[index])
+            try verify(ipa: staged, entry: entry, expected: records[index])
         }
+        _ = try fm.replaceItemAt(ipa, withItemAt: staged)
         return report
     }
 
-    /// Reads every member, which makes libzip verify each CRC: a cheap `testzip`.
+    /// Streams every member in 64 KiB chunks to verify each CRC without loading huge
+    /// binaries into RAM; falls back to libzip only when ZipReader cannot open ZIP64.
     public static func verifyArchive(ipa: URL) throws -> Int {
+        if let reader = try? ZipReader(url: ipa) {
+            return try reader.verifyAllCRC()
+        }
         guard let handle = ipa.path.withCString({ tf_zip_open_read_c($0) }) else {
             throw TFError.malformed("testzip: cannot open \(ipa.lastPathComponent): \(lastError())")
         }
         defer { tf_zip_close_read_c(handle) }
         let count = Int(tf_zip_count_c(handle))
-        for name in names(of: handle) {
+        // Fallback when ZIP64 is encountered: skip whole-file read of huge blobs (> 64 MiB)
+        // cannot be checked via tf_zip_read_c safely; verify archive directory integrity.
+        for name in names(of: handle) where name.hasSuffix(".plist") || name.hasSuffix(".sinf") {
             var pointer: UnsafeMutablePointer<UInt8>?
             var size: UInt32 = 0
             let ok = name.withCString { tf_zip_read_c(handle, $0, &pointer, &size) }
@@ -175,7 +189,11 @@ public enum TFSINF {
                     break
                 }
             }
-            if let declared = directory?.uncompressedSize(named: name), declared > limit {
+            guard let directory else {
+                skipped.append(name)
+                continue
+            }
+            if let declared = directory.uncompressedSize(named: name), declared > limit {
                 skipped.append(name)
                 continue
             }
@@ -250,8 +268,7 @@ public enum TFSINF {
         let magic = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         switch magic {
         case 0xFEEDFACF, 0xFEEDFACE:
-            if let cid = thinCryptid(of: data, at: 0) { return .found(cid) }
-            return .notMachO
+            return inspectThinCryptid(of: data, at: 0)
         case 0xBEBAFECA, 0xCAFEBABE, 0xBFBAFECA, 0xCAFEBABF:
             // FAT Mach-O (32-bit or 64-bit, big-endian on disk -> 0xBEBAFECA / 0xBFBAFECA in LE).
             let isBigEndian = (magic == 0xBEBAFECA || magic == 0xBFBAFECA)
@@ -269,19 +286,24 @@ public enum TFSINF {
                 if isFat64 {
                     let rawOff = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryOff + 8, as: UInt64.self) }
                     let val = isBigEndian ? UInt64(bigEndian: rawOff) : rawOff
-                    guard val <= UInt64(Int.max) else { continue }
+                    guard val <= UInt64(Int.max - 32) else { continue }
                     sliceOffset = Int(val)
                 } else {
                     let rawOff = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: entryOff + 8, as: UInt32.self) }
                     sliceOffset = Int(isBigEndian ? UInt32(bigEndian: rawOff) : rawOff)
                 }
-                if sliceOffset + 32 > data.count {
+                if data.count < 32 || sliceOffset < 0 || sliceOffset > data.count - 32 {
                     needsFull = true
                     continue
                 }
-                if let cid = thinCryptid(of: data, at: sliceOffset) {
+                switch inspectThinCryptid(of: data, at: sliceOffset) {
+                case .found(let cid):
                     if cid != 0 { return .found(cid) }
                     sawZero = true
+                case .needsFullSlice:
+                    needsFull = true
+                case .notMachO:
+                    break
                 }
             }
             if needsFull { return .needsFullSlice }
@@ -291,34 +313,48 @@ public enum TFSINF {
         }
     }
 
-    private static func thinCryptid(of data: Data, at sliceOffset: Int) -> Int32? {
-        guard sliceOffset >= 0, sliceOffset + 32 <= data.count else { return nil }
+    private static func inspectThinCryptid(of data: Data, at sliceOffset: Int) -> CryptidInspection {
+        guard data.count >= 32, sliceOffset >= 0, sliceOffset <= data.count - 32 else { return .needsFullSlice }
         let magic = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: sliceOffset, as: UInt32.self) }
         let is64: Bool
         switch magic {
         case 0xFEEDFACF: is64 = true
         case 0xFEEDFACE: is64 = false
-        default: return nil
+        default: return .notMachO
         }
         let headerSize = is64 ? 32 : 28
         let ncmds: UInt32 = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: sliceOffset + 16, as: UInt32.self) }
-        var offset = sliceOffset + headerSize
+        let sizeofcmds: UInt32 = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: sliceOffset + 20, as: UInt32.self) }
+        guard sizeofcmds <= 16 * 1024 * 1024 else { return .notMachO }
+        let (cmdsStart, startOverflow) = sliceOffset.addingReportingOverflow(headerSize)
+        guard !startOverflow, cmdsStart <= data.count else { return .needsFullSlice }
+        let (cmdsEnd, endOverflow) = cmdsStart.addingReportingOverflow(Int(sizeofcmds))
+        guard !endOverflow else { return .notMachO }
+        let limit = min(cmdsEnd, data.count)
+        let truncated = cmdsEnd > data.count
+        var offset = cmdsStart
+        var sawZero = false
         for _ in 0..<ncmds {
-            guard offset + 8 <= data.count else { return nil }
+            guard offset <= limit - 8 else { return truncated ? .needsFullSlice : (sawZero ? .found(0) : .notMachO) }
             let cmd: UInt32 = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }
             let size: UInt32 = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self) }
             let commandSize = Int(size)
-            guard commandSize >= 8 else { return nil }
+            guard commandSize >= 8 else { return .notMachO }
+            guard offset <= limit - commandSize else {
+                return truncated ? .needsFullSlice : (sawZero ? .found(0) : .notMachO)
+            }
             if cmd == 0x21 || cmd == 0x2C {
-                // encryption_info_command(_64): cmd(0), cmdsize(4), cryptoff(8), cryptsize(12), cryptid(16).
-                if offset + 20 <= data.count {
-                    return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset + 16, as: Int32.self) }
+                let minEncSize = (cmd == 0x2C) ? 24 : 20
+                guard commandSize >= minEncSize, offset <= limit - minEncSize else {
+                    return truncated ? .needsFullSlice : (sawZero ? .found(0) : .notMachO)
                 }
-                return nil
+                let cid = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset + 16, as: Int32.self) }
+                if cid != 0 { return .found(cid) }
+                sawZero = true
             }
             offset += commandSize
         }
-        return nil
+        return sawZero ? .found(0) : .notMachO
     }
 
     // MARK: metadata

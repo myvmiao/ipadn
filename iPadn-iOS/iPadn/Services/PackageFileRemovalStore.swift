@@ -132,6 +132,11 @@ final class PackageFileRemovalStore: ObservableObject {
 
         let fm = FileManager.default
         var restoredAny = false
+        defer {
+            if restoredAny {
+                onChanged()
+            }
+        }
         for token in unique.reversed() {
             guard let entry = pendingRemovals.removeValue(forKey: token) else { continue }
             entry.timer?.cancel()
@@ -183,17 +188,21 @@ final class PackageFileRemovalStore: ObservableObject {
             }
             restoredAny = true
         }
-
-        if restoredAny {
-            onChanged()
-        }
     }
 
     func sweepOrphanedRemovals() {
         let activeNames = Set(pendingRemovals.values.map { $0.stagedURL.lastPathComponent })
         let support = supportDirectory
+        let existing = (try? FileManager.default.contentsOfDirectory(at: support, includingPropertiesForKeys: nil)) ?? []
+        let candidates = existing.filter {
+            $0.lastPathComponent.hasPrefix(Self.stagingPrefix) && !activeNames.contains($0.lastPathComponent)
+        }
+        guard !candidates.isEmpty else { return }
         Task.detached(priority: .utility) {
-            Self.sweepOrphanedRemovalsSync(in: support, activeNames: activeNames)
+            let fm = FileManager()
+            for url in candidates {
+                try? fm.removeItem(at: url)
+            }
         }
     }
 

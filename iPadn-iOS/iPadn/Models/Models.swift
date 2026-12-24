@@ -1,4 +1,29 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+func isCancellation(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    if (error as? URLError)?.code == .cancelled { return true }
+    let ns = error as NSError
+    return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+}
+
+#if canImport(UIKit)
+@MainActor
+enum IdleTimerCoordinator {
+    private static var tokens = Set<String>()
+    static func acquire(token: String) {
+        tokens.insert(token)
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+    static func release(token: String) {
+        tokens.remove(token)
+        UIApplication.shared.isIdleTimerDisabled = !tokens.isEmpty
+    }
+}
+#endif
 
 enum ToolError: LocalizedError {
     case message(String)
@@ -23,6 +48,7 @@ struct HTTPStatusError: LocalizedError {
         case 404: return AppText.text("找不到相关内容")
         // Apple refuses requests whose sign-in it no longer accepts.
         case 401: return AppText.text("Apple 拒绝了这次请求（\(code)），登录可能已失效，请到「账号」中重新登录后再试。")
+        case 502, 503, 504: return AppText.text("Apple 服务器或代理节点暂时无响应（\(code)），请切换代理节点、关闭 VPN/代理直连，或稍后重试。")
         default: return AppText.text("网络请求失败（\(code)），请稍后重试")
         }
     }
@@ -30,7 +56,7 @@ struct HTTPStatusError: LocalizedError {
 
 enum AppErrorMessage {
     static func forSearch(_ error: Error) -> String {
-        if error is CancellationError { return "" }
+        if isCancellation(error) { return "" }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             return AppText.text("网络连接暂时不可用，请检查网络后重试。")
@@ -68,7 +94,9 @@ enum AppPlatform: String, Codable, CaseIterable, Identifiable {
         case .iOS: return "iphone"
         case .iPadOS: return "ipad"
         case .tvOS: return "appletv"
-        case .macOS: return "macbook"
+        case .macOS:
+            if #available(iOS 17, *) { return "macbook" }
+            return "laptopcomputer"
         }
     }
     var supportsIPA: Bool { self != .macOS }
@@ -120,6 +148,8 @@ struct StoreApp: Codable, Identifiable, Hashable {
     var bundleVersion: String? = nil
     /// App Store public marketing version when tracked separately from `CFBundleShortVersionString`.
     var storeMarketingVersion: String? = nil
+    /// Latest version release notes from iTunes lookup (transient, optional).
+    var releaseNotes: String? = nil
     static let delistedPlaceholder = "未在公开商店找到"
     var isDelisted: Bool { delisted == true || category == Self.delistedPlaceholder }
     /// Category for display; never the legacy delisted placeholder.
@@ -143,6 +173,45 @@ struct VersionListUnavailableError: LocalizedError {
     }
 }
 
+enum AccountNameOrder: String, Codable, CaseIterable, Identifiable {
+    case givenFirst
+    case familyFirst
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .givenFirst: return AppText.text("名在前")
+        case .familyFirst: return AppText.text("姓在前")
+        }
+    }
+}
+
+enum AccountAvatarStyle: String, Codable, CaseIterable, Identifiable {
+    case initials
+    case regionCode
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .initials: return AppText.text("姓名首字")
+        case .regionCode: return AppText.text("商店地区（CN / US）")
+        }
+    }
+}
+
+enum IPadNavigationStyle: String, Codable, CaseIterable, Identifiable {
+    case topAndSidebar
+    case sidebarOnly
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .topAndSidebar: return AppText.text("顶部标签栏与侧栏")
+        case .sidebarOnly: return AppText.text("仅侧栏")
+        }
+    }
+}
+
 struct AppleAccount: Codable, Identifiable {
     var id: String
     var name: String
@@ -152,6 +221,115 @@ struct AppleAccount: Codable, Identifiable {
     var passwordToken: String
     var storeFront: String
     var fullStoreFront: String
+    var firstName: String? = nil
+    var lastName: String? = nil
+    var creditDisplay: String? = nil
+    var creditUpdatedAt: Date? = nil
+    var note: String? = nil
+
+    var trimmedNote: String? {
+        let trimmed = (note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Approximate visual width in Latin-character units (CJK/wide glyphs ≈ 1.85).
+    private static func menuVisualWidth(_ text: String) -> Double {
+        var total = 0.0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x2E80...0x9FFF).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xFF00...0xFFEF).contains(v)
+            {
+                total += 1.85
+            } else {
+                total += 1.0
+            }
+        }
+        return total
+    }
+
+    private static func truncateMenuText(_ text: String, maxWidth: Double) -> String {
+        guard menuVisualWidth(text) > maxWidth else { return text }
+        var out = ""
+        var width = 0.0
+        let limit = max(2.0, maxWidth - 1.0)
+        for ch in text {
+            let w = menuVisualWidth(String(ch))
+            if width + w > limit { break }
+            out.append(ch)
+            width += w
+        }
+        return out + "…"
+    }
+
+    /// Middle-truncates overly long emails so native `UIMenu` subtitles stay on one line
+    /// while preserving the `@domain` portion intact.
+    static func compactMenuEmail(_ email: String, maxLength: Int = 19) -> String {
+        guard email.count > maxLength else { return email }
+        if let at = email.lastIndex(of: "@") {
+            let local = email[..<at]
+            let domain = email[at...] // includes "@"
+            let localBudget = maxLength - domain.count - 1 // reserve 1 char for "…"
+            if localBudget >= 5, local.count > localBudget {
+                let tailCount = 2
+                let headCount = localBudget - tailCount
+                return "\(local.prefix(headCount))…\(local.suffix(tailCount))\(domain)"
+            }
+            if localBudget >= 2, local.count > localBudget {
+                return "\(local.prefix(localBudget))…\(domain)"
+            }
+        }
+        let head = max(3, (maxLength - 1) / 2)
+        let tail = max(3, maxLength - 1 - head)
+        return "\(email.prefix(head))…\(email.suffix(tail))"
+    }
+
+    /// Compact title + single-line subtitle + ISO region code for quick account-switcher menus.
+    /// Never overwrites the account's display name: keeps the name on line 1, and tucks any
+    /// custom note as a compact `[note]` tag alongside the domain-preserving email on the
+    /// smaller secondary subtitle line.
+    func switcherMenuDisplay(nameOrder: AccountNameOrder, privacyMode: Bool) -> (title: String, subtitle: String?, regionCode: String?) {
+        let regionCode = StoreService.country(forStorefront: storeFront)?.uppercased()
+        let rawEmail = PrivacyMask.email(id, enabled: privacyMode)
+        let rawName = displayName(order: nameOrder)
+        let hasDistinctName = !rawName.isEmpty && rawName.caseInsensitiveCompare(id) != .orderedSame
+
+        func composedSubtitle(includeEmail: Bool) -> String? {
+            let maxLineWidth = 20.0
+            var prefixes: [String] = []
+            if needsReauthentication {
+                prefixes.append(AppText.text("需重新登录"))
+            }
+            if let note = trimmedNote {
+                let noteBudget = includeEmail ? 10.5 : (needsReauthentication ? 12.0 : 18.0)
+                let shortNote = Self.truncateMenuText(note, maxWidth: noteBudget)
+                prefixes.append("[\(shortNote)]")
+            }
+            let prefixText = prefixes.joined(separator: " ")
+            if !includeEmail {
+                return prefixText.isEmpty ? nil : prefixText
+            }
+            if prefixText.isEmpty {
+                return Self.compactMenuEmail(rawEmail, maxLength: 19)
+            }
+            let remaining = Int(floor(maxLineWidth - Self.menuVisualWidth(prefixText) - 0.8))
+            let domainLength = rawEmail.lastIndex(of: "@").map { rawEmail[$0...].count } ?? 0
+            // Include the email beside the note only if it can stay readable with its domain intact.
+            if remaining >= max(9, domainLength + 3) {
+                let shortEmail = Self.compactMenuEmail(rawEmail, maxLength: remaining)
+                return "\(prefixText) \(shortEmail)"
+            }
+            return prefixText
+        }
+
+        if hasDistinctName {
+            let safeName = PrivacyMask.displayName(rawName, enabled: privacyMode)
+            return (safeName, composedSubtitle(includeEmail: true), regionCode)
+        }
+        return (Self.compactMenuEmail(rawEmail, maxLength: 19), composedSubtitle(includeEmail: false), regionCode)
+    }
 
     /// Authenticated store session: Apple sign-in issues both DSID and token.
     /// Imported profile placeholders leave credentials empty until signed in here.
@@ -164,6 +342,69 @@ struct AppleAccount: Codable, Identifiable {
 
     static func normalizedIdentifier(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Formats the account name according to the user's preferred given/family order,
+    /// without mutating stored `name` (which Apple API / iTunesMetadata serialization expects).
+    func formattedName(order: AccountNameOrder) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.caseInsensitiveCompare(id) != .orderedSame else { return trimmed }
+
+        let explicitFirst = firstName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let explicitLast = lastName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let given: String
+        let family: String
+        if !explicitFirst.isEmpty && !explicitLast.isEmpty {
+            given = explicitFirst
+            family = explicitLast
+        } else {
+            // Skip heuristic swapping on comma-formatted names (e.g. "Smith, John" or "John Smith, Jr.").
+            guard !trimmed.contains(",") else { return trimmed }
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard parts.count >= 2 else { return trimmed }
+            given = parts.dropLast().joined(separator: " ")
+            family = parts[parts.count - 1]
+        }
+
+        switch order {
+        case .givenFirst:
+            return (!explicitFirst.isEmpty && !explicitLast.isEmpty) ? "\(given) \(family)" : trimmed
+        case .familyFirst:
+            let noInnerSpace = !family.contains(where: \.isWhitespace) && !given.contains(where: \.isWhitespace)
+            let compact = noInnerSpace && Self.isPureEastAsianScript(family) && Self.isPureEastAsianScript(given)
+            return compact ? "\(family)\(given)" : "\(family) \(given)"
+        }
+    }
+
+    func displayName(order: AccountNameOrder) -> String {
+        let formatted = formattedName(order: order)
+        return formatted.isEmpty ? id : formatted
+    }
+
+    private static func isPureEastAsianScript(_ value: String) -> Bool {
+        var hasScalar = false
+        for scalar in value.unicodeScalars where !scalar.properties.isWhitespace {
+            hasScalar = true
+            switch scalar.value {
+            case 0x1100...0x11FF, // Hangul Jamo
+                 0x3005,          // Ideographic iteration mark (々)
+                 0x3040...0x30FF, // Hiragana & Katakana
+                 0x3130...0x318F, // Hangul Compatibility Jamo
+                 0x31F0...0x31FF, // Katakana Phonetic Extensions
+                 0x3400...0x4DBF, // CJK Extension A
+                 0x4E00...0x9FFF, // CJK Unified Ideographs
+                 0xAC00...0xD7AF, // Hangul Syllables
+                 0xF900...0xFAFF, // CJK Compatibility Ideographs
+                 0x20000...0x2A6DF, // CJK Extension B
+                 0x2A700...0x323AF, // CJK Extensions C–I
+                 0x2F800...0x2FA1F: // CJK Compatibility Ideographs Supplement
+                continue
+            default:
+                return false
+            }
+        }
+        return hasScalar
     }
 }
 
@@ -188,6 +429,18 @@ struct DownloadAsset: Codable {
         self.externalVersionIDs = externalVersionIDs
         self.platform = platform
         self.account = account
+    }
+
+    /// Drops bulky pre-pack blobs (`sinf`, `sinfs`, binary `metadata` plist, and
+    /// historical `externalVersionIDs`) once the IPA is finalized on disk, while
+    /// keeping `app`, `url`, `platform`, and `account` intact for display/retry/install.
+    func compactedForCompletedJob() -> DownloadAsset {
+        var copy = self
+        copy.sinf = nil
+        copy.sinfs = nil
+        copy.metadata = nil
+        copy.externalVersionIDs = []
+        return copy
     }
 
     var decodedMetadata: [String: Any]? {
@@ -240,6 +493,9 @@ struct DownloadJob: Codable, Identifiable {
     var downloaded: Int64 = 0
     var expected: Int64 = 0
     var packageIconScanned: Bool?
+    /// Persisted before `compactedForCompletedJob()` clears `asset.externalVersionIDs`,
+    /// so historical versions always keep their own extracted IPA icon.
+    var isOlderVersionArchive: Bool?
     // The cached icon of a tvOS job is the Apple TV catalog artwork.
     var appleTVArtwork: Bool?
     // Non-IPA downloads are saved as raw Mac files, never processed as an IPA.
@@ -357,6 +613,7 @@ struct DownloadJob: Codable, Identifiable {
     /// A version older than the newest one Apple listed when it was
     /// downloaded. Its own icon may differ from today's store artwork.
     var isOlderVersion: Bool {
+        if isOlderVersionArchive == true { return true }
         guard let mine = app.externalVersionID.flatMap(UInt64.init),
               let newest = asset?.externalVersionIDs.compactMap(UInt64.init).max() else { return false }
         return mine < newest
@@ -385,6 +642,15 @@ struct DownloadJob: Codable, Identifiable {
     }
 }
 
+/// What iPadn does with the local downloaded IPA after a native installation succeeds.
+enum PostInstallPackagePolicy: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case keep
+    case ask
+    case delete
+
+    var id: String { rawValue }
+}
+
 struct ToolSettings: Codable, Equatable {
     var store = StoreContext()
     var maxConcurrentDownloads = 3
@@ -397,8 +663,21 @@ struct ToolSettings: Codable, Equatable {
     var watchNotifications = true
     /// Lets a followed paid app have a target price for drop notifications.
     var targetPrices = true
-    /// Checks GitHub for new iPadn releases, with a notification.
+    /// Checks GitHub for new iPadn releases.
     var appUpdateCheck = true
+    /// Sends a local notification when a new iPadn release is found in the background.
+    var appUpdateNotifications = true
+    /// Alerts when an installed TestFlight build has 7 days or fewer remaining before expiration.
+    var tfExpiryNotifications = true
+    /// Optional external push channel (Bark / Discord / generic Webhook).
+    var webhookEnabled = false
+    var webhookURL = ""
+    var webhookNotifyWatch = true
+    var webhookNotifyUpdates = true
+    var webhookNotifyTestFlight = true
+    var webhookNotifyAppUpdate = true
+    /// Automatically activates a signed-in Apple account matching the browsed storefront before downloading or claiming licenses.
+    var autoSelectAccountByRegion = false
     /// Storefronts shown in the search page region picker.
     var searchRegions = StoreRegions.defaultSearchRegions
     /// Storefronts compared on the price page and tracked for followed apps.
@@ -419,16 +698,38 @@ struct ToolSettings: Codable, Equatable {
     var appLock = false
     /// Seconds away from iPadn before the lock asks again.
     var appLockDelay = 0
+    /// Masks sensitive account details (emails, balances, identifiers) across the UI.
+    var privacyMode = false
     /// Downloads wait while only cellular data is available.
     var wifiOnlyDownloads = false
     /// Opens the install sheet and starts installing when a download finishes.
     var autoInstall = false
+    /// Legacy boolean kept in sync with `postInstallPackagePolicy == .delete` for backup compatibility.
+    var deletePackageAfterInstall = false
+    /// Action taken for the local downloaded IPA after a native installation succeeds.
+    var postInstallPackagePolicy: PostInstallPackagePolicy = .keep {
+        didSet {
+            deletePackageAfterInstall = (postInstallPackagePolicy == .delete)
+        }
+    }
     /// Download progress on the Lock Screen and in the Dynamic Island.
     var downloadLiveActivity = true
+    /// iOS 26+ Live Activity mode: "system" (BGContinuedProcessingTask ring, unlimited background)
+    /// or "percent" (custom ActivityKit compact percentage).
+    var downloadLiveActivityStyle = "system"
+    /// Optional lowest-power background location keep-alive so custom ActivityKit
+    /// Live Activities continue updating beyond Apple's ~30s MediaPlayback block.
+    var downloadLiveActivityLocationKeepAlive = false
     /// Shows app icons beside historical versions and fetches them on demand.
     var showHistoryIcons = true
     /// Ranks confirmed-delisted matching apps ahead of listed results in keyword search.
     var prioritizeDelistedSearchResults = true
+    /// Preferred given/family name order when displaying Apple accounts.
+    var accountNameOrder: AccountNameOrder = .givenFirst
+    /// Preferred default avatar badge when no custom photo is set (name initial or storefront ISO-2 code).
+    var accountAvatarStyle: AccountAvatarStyle = .initials
+    /// Preferred navigation chrome on iPad regular-width layouts.
+    var iPadNavigationStyle: IPadNavigationStyle = .topAndSidebar
     /// Opt in to on-device translation; the system sheet remains the default.
     var directTranslation = false
     var useSignerCache = true
@@ -455,10 +756,11 @@ struct ToolSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case store, maxConcurrentDownloads, maxQueuedDownloads, searchLimit, notifications
         case useSignerCache, appearance, plistServer, versionSources, localInstallation, localInstallHost
-        case automaticInstallation, updateNotifications, proMode, watchNotifications, searchRegions, priceRegions, baseCurrency, appUpdateCheck, targetPrices
-        case appearanceSchema, compatibleDownloadMode, nativeInstallation, versionSourcesSchema, appLock, appLockDelay, showDiscover, showAppScreenshots, showAppReviews
-        case wifiOnlyDownloads, autoInstall
-        case downloadLiveActivity, showHistoryIcons, prioritizeDelistedSearchResults, directTranslation
+        case automaticInstallation, updateNotifications, proMode, watchNotifications, searchRegions, priceRegions, baseCurrency, appUpdateCheck, appUpdateNotifications, targetPrices
+        case appearanceSchema, compatibleDownloadMode, nativeInstallation, versionSourcesSchema, appLock, appLockDelay, privacyMode, showDiscover, showAppScreenshots, showAppReviews
+        case wifiOnlyDownloads, autoInstall, deletePackageAfterInstall, postInstallPackagePolicy
+        case downloadLiveActivity, downloadLiveActivityStyle, downloadLiveActivityLocationKeepAlive, showHistoryIcons, prioritizeDelistedSearchResults, accountNameOrder, accountAvatarStyle, iPadNavigationStyle, directTranslation
+        case tfExpiryNotifications, webhookEnabled, webhookURL, webhookNotifyWatch, webhookNotifyUpdates, webhookNotifyTestFlight, webhookNotifyAppUpdate, autoSelectAccountByRegion
     }
     init(from decoder: Decoder) throws {
         self.init()
@@ -475,11 +777,35 @@ struct ToolSettings: Codable, Equatable {
         showAppReviews = try values.decodeIfPresent(Bool.self, forKey: .showAppReviews) ?? showAppReviews
         appLock = try values.decodeIfPresent(Bool.self, forKey: .appLock) ?? appLock
         appLockDelay = min(3600, max(0, try values.decodeIfPresent(Int.self, forKey: .appLockDelay) ?? appLockDelay))
+        privacyMode = try values.decodeIfPresent(Bool.self, forKey: .privacyMode) ?? privacyMode
         wifiOnlyDownloads = try values.decodeIfPresent(Bool.self, forKey: .wifiOnlyDownloads) ?? wifiOnlyDownloads
         autoInstall = try values.decodeIfPresent(Bool.self, forKey: .autoInstall) ?? autoInstall
+        let legacyDeleteAfterInstall = try values.decodeIfPresent(Bool.self, forKey: .deletePackageAfterInstall) ?? deletePackageAfterInstall
+        if let rawPolicy = try values.decodeIfPresent(String.self, forKey: .postInstallPackagePolicy),
+           let parsedPolicy = PostInstallPackagePolicy(rawValue: rawPolicy) {
+            postInstallPackagePolicy = parsedPolicy
+        } else {
+            postInstallPackagePolicy = legacyDeleteAfterInstall ? .delete : .keep
+        }
+        deletePackageAfterInstall = (postInstallPackagePolicy == .delete)
         downloadLiveActivity = try values.decodeIfPresent(Bool.self, forKey: .downloadLiveActivity) ?? downloadLiveActivity
+        let rawStyle = try values.decodeIfPresent(String.self, forKey: .downloadLiveActivityStyle) ?? downloadLiveActivityStyle
+        downloadLiveActivityStyle = (rawStyle == "percent") ? "percent" : "system"
+        downloadLiveActivityLocationKeepAlive = try values.decodeIfPresent(Bool.self, forKey: .downloadLiveActivityLocationKeepAlive) ?? downloadLiveActivityLocationKeepAlive
         showHistoryIcons = try values.decodeIfPresent(Bool.self, forKey: .showHistoryIcons) ?? showHistoryIcons
         prioritizeDelistedSearchResults = try values.decodeIfPresent(Bool.self, forKey: .prioritizeDelistedSearchResults) ?? prioritizeDelistedSearchResults
+        if let rawOrder = try values.decodeIfPresent(String.self, forKey: .accountNameOrder),
+           let parsedOrder = AccountNameOrder(rawValue: rawOrder) {
+            accountNameOrder = parsedOrder
+        }
+        if let rawAvatarStyle = try values.decodeIfPresent(String.self, forKey: .accountAvatarStyle),
+           let parsedAvatarStyle = AccountAvatarStyle(rawValue: rawAvatarStyle) {
+            accountAvatarStyle = parsedAvatarStyle
+        }
+        if let rawNav = try values.decodeIfPresent(String.self, forKey: .iPadNavigationStyle),
+           let parsedNav = IPadNavigationStyle(rawValue: rawNav) {
+            iPadNavigationStyle = parsedNav
+        }
         directTranslation = try values.decodeIfPresent(Bool.self, forKey: .directTranslation) ?? directTranslation
         watchNotifications = try values.decodeIfPresent(Bool.self, forKey: .watchNotifications) ?? watchNotifications
         targetPrices = try values.decodeIfPresent(Bool.self, forKey: .targetPrices) ?? targetPrices
@@ -501,6 +827,15 @@ struct ToolSettings: Codable, Equatable {
         }
         compatibleDownloadMode = try values.decodeIfPresent(Bool.self, forKey: .compatibleDownloadMode) ?? compatibleDownloadMode
         appUpdateCheck = try values.decodeIfPresent(Bool.self, forKey: .appUpdateCheck) ?? appUpdateCheck
+        appUpdateNotifications = try values.decodeIfPresent(Bool.self, forKey: .appUpdateNotifications) ?? appUpdateNotifications
+        tfExpiryNotifications = try values.decodeIfPresent(Bool.self, forKey: .tfExpiryNotifications) ?? tfExpiryNotifications
+        webhookEnabled = try values.decodeIfPresent(Bool.self, forKey: .webhookEnabled) ?? webhookEnabled
+        webhookURL = try values.decodeIfPresent(String.self, forKey: .webhookURL) ?? webhookURL
+        webhookNotifyWatch = try values.decodeIfPresent(Bool.self, forKey: .webhookNotifyWatch) ?? webhookNotifyWatch
+        webhookNotifyUpdates = try values.decodeIfPresent(Bool.self, forKey: .webhookNotifyUpdates) ?? webhookNotifyUpdates
+        webhookNotifyTestFlight = try values.decodeIfPresent(Bool.self, forKey: .webhookNotifyTestFlight) ?? webhookNotifyTestFlight
+        webhookNotifyAppUpdate = try values.decodeIfPresent(Bool.self, forKey: .webhookNotifyAppUpdate) ?? webhookNotifyAppUpdate
+        autoSelectAccountByRegion = try values.decodeIfPresent(Bool.self, forKey: .autoSelectAccountByRegion) ?? autoSelectAccountByRegion
         useSignerCache = try values.decodeIfPresent(Bool.self, forKey: .useSignerCache) ?? useSignerCache
         appearance = try values.decodeIfPresent(String.self, forKey: .appearance) ?? appearance
         if !["system", "light", "dark"].contains(appearance) { appearance = "system" }
@@ -549,12 +884,14 @@ struct VersionSource: Codable, Identifiable, Equatable {
 }
 
 enum SearchQuery: Equatable {
-    case keyword(String), appID(String, versionID: String?)
+    case keyword(String), appID(String, versionID: String?), bundleID(String)
 
     static func parse(_ input: String) throws -> SearchQuery {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw ToolError.message(AppText.text("请输入应用名称、App ID 或 App Store 链接")) }
-        if let url = URL(string: text), url.host?.lowercased() == "apps.apple.com" {
+        let parsedURL = URL(string: text)
+            ?? text.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+        if let url = parsedURL, url.host?.lowercased() == "apps.apple.com" {
             let parts = url.pathComponents
             if let id = parts.first(where: { $0.hasPrefix("id") && $0.dropFirst(2).allSatisfy({ $0.isASCII && $0.isNumber }) && $0.count > 2 }) {
                 return .appID(String(id.dropFirst(2)), versionID: nil)
@@ -565,7 +902,22 @@ enum SearchQuery: Equatable {
         if (1...2).contains(parts.count), parts.allSatisfy({ $0.allSatisfy({ $0.isASCII && $0.isNumber }) }) {
             return .appID(parts[0], versionID: parts.count == 2 ? parts[1] : nil)
         }
+        if isLikelyBundleID(text) {
+            return .bundleID(text)
+        }
         return .keyword(text)
+    }
+
+    static func isLikelyBundleID(_ text: String) -> Bool {
+        guard !text.contains(where: \.isWhitespace), !text.contains("/"), !text.contains(":") else { return false }
+        let segments = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 3 else { return false }
+        guard let first = segments.first, let firstChar = first.first, firstChar.isASCII && firstChar.isLetter else { return false }
+        for seg in segments {
+            guard !seg.isEmpty else { return false }
+            guard seg.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return false }
+        }
+        return true
     }
 }
 
@@ -600,6 +952,9 @@ enum LocalResources {
         (isPreview ? FileManager.default.temporaryDirectory.appendingPathComponent("iPadn-Preview/Documents") :
             FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             .appendingPathComponent("Packages", isDirectory: true))
+    /// Cached canonical root for `packages`, resolved once per process to avoid repeated
+    /// `resolvingSymlinksInPath()` syscalls during list rendering.
+    static let canonicalPackagesRoot: URL = packages.resolvingSymlinksInPath().standardizedFileURL
     private static func prepared(_ url: URL) -> URL {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         var excluded = url
@@ -619,7 +974,7 @@ enum LocalResources {
     static func packageURL(_ filename: String) -> URL? {
         guard !filename.isEmpty, filename != ".", filename != "..",
               !filename.contains("/"), !filename.contains("\\") else { return nil }
-        let root = packages.resolvingSymlinksInPath().standardizedFileURL
+        let root = canonicalPackagesRoot
         let file = root.appendingPathComponent(filename).resolvingSymlinksInPath().standardizedFileURL
         guard file.deletingLastPathComponent() == root,
               (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
@@ -637,6 +992,28 @@ enum LocalResources {
     static func save<T: Encodable>(_ value: T, filename: String) throws {
         let data = try JSONEncoder().encode(value)
         try data.write(to: support.appendingPathComponent(filename), options: .atomic)
+    }
+}
+
+/// Preflight free-space guard reusing the existing localized "存储空间不足" message
+/// (zero new localization keys) before large downloads, ZIP rewrites, or SINF transfers.
+enum DiskSpaceGuard {
+    static func availableBytes(at directory: URL = LocalResources.packages) -> Int64? {
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let raw = values?.volumeAvailableCapacity {
+            return Int64(raw)
+        }
+        return nil
+    }
+
+    static func ensureAvailable(bytes required: Int64, at directory: URL = LocalResources.packages) throws {
+        guard required > 0, let free = availableBytes(at: directory) else { return }
+        guard free >= required else {
+            throw ToolError.message(AppText.text("存储空间不足"))
+        }
     }
 }
 
@@ -670,27 +1047,75 @@ func plistString(_ value: Any?) -> String {
 
 enum VersionOrder {
     /// Dotted versions compared part by part ("1.10" is newer than "1.9",
-    /// "2.0" equals "2.0.0").
+    /// "2.0" equals "2.0.0", "2.5.0" is newer than "2.5.0-beta.1").
     static func isNewer(_ candidate: String, than current: String) -> Bool {
-        let a = parts(candidate), b = parts(current)
-        guard !a.isEmpty, !b.isEmpty else { return false }
-        for index in 0..<max(a.count, b.count) {
-            let x = index < a.count ? a[index] : 0, y = index < b.count ? b[index] : 0
-            if x != y { return x > y }
+        let a = parsed(candidate), b = parsed(current)
+        guard !a.parts.isEmpty, !b.parts.isEmpty else { return false }
+        for index in 0..<max(a.parts.count, b.parts.count) {
+            let x = index < a.parts.count ? a.parts[index] : "0"
+            let y = index < b.parts.count ? b.parts[index] : "0"
+            let cmp = compareNumericStrings(x, y)
+            if cmp != 0 { return cmp > 0 }
         }
-        return false
+        switch (a.prerelease, b.prerelease) {
+        case (nil, .some): return true
+        case (.some, nil): return false
+        case (nil, nil): return false
+        case let (aPre?, bPre?): return comparePrerelease(aPre, bPre) > 0
+        }
     }
-    private static func parts(_ version: String) -> [Int] {
-        let trimmed = version.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return [] }
-        var result: [Int] = []
-        for part in trimmed.split(separator: ".", omittingEmptySubsequences: false) {
+
+    private static func parsed(_ version: String) -> (parts: [String], prerelease: String?) {
+        var trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed = String(trimmed.dropFirst())
+        }
+        guard !trimmed.isEmpty else { return ([], nil) }
+        // Ignore SemVer build metadata (+build...).
+        let withoutBuild = trimmed.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+        let dashSplit = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let core = String(dashSplit[0])
+        let prerelease: String? = dashSplit.count > 1 && !dashSplit[1].isEmpty ? String(dashSplit[1]) : nil
+        var result: [String] = []
+        for part in core.split(separator: ".", omittingEmptySubsequences: false) {
             // "3b2" counts as 3; anything without leading digits ends the comparison.
             let digits = part.prefix { $0.isASCII && $0.isNumber }
-            guard let value = Int(digits) else { return result }
-            result.append(value)
+            guard !digits.isEmpty else { return (result, prerelease) }
+            result.append(normalizedDigits(digits))
         }
-        return result
+        return (result, prerelease)
+    }
+
+    private static func normalizedDigits(_ digits: Substring) -> String {
+        let stripped = digits.drop(while: { $0 == "0" })
+        return stripped.isEmpty ? "0" : String(stripped)
+    }
+
+    private static func compareNumericStrings(_ lhs: String, _ rhs: String) -> Int {
+        if lhs.count != rhs.count { return lhs.count > rhs.count ? 1 : -1 }
+        if lhs == rhs { return 0 }
+        return lhs > rhs ? 1 : -1
+    }
+
+    private static func comparePrerelease(_ lhs: String, _ rhs: String) -> Int {
+        let a = lhs.split(separator: ".", omittingEmptySubsequences: false)
+        let b = rhs.split(separator: ".", omittingEmptySubsequences: false)
+        for index in 0..<min(a.count, b.count) {
+            let x = a[index], y = b[index]
+            if x == y { continue }
+            let xNum = !x.isEmpty && x.allSatisfy({ $0.isASCII && $0.isNumber })
+            let yNum = !y.isEmpty && y.allSatisfy({ $0.isASCII && $0.isNumber })
+            if xNum && yNum {
+                let cmp = compareNumericStrings(normalizedDigits(x), normalizedDigits(y))
+                if cmp != 0 { return cmp }
+            } else if xNum != yNum {
+                return xNum ? -1 : 1
+            } else {
+                return x > y ? 1 : -1
+            }
+        }
+        if a.count != b.count { return a.count > b.count ? 1 : -1 }
+        return 0
     }
 }
 
@@ -752,5 +1177,54 @@ extension DownloadStatus {
         case .completed: return "checkmark"
         case .failed: return "exclamationmark.circle"
         }
+    }
+}
+
+/// UI-level redaction helpers for App Lock Privacy Mode.
+/// Pure string transforms — never mutates persisted account credentials or Keychain data.
+enum PrivacyMask {
+    static func email(_ raw: String, enabled: Bool) -> String {
+        guard enabled else { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        guard let at = trimmed.firstIndex(of: "@") else {
+            return identifier(trimmed, enabled: true)
+        }
+        let local = String(trimmed[..<at])
+        let domain = String(trimmed[trimmed.index(after: at)...])
+        let visiblePrefix: String
+        if local.count <= 1 {
+            visiblePrefix = local
+        } else if local.count <= 3 {
+            visiblePrefix = String(local.prefix(1))
+        } else {
+            visiblePrefix = String(local.prefix(2))
+        }
+        return "\(visiblePrefix)***@\(domain)"
+    }
+
+    static func displayName(_ raw: String, enabled: Bool) -> String {
+        guard enabled else { return raw }
+        if raw.contains("@") {
+            return email(raw, enabled: true)
+        }
+        return raw
+    }
+
+    static func balance(_ raw: String, enabled: Bool) -> String {
+        guard enabled else { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? trimmed : "****"
+    }
+
+    static func identifier(_ raw: String, enabled: Bool) -> String {
+        guard enabled else { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        if trimmed.count <= 4 { return "••••" }
+        if trimmed.count <= 8 {
+            return "\(trimmed.prefix(1))••••\(trimmed.suffix(1))"
+        }
+        return "\(trimmed.prefix(2))••••\(trimmed.suffix(2))"
     }
 }

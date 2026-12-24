@@ -5,6 +5,7 @@ struct DecryptDetailView: View {
     let recordID: UUID
     @ObservedObject private var records = DecryptRecordStore.shared
     @ObservedObject private var service = FairPlayHub.shared.service
+    @ObservedObject private var liveProgress = FairPlayHub.shared.service.liveProgress
     @ObservedObject private var ui = FairPlayPresentation.shared
     @EnvironmentObject private var manager: DownloadManager
     @EnvironmentObject private var store: ToolStore
@@ -44,7 +45,11 @@ struct DecryptDetailView: View {
                             Button("删除产物文件", systemImage: "trash", role: .destructive) { deletion = "output" }
                                 .disabled(service.isRunning)
                         }
-                        Button("移除处理记录", systemImage: "clock.badge.xmark", role: .destructive) { deletion = "record" }
+                        let removeRecordSymbol: String = {
+                            if #available(iOS 17, *) { return "clock.badge.xmark" }
+                            return "trash"
+                        }()
+                        Button("移除处理记录", systemImage: removeRecordSymbol, role: .destructive) { deletion = "record" }
                     } footer: {
                         Text("移除处理记录不会删除原始 IPA 或已保存的副本。")
                     }
@@ -65,9 +70,9 @@ struct DecryptDetailView: View {
         .navigationTitle("解密详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .compatibleTopBarTrailing) {
-                Menu {
-                    if let record {
+            if let record {
+                ToolbarItem(placement: .compatibleTopBarTrailing) {
+                    Menu {
                         if let source = ui.source(for: record, manager: manager), !live {
                             Button("重新解密", systemImage: "arrow.clockwise") {
                                 ui.requestStart(url: source, job: sourceJob(record))
@@ -77,21 +82,25 @@ struct DecryptDetailView: View {
                             Button("删除产物文件", systemImage: "trash", role: .destructive) { deletion = "output" }
                                 .disabled(service.isRunning)
                         }
-                        Button("移除处理记录", systemImage: "clock.badge.xmark", role: .destructive) { deletion = "record" }
+                        let menuRemoveRecordSymbol: String = {
+                            if #available(iOS 17, *) { return "clock.badge.xmark" }
+                            return "trash"
+                        }()
+                        Button("移除处理记录", systemImage: menuRemoveRecordSymbol, role: .destructive) { deletion = "record" }
                             .disabled(live)
+                    } label: {
+                        Image(systemName: UX.toolbarMoreSymbol)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("更多操作")
                 }
-                .accessibilityLabel("更多操作")
             }
         }
         .packageFilePresenter($presentation)
         .actionConfirmation(
             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
-            title: deletion == "output" ? "删除产物文件？" : "移除处理记录？",
-            message: deletion == "output" ? "只删除当前产物，原始 IPA 和处理记录保留。" : "只移除这次处理记录，所有 IPA 文件保留。",
-            confirmTitle: "确认删除"
+            title: deletion == "output" ? "删除解密后的 IPA？" : "移除处理记录？",
+            message: deletion == "output" ? "只删除当前解密文件，原始 IPA 和处理记录保留。" : "只移除这次处理记录，所有 IPA 文件保留。",
+            confirmTitle: deletion == "output" ? "删除解密文件" : "移除处理记录"
         ) {
             remove()
         }
@@ -149,7 +158,7 @@ struct DecryptDetailView: View {
                                 TestFlightIcon(size: 14)
                             }
                             if let detailPlatform {
-                                PlatformGlyph(platform: detailPlatform, size: 13)
+                                PlatformGlyph(platform: detailPlatform, size: 14)
                             }
                             if !subtitle.isEmpty {
                                 Text(verbatim: subtitle)
@@ -208,7 +217,7 @@ struct DecryptDetailView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(!ui.canCancel)
-                .frame(minHeight: 40)
+                .frame(maxWidth: 420, minHeight: 44)
                 .accessibilityIdentifier("fairplay.cancel")
             } else {
                 Text("可以返回列表继续浏览。打包和校验阶段需要等待完成。")
@@ -229,7 +238,7 @@ struct DecryptDetailView: View {
                 VStack(spacing: 4) {
                     Image(systemName: done ? "checkmark.circle.fill" : active ? "circle.inset.filled" : "circle")
                         .font(.footnote)
-                        .foregroundStyle(done || active ? UX.tint : Color.secondary.opacity(0.6))
+                        .foregroundStyle(done || active ? UX.tint : Color.secondary)
                     Text(LocalizedStringKey(label))
                         .font(.caption2)
                         .foregroundStyle(done || active ? .primary : .secondary)
@@ -255,6 +264,7 @@ struct DecryptDetailView: View {
                         Text(record.state == .plain ? "保存原始 IPA" : "保存到文件").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PrimaryButtonStyle())
+                    .frame(maxWidth: 420)
                     .disabled(service.isRunning)
                     .accessibilityIdentifier("detail.export")
 
@@ -266,7 +276,16 @@ struct DecryptDetailView: View {
                     .font(.subheadline.weight(.medium))
                     .buttonStyle(.borderless)
                     .disabled(service.isRunning)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
+
+                    SideloadHandoffMenu(
+                        fileURL: exportURL(record),
+                        disabled: service.isRunning,
+                        style: .borderlessButton
+                    )
+                    .font(.subheadline.weight(.medium))
+                    .buttonStyle(.borderless)
+                    .frame(maxWidth: 420, minHeight: 44)
                 }
             }
         } else {
@@ -278,6 +297,7 @@ struct DecryptDetailView: View {
                         Text("重新解密").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PrimaryButtonStyle())
+                    .frame(maxWidth: 420)
                 } else {
                     Text("原始 IPA 已不存在，请返回应用包导入。")
                         .font(.footnote)
@@ -293,17 +313,18 @@ struct DecryptDetailView: View {
     private func metricsSection(_ record: DecryptRecord) -> some View {
         Section {
             if typeSize.isAccessibilitySize {
-                LabeledContent("本次解密", value: AppText.text("\(record.counts.decrypted) 个"))
-                LabeledContent("原本未加密", value: AppText.text("\(record.counts.plain) 个"))
-                LabeledContent("处理失败", value: AppText.text("\(record.counts.failed) 个"))
+                LabeledContent("本次解密") { Text(AppText.text("\(record.counts.decrypted) 个")).monospacedDigit() }
+                LabeledContent("原本未加密") { Text(AppText.text("\(record.counts.plain) 个")).monospacedDigit() }
+                LabeledContent("处理失败") { Text(AppText.text("\(record.counts.failed) 个")).monospacedDigit() }
             } else {
                 HStack(spacing: 0) {
-                    metricCell(caption: "本次解密", value: "\(record.counts.decrypted)", tint: .green)
+                    metricCell(caption: "本次解密", value: "\(record.counts.decrypted)", tint: UX.Semantic.positiveText)
                     Divider()
                     metricCell(caption: "原本未加密", value: "\(record.counts.plain)", tint: .secondary)
                     Divider()
-                    metricCell(caption: "处理失败", value: "\(record.counts.failed)", tint: record.counts.failed > 0 ? .red : .secondary)
+                    metricCell(caption: "处理失败", value: "\(record.counts.failed)", tint: record.counts.failed > 0 ? UX.Semantic.dangerText : .secondary)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 4)
             }
         } header: {
@@ -348,7 +369,7 @@ struct DecryptDetailView: View {
                     if let failure = record.failure {
                         if failure.kind == .fairplayDenied {
                             Text("系统拒绝了解密请求").font(.headline)
-                            Text("这次请求未被系统允许。账号授权不匹配或家庭共享等只是可能原因，无法仅凭 EPERM 确认。")
+                            Text("本次请求未被系统允许。常见原因包括账号授权不匹配或家庭共享限制，详情可在技术日志中查看。")
                                 .font(.subheadline)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
@@ -356,14 +377,16 @@ struct DecryptDetailView: View {
                             if !failure.isCertain {
                                 Text("可能原因").font(.caption.weight(.semibold)).foregroundStyle(.orange)
                             }
-                            Text(DiagnosticRedactor.sanitize(failure.reason))
+                            Text(DiagnosticRedactor.sanitize(failure.reason, secrets: store.redactionSecrets))
                                 .font(.subheadline)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        Text(DiagnosticRedactor.sanitize(failure.advice))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if !failure.advice.isEmpty {
+                            Text(verbatim: failure.advice)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 default:
                     EmptyView()
@@ -406,16 +429,14 @@ struct DecryptDetailView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 8)
-                        Image(systemName: "chevron.forward")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                        DisclosureChevron()
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             } else {
-                Label("原始 IPA 已不存在，请重新导入。", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary)
+                Label("原始 IPA 已不存在，请重新导入。", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
             }
 
             if let url = ui.currentOutput(record) {
@@ -431,6 +452,18 @@ struct DecryptDetailView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                if !live, store.settings.proMode {
+                    NavigationLink {
+                        PackageRepackagerView(
+                            sourceURL: url,
+                            displayName: PackageStage.displayName(record.appName),
+                            iconURL: ui.iconURL(for: record, manager: manager)
+                        )
+                    } label: {
+                        Label("裁剪与定制 IPA", systemImage: "scissors")
+                    }
+                    .accessibilityIdentifier("decrypt.repackage")
+                }
             } else if record.outputName != nil {
                 Text(records.outputURL(for: record) != nil ? "产物已被后续处理替换" : "产物文件已不存在")
                     .foregroundStyle(.secondary)
@@ -439,20 +472,32 @@ struct DecryptDetailView: View {
     }
 
     private func informationSection(_ record: DecryptRecord) -> some View {
-        Section("处理信息") {
-            LabeledContent("开始时间", value: record.startedAt.formatted(date: .abbreviated, time: .shortened))
+        Section {
+            LabeledContent("开始时间") {
+                Text(record.startedAt.formatted(date: .abbreviated, time: .shortened))
+                    .monospacedDigit()
+            }
             if let finished = record.finishedAt {
-                LabeledContent("结束时间", value: finished.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("结束时间") {
+                    Text(finished.formatted(date: .abbreviated, time: .shortened))
+                        .monospacedDigit()
+                }
             }
             if record.origin == .automatic {
                 LabeledContent("发起方式", value: AppText.text("自动解密"))
             }
             if let summary = record.verificationSummary {
                 DisclosureGroup("校验详情") {
-                    Text(verbatim: DiagnosticRedactor.sanitize(summary))
+                    Text(verbatim: DiagnosticRedactor.sanitize(summary, secrets: store.redactionSecrets))
                         .font(.footnote)
                         .textSelection(.enabled)
                 }
+            }
+        } header: {
+            Text("处理信息")
+        } footer: {
+            if DecryptOutcomeStyle(record) == .success, record.state != .plain, record.strippedStoreMetadata != true {
+                Text("当前未开启「解密后清理商店与账号信息」，产物可能仍包含原购买账号元数据；可在「原始 IPA」或「处理选项」中开启后重新解密。")
             }
         }
     }
@@ -467,25 +512,33 @@ struct DecryptDetailView: View {
         let suffix = record.state == .plain ? "" : record.verification == .clean ? "_decrypted" : "_PARTIAL"
         let cleanName = PackageStage.displayName(record.appName)
         let name = [cleanName, record.version].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "_") + suffix + ".ipa"
-        do { presentation = try PackageFileActions.prepare(url, name: name, kind: kind) }
-        catch { store.errorMessage = error.localizedDescription }
+        Task { @MainActor in
+            do { presentation = try await PackageFileActions.prepareAsync(url, name: name, kind: kind) }
+            catch { store.errorMessage = error.localizedDescription }
+        }
     }
 
     private func remove() {
         guard let record, let deletion, !live else { return }
-        do {
-            if deletion == "output" {
-                guard !service.isRunning, let url = ui.currentOutput(record) else { return }
-                try FileManager.default.removeItem(at: url)
-                records.update(id: record.id) { $0.outputIdentity = "removed" }
-                ui.markFilesChanged()
-                store.infoMessage = AppText.text("已删除产物文件")
-            } else {
-                records.remove(id: record.id)
-                ui.markFilesChanged()
-                dismiss()
-            }
-        } catch { store.errorMessage = error.localizedDescription }
+        let pendingDeletion = deletion
         self.deletion = nil
+        if pendingDeletion == "output" {
+            guard !service.isRunning, let url = ui.currentOutput(record) else { return }
+            let recordID = record.id
+            Task { @MainActor in
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try FileManager.default.removeItem(at: url)
+                    }.value
+                    records.update(id: recordID) { $0.outputIdentity = "removed" }
+                    ui.markFilesChanged()
+                    store.infoMessage = AppText.text("已删除产物文件")
+                } catch { store.errorMessage = error.localizedDescription }
+            }
+        } else {
+            records.remove(id: record.id)
+            ui.markFilesChanged()
+            dismiss()
+        }
     }
 }

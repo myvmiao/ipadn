@@ -2,7 +2,7 @@ import SwiftUI
 import Combine
 
 enum PackageRoute: Hashable {
-    case source(UUID), record(UUID), file(URL), unlinked(URL), history, options, help, log(UUID)
+    case source(UUID), record(UUID), file(URL), unlinked(URL), history, options, help, log(UUID), storage
 }
 
 struct StandalonePackageMeta: Equatable {
@@ -41,18 +41,44 @@ final class FairPlayPresentation: ObservableObject {
     private var detectionTasks: [URL: Task<Void, Never>] = [:]
     private var metadataTasks: [URL: Task<Void, Never>] = [:]
     private var cancellation = Set<UUID>()
+    private enum CachedURL {
+        case found(URL)
+        case missing
+    }
+
     private var cachedFileRevision: UUID?
     private var cachedRecordRevision: Int = -1
-    private var currentOutputCache: [UUID: URL?] = [:]
+    private var currentOutputCache: [UUID: CachedURL] = [:]
     private var fileSizeCache: [URL: Int] = [:]
+    private var newestRecordIDByOutputName: [String: UUID] = [:]
+    private var attemptsByJobID: [UUID: [DecryptRecord]] = [:]
+    private var attemptsBySourceKey: [String: [DecryptRecord]] = [:]
 
     private func ensureLookupCacheCurrent() {
         let rev = records.cacheRevision
         if cachedFileRevision != fileRevision || cachedRecordRevision != rev {
             currentOutputCache.removeAll(keepingCapacity: true)
             fileSizeCache.removeAll(keepingCapacity: true)
+            rebuildRecordIndices()
             cachedFileRevision = fileRevision
             cachedRecordRevision = rev
+        }
+    }
+
+    private func rebuildRecordIndices() {
+        newestRecordIDByOutputName.removeAll(keepingCapacity: true)
+        attemptsByJobID.removeAll(keepingCapacity: true)
+        attemptsBySourceKey.removeAll(keepingCapacity: true)
+        for record in records.records {
+            if let name = record.outputName, newestRecordIDByOutputName[name] == nil {
+                newestRecordIDByOutputName[name] = record.id
+            }
+            if let jobID = record.sourceJobID {
+                attemptsByJobID[jobID, default: []].append(record)
+            } else {
+                let key = "\(record.sourceName)|\(record.sourceBytes)"
+                attemptsBySourceKey[key, default: []].append(record)
+            }
         }
     }
 
@@ -115,13 +141,18 @@ final class FairPlayPresentation: ObservableObject {
         records.invalidateFileCaches()
         currentOutputCache.removeAll(keepingCapacity: true)
         fileSizeCache.removeAll(keepingCapacity: true)
+        rebuildRecordIndices()
         fileRevision = UUID()
         cachedFileRevision = fileRevision
         cachedRecordRevision = records.cacheRevision
     }
 
     func source(for record: DecryptRecord, manager: DownloadManager) -> URL? {
-        if let job = job(for: record, manager: manager), let url = manager.fileURL(job) { return url }
+        source(for: record, job: job(for: record, manager: manager), manager: manager)
+    }
+
+    func source(for record: DecryptRecord, job: DownloadJob?, manager: DownloadManager) -> URL? {
+        if let job, let url = manager.fileURL(job) { return url }
         return records.sourceURL(for: record)
     }
 
@@ -129,16 +160,27 @@ final class FairPlayPresentation: ObservableObject {
         if let id = record.sourceJobID { return manager.jobs.first { $0.id == id } }
         let matches = manager.jobs.filter { job in
             guard let url = manager.fileURL(job), url.lastPathComponent == record.sourceName else { return false }
-            return cachedFileSize(of: url) == record.sourceBytes
+            let size = job.app.size > 0 ? Int(job.app.size) : cachedFileSize(of: url)
+            return size == record.sourceBytes
         }
         return matches.count == 1 ? matches.first : nil
     }
 
-    func attempts(url: URL, jobID: UUID? = nil) -> [DecryptRecord] {
-        let size = cachedFileSize(of: url)
-        return records.records.filter {
-            if let jobID, $0.sourceJobID == jobID { return true }
-            return $0.sourceJobID == nil && $0.sourceName == url.lastPathComponent && $0.sourceBytes == size
+    func attempts(url: URL, jobID: UUID? = nil, knownSize: Int? = nil) -> [DecryptRecord] {
+        ensureLookupCacheCurrent()
+        let byJob = jobID.flatMap { attemptsByJobID[$0] }
+        if attemptsBySourceKey.isEmpty {
+            return byJob ?? []
+        }
+        let size = (knownSize.flatMap { $0 > 0 ? $0 : nil }) ?? cachedFileSize(of: url)
+        let bySource = attemptsBySourceKey["\(url.lastPathComponent)|\(size)"]
+        switch (byJob, bySource) {
+        case (nil, nil): return []
+        case (let jobs?, nil): return jobs
+        case (nil, let sources?): return sources
+        case (let jobs?, let sources?):
+            // Preserve `records.records` chronological order without O(R) full scan.
+            return (jobs + sources).sorted { $0.startedAt > $1.startedAt }
         }
     }
 
@@ -152,11 +194,16 @@ final class FairPlayPresentation: ObservableObject {
     }
 
     func iconURL(for record: DecryptRecord, manager: DownloadManager) -> URL? {
+        let matchedJob = job(for: record, manager: manager)
+        return iconURL(for: record, job: matchedJob, source: nil, manager: manager)
+    }
+
+    func iconURL(for record: DecryptRecord, job: DownloadJob?, source: URL?, manager: DownloadManager) -> URL? {
         if let cached = records.iconURL(for: record) { return cached }
-        if let job = job(for: record, manager: manager) {
+        if let job {
             return manager.packageIconURL(job) ?? job.app.iconURL
         }
-        if let source = records.sourceURL(for: record) {
+        if let source = source ?? records.sourceURL(for: record) {
             if let icon = localMetadata[source]?.iconURL { return icon }
             #if canImport(TestFlightKit)
             if let icon = TFProductIndex.shared.item(forFile: source)?.iconURL { return icon }
@@ -174,7 +221,9 @@ final class FairPlayPresentation: ObservableObject {
         guard !service.isRunning else {
             if !automatic {
                 if let record = records.records.first(where: { $0.id == service.activeRecordID }),
-                   record.sourceJobID == job?.id && record.sourceName == url.lastPathComponent {
+                   record.sourceJobID == job?.id
+                    && record.sourceName == url.lastPathComponent
+                    && (job != nil || record.sourceBytes == cachedFileSize(of: url)) {
                     navigate(.record(record.id))
                 } else { busy = true }
             }
@@ -235,6 +284,7 @@ final class FairPlayPresentation: ObservableObject {
         if automatic {
             service.autoStartIfNeeded(source: url, displayName: name, appName: name, jobID: job?.id)
         } else {
+            UX.tapLight()
             service.start(source: url, displayName: name, appName: name, jobID: job?.id,
                           origin: job?.asset == nil && job?.sourceURL == nil ? .imported : .manual)
         }
@@ -274,6 +324,9 @@ final class FairPlayPresentation: ObservableObject {
     /// enforcing file existence, single-active-run guard, and full metadata/icon recording
     /// (never hijacking another running job's `activeRecordID`).
     func startStandaloneDecrypt(url: URL, displayName: String) -> StandaloneDecryptOutcome {
+        guard AppContainer.shared.settings.proMode else {
+            return .unavailable(AppText.text("请先在「设置」中开启「专业模式」后再使用解密功能。"))
+        }
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .unavailable(AppText.text("原始 IPA 已不存在，请重新导入。"))
         }
@@ -281,7 +334,8 @@ final class FairPlayPresentation: ObservableObject {
             if let activeID = service.activeRecordID,
                let active = records.records.first(where: { $0.id == activeID }),
                active.sourceJobID == nil,
-               active.sourceName == url.lastPathComponent {
+               active.sourceName == url.lastPathComponent,
+               active.sourceBytes == cachedFileSize(of: url) {
                 return .started(activeID)
             }
             return .unavailable(AppText.text("当前已有解密任务正在进行，请等待完成后再试。"))
@@ -340,24 +394,29 @@ final class FairPlayPresentation: ObservableObject {
     func currentOutput(_ record: DecryptRecord) -> URL? {
         guard let name = record.outputName else { return nil }
         ensureLookupCacheCurrent()
-        if let cached = currentOutputCache[record.id] { return cached }
+        if let cached = currentOutputCache[record.id] {
+            switch cached {
+            case .found(let url): return url
+            case .missing: return nil
+            }
+        }
         // Multiple historical attempts can point at one physical output. Only
         // the newest writer's verification belongs to that file.
-        guard records.records.first(where: { $0.outputName == name })?.id == record.id else {
-            currentOutputCache[record.id] = nil
+        guard newestRecordIDByOutputName[name] == record.id else {
+            currentOutputCache[record.id] = .missing
             return nil
         }
         guard let url = records.outputURL(for: record) else {
-            currentOutputCache[record.id] = nil
+            currentOutputCache[record.id] = .missing
             return nil
         }
         if let identity = record.outputIdentity {
             if !PackageOutputPolicy.matches(identity, url: url) {
-                currentOutputCache[record.id] = nil
+                currentOutputCache[record.id] = .missing
                 return nil
             }
         }
-        currentOutputCache[record.id] = url
+        currentOutputCache[record.id] = .found(url)
         return url
     }
 
@@ -384,15 +443,17 @@ final class FairPlayPresentation: ObservableObject {
         service.isRunning && records.records.first(where: { $0.id == service.activeRecordID })?.sourceJobID == jobID
     }
 
-    func protects(url: URL) -> Bool {
+    func protects(url: URL, knownSize: Int? = nil) -> Bool {
         guard service.isRunning, let id = service.activeRecordID,
               let record = records.records.first(where: { $0.id == id }) else { return false }
-        let size = cachedFileSize(of: url)
-        return record.sourceName == url.lastPathComponent && record.sourceBytes == size
+        guard record.sourceName == url.lastPathComponent else { return false }
+        let size = (knownSize.flatMap { $0 > 0 ? $0 : nil }) ?? cachedFileSize(of: url)
+        return record.sourceBytes == size
     }
 
     func cancel() {
         guard let id = service.activeRecordID, service.isRunning, cancellation.insert(id).inserted else { return }
+        UX.tapLight()
         service.cancel()
     }
 
@@ -416,6 +477,82 @@ final class FairPlayPresentation: ObservableObject {
         }
         detectionTasks[url] = task
         await task.value
+    }
+
+    /// Inspects a batch of uncached IPAs off `@MainActor` and commits all results
+    /// in a single `@Published` update instead of `2N` per-file redraws.
+    func detectBatch(_ urls: [URL], loadMetadataFor metadataURLs: [URL] = []) async {
+        let uniqueURLs = Array(Set(urls))
+        let uniqueMetaURLs = Array(Set(metadataURLs))
+        guard !uniqueURLs.isEmpty || !uniqueMetaURLs.isEmpty else { return }
+
+        let existingDetections = detections
+        let existingIdentities = detectedIdentities
+        let existingMeta = localMetadata
+        let existingMetaIdentities = metadataIdentities
+
+        let batch = await Task.detached(priority: .utility) { () -> (
+            [(URL, IPADetection, String?)],
+            [(URL, StandalonePackageMeta, String?)]
+        ) in
+            var newDetections: [(URL, IPADetection, String?)] = []
+            var newMetadata: [(URL, StandalonePackageMeta, String?)] = []
+
+            for url in uniqueMetaURLs {
+                if Task.isCancelled { break }
+                let id = PackageOutputPolicy.identity(url)
+                if existingMeta[url] != nil, existingMetaIdentities[url] == id { continue }
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                let inspected = try? PackageService.inspect(url)
+                let iconFolder = LocalResources.support.appendingPathComponent("StandaloneIcons", isDirectory: true)
+                let key = "\(PackageService.safeName(url.deletingPathExtension().lastPathComponent))-\(bytes).png"
+                let iconTarget = iconFolder.appendingPathComponent(key)
+                var iconURL: URL? = FileManager.default.fileExists(atPath: iconTarget.path) ? iconTarget : nil
+                if iconURL == nil, let png = try? PackageIconService.png(from: url) {
+                    try? FileManager.default.createDirectory(at: iconFolder, withIntermediateDirectories: true)
+                    if (try? png.write(to: iconTarget, options: .atomic)) != nil {
+                        iconURL = iconTarget
+                    }
+                }
+                let rawName = inspected?.name ?? url.deletingPathExtension().lastPathComponent
+                let meta = StandalonePackageMeta(
+                    name: rawName,
+                    version: inspected?.version ?? "",
+                    bundleID: inspected?.bundleID ?? "",
+                    bytes: bytes,
+                    iconURL: iconURL
+                )
+                newMetadata.append((url, meta, id))
+            }
+
+            for url in uniqueURLs {
+                if Task.isCancelled { break }
+                let id = PackageOutputPolicy.identity(url)
+                if existingDetections[url] != nil, existingIdentities[url] == id { continue }
+                let result = IPAInspector.inspect(url: url)
+                newDetections.append((url, result, id))
+            }
+            return (newDetections, newMetadata)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        if !batch.1.isEmpty {
+            var nextMeta = localMetadata
+            for (url, meta, id) in batch.1 {
+                nextMeta[url] = meta
+                metadataIdentities[url] = id
+            }
+            localMetadata = nextMeta
+        }
+        if !batch.0.isEmpty {
+            var nextDetections = detections
+            for (url, result, id) in batch.0 {
+                nextDetections[url] = result
+                detectedIdentities[url] = id
+            }
+            detections = nextDetections
+        }
     }
 
     func loadMetadata(for url: URL) async {

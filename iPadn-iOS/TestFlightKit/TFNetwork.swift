@@ -69,7 +69,12 @@ public enum TFNet {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 600
-        if let cookieStorage { configuration.httpCookieStorage = cookieStorage }
+        configuration.httpCookieStorage = cookieStorage
+        if cookieStorage == nil {
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.urlCache = nil
+        }
         switch mode {
         case .proxy:
             break
@@ -116,6 +121,9 @@ public enum TFNet {
         if acceptCookies {
             cfg.httpCookieAcceptPolicy = .always
             cfg.httpShouldSetCookies = true
+        } else {
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.httpShouldSetCookies = false
         }
         return (URLSession(configuration: cfg), true)
     }
@@ -150,8 +158,10 @@ public enum TFNet {
             let (retryData, retryHTTP) = try await performOnce(request, direct: true,
                                                                cookieStorage: cookieStorage,
                                                                acceptCookies: acceptCookies)
-            didBypassProxy = true
-            TFLog.append("net: proxy bypass（系统代理不可用时改走直连）")
+            if retryHTTP.statusCode > 0 && retryHTTP.statusCode < 500 {
+                didBypassProxy = true
+                TFLog.append("net: proxy bypass（系统代理不可用时改走直连）")
+            }
             return (retryData, retryHTTP)
         }
     }

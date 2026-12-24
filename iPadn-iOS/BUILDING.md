@@ -1,20 +1,16 @@
 # 自行编译 iPadn
 
-iPadn 是一个 SwiftUI 应用，最低支持 iOS / iPadOS 16（原生安装需 17.4+，实时活动需 16.1+，本机配对需 27+），适用于 iPhone 和 iPad。当前版本号为 2.3.5（build 41）。GitHub Issues 已关闭，新版安装包与源码优先在官方 Telegram 频道 https://t.me/ipadn_official 发布，问题反馈请前往频道对应版本贴文下方。
+iPadn 是一个 SwiftUI 应用，最低支持 iOS / iPadOS 16（原生安装需 17.4+，实时活动需 16.1+，本机配对需 27+），适用于 iPhone 和 iPad。当前版本号为 **2.4.6（build 52）**。自 `v2.3.6` 起，公开 GitHub 仓库归档停留在 `v2.3.5`，官方编译版未签名完整版 IPA（自 `v2.4.4` 起不再单独发布 Lite 精简版）与同版本 GPL-2.0 主仓库源码归档面向通过爱发电（https://afdian.com/a/mengangs ，一次性赞助非强制按月，也欢迎多选月份多多支持）或海外 USDT 核验后的赞助群与 `@ipadn_bot` 提供，版本更新公告见官方 Telegram 频道 https://t.me/ipadn_official，问题反馈可使用应用内「设置 › 问题反馈」或专属 [`@ipadnbug_bot`](https://t.me/ipadnbug_bot)。
 
-## GitHub 云编译（无需本地 Mac）
+## 云编译与本地发布说明
 
-日常构建和发布使用 GitHub Actions 的 macOS runner（`xcode-27`），不需要本地 Mac。推送到 `main` 或提交 PR 后会自动编译和测试；也可以在 Actions 中手动运行 **Build iPadn**，勾选 `run_tests` 和 `publish_release` 发布新版。
-
-日常构建执行完整 `iPadnTests`（含安装、认证、FairPlay 解密、加密备份、签名组件和布局测试）。界面交互测试 `iPadnUITests` 可在手动运行时同时勾选 `run_tests` 和 `run_ui_tests` 执行。
-
-安装包在检查与单元测试全部通过后才发布，发布完成后自动调用 `scripts/generate_altstore_source.py` 同步根目录 `altstore-source.json`。
+公开仓库 `mengangs/ipadn` 的 `main` 分支及 GitHub Actions / AltStore 源均归档停留在 `v2.3.5`。若你在自有分支或 Fork 上自行编译，仍可使用仓库内的 GitHub Actions macOS 工作流或本地 Mac / Windows + WSL (`xtool`) 进行构建与测试。
 
 下文的 Mac 和 Xcode 要求仅适用于自行在本地编译。
 
 ## 准备
 
-Windows + WSL 使用 `xtool` 本地真机调试构建时，底层通过仓库根目录本地构建配置同时链接 `FairPlayCore` C 模块（`iPadn-iOS/FairPlayCore/`）与 `libipadn_native.a`；构建未签名 IPA 后须先运行 `scripts/xtool_postbuild.py` 修正 `LC_BUILD_VERSION` 的 SDK 标记（保留最小支持版本并确保 `CADisableMinimumFrameDurationOnPhone=true`），随后可执行 `scripts/verify_ipa.py`（支持 `--min-sdk 26.0 --require-high-refresh`）再签名安装，避免触发旧界面兼容模式。云端 Xcode 构建无需这一步。
+Windows + WSL 使用 `xtool` 本地真机调试构建时，底层通过仓库根目录本地构建配置同时链接 `FairPlayCore` C 模块（`iPadn-iOS/FairPlayCore/`）与 `libipadn_native.a`；构建未签名 IPA 后须先运行 `scripts/xtool_postbuild.py` 修正 `LC_BUILD_VERSION` 的 SDK 标记（保留最小支持版本并确保 `CADisableMinimumFrameDurationOnPhone=true`），随后可执行 `scripts/verify_ipa.py`（支持 `--min-sdk 27.2 --require-high-refresh`）再签名安装，避免触发旧界面兼容模式。云端 Xcode 构建无需这一步。
 
 - 一台装有 Xcode 26 或 Xcode 27 的 Mac
 - Python 3（含 Node.js 用于运行 `runtime_smoke_test.cjs`）
@@ -51,7 +47,7 @@ python3 scripts/generate_project.py
 python3 scripts/verify_project.py
 ```
 
-`generate_project.py` 会将 `FairPlayCore` C 模块（`FairPlayCore/FairPlayCore.c` 与 `FairPlayCore/include/module.modulemap`）、应用主目标 `iPadn`、实时活动与小组件扩展 `iPadnLiveActivity`，以及测试目标统一写入 `iPadn.xcodeproj/project.pbxproj`。`verify_project.py` 会同时核验 `FairPlayCore` 接入、三段式版本号与构建号一致性、`SAPRuntime` 文件校验和、内置许可证文件及全部 11 种语言的本地化完整性。
+`generate_project.py` 会将 `FairPlayCore` C 模块（`FairPlayCore/FairPlayCore.c` 与 `FairPlayCore/include/module.modulemap`）、应用主目标 `iPadn`、实时活动与小组件扩展 `iPadnLiveActivity`、可选本机回环扩展 `iPadnLoopback`，以及测试目标统一写入 `iPadn.xcodeproj/project.pbxproj`。`verify_project.py` 会同时核验 `FairPlayCore` 接入、三段式版本号与构建号一致性、`SAPRuntime` 文件校验和、内置许可证文件及全部 11 种语言的本地化完整性。
 
 `PairingActivityAttributes` 在主应用（`iPadn/Services`）和扩展 `iPadnLiveActivity` 中各有一份，ActivityKit 按类型名匹配，两份的字段必须保持一致；主应用与扩展共享 App Group 时必须保持权限与结构体定义同步。
 
@@ -114,21 +110,21 @@ python3 iPadn-iOS/scripts/verify_project.py
 python3 -I iPadn-iOS/scripts/compile_reveal_animations.py --check
 node iPadn-iOS/scripts/runtime_smoke_test.cjs
 python3 tools/run_record_store_checks.py
+python3 tools/check_quality_gates.py
 python3 tools/fairplay_ui_catalog.py
 ```
 
-在安装了 `swiftc` 的环境中（如 GitHub Actions macOS 或 WSL Swift 工具链），还可以单独编译运行脱敏策略检查：
+在安装了 `swiftc` 的环境中（如 GitHub Actions macOS 或 WSL Swift 工具链），还可以单独编译运行脱敏策略与 SINF 转移检查：
 
 ```bash
-swiftc iPadn-iOS/iPadn/Views/DiagnosticRedactor.swift iPadn-iOS/iPadn/Views/PackageOutputPolicy.swift tools/tests/fairplay_redaction_checks.swift -o /tmp/fp_redact_check
-/tmp/fp_redact_check
+swiftc -parse-as-library tools/tests/fairplay_redaction_checks.swift iPadn-iOS/iPadn/Views/DiagnosticRedactor.swift iPadn-iOS/iPadn/Views/PackageOutputPolicy.swift -o /tmp/fp_redact_check && /tmp/fp_redact_check
+swiftc -parse-as-library tools/tests/sinf_transfer_checks.swift iPadn-iOS/iPadn/Services/FairPlay/FairPlayEnrollmentModel.swift iPadn-iOS/iPadn/Services/FairPlay/SINFTransferService.swift -o /tmp/sinf_checks && /tmp/sinf_checks
 ```
 
-IPA 打包后可使用以下脚本做完整校验（标准版与 `--lite` 精简版）：
+IPA 打包后可使用以下脚本做完整校验：
 
 ```bash
-python3 iPadn-iOS/scripts/verify_ipa.py --min-sdk 26.0 --require-high-refresh <ipa路径>
-python3 iPadn-iOS/scripts/verify_ipa.py --lite --min-sdk 26.0 --require-high-refresh <lite-ipa路径>
+python3 iPadn-iOS/scripts/verify_ipa.py --min-sdk 27.2 --require-high-refresh <ipa路径>
 python3 tools/fp_ipa_check.py <ipa路径>
 ```
 
@@ -138,16 +134,16 @@ python3 tools/fp_ipa_check.py <ipa路径>
 
 Windows/WSL 使用 `xtool` 进行本地包调试签名前，请先执行仓库根目录本地工具 `scripts/xtool_postbuild.py`，修正 SDK 标记并保留 `CADisableMinimumFrameDurationOnPhone=true`（与生产 `iPadn/Info.plist` 一致），避免进入旧界面兼容模式或限制高刷；Xcode/CI 包直接使用生产配置。
 
-## 持续集成
+## 持续集成（Fork / 自有工作流参考）
 
-GitHub Actions 会对每个 PR 和 `main` 分支执行设备编译、IPA 检查和模拟器测试，并上传以下产物（界面效果以真机检查为准）：
+若在自有仓库启用 GitHub Actions，工作流会对 PR 和 `main` 分支执行设备编译、IPA 检查和模拟器测试，并上传以下产物（界面效果以真机检查为准）：
 
 | 产物 | 内容 |
 | --- | --- |
-| `iPadn-unsigned-ipa` | 未签名标准版安装包与校验信息 |
+| `iPadn-unsigned-ipa` | 官方未签名完整版安装包与校验信息 |
 | `iPadn-build-diagnostics` | 构建日志与测试结果 |
 
-手动运行工作流并勾选 `run_tests` 与 `publish_release`，会在全部检查通过后发布 GitHub Release，发布说明取自仓库根目录的 `RELEASE_NOTES.md`，随后自动生成 `iPadn-<version>-lite-unsigned.ipa` 并通过 `scripts/generate_altstore_source.py` 更新 `altstore-source.json`。已存在的同名 Release 不会被覆盖；推送 `v*` 标签触发发布时使用该标签对应的源码，并要求标签与 IPA 三段版本号完全一致。
+> 注：官方公开归档仓库 `mengangs/ipadn` 永久停留在 `v2.3.5`（不再触发 CI 或更新 `altstore-source.json`）；自 `v2.4.4` 起不再单独构建 Lite 精简版。若使用个人免费 Apple ID 自签且 App ID 名额紧张，可在签名工具内移除扩展（`iPadnLiveActivity` / `iPadnLoopback`）仅占 1 个名额。
 
 发布前手动运行应开启 `run_tests`、`run_ui_tests`；只能发布完整检查通过的同一提交产物，核对源码、SHA-256、IPA 校验和测试摘要。
 
@@ -159,6 +155,7 @@ Windows 手动发布说明必须从 UTF-8 文件生成并通过 `gh release ... 
 
 - **历史版本来源**：接口返回包含 `external_identifier` 与 `bundle_version` 字段的列表即可，可在应用设置中添加。
 - **下架应用名称目录**：`iPadn/Resources/app-name-directory.json`，每条记录包含 `id`、`name`、`aliases`、`platform`（`itunes` / `atv9`）和可核对的 `source`。只收录名称与 App ID 的对应关系，不收录下载链接或账号信息。
+- **应用内问题反馈直连（可选）**：`FeedbackService` 从 `Info.plist` 读取可选的 `iPadnFeedbackEndpoint`（仅 `https://`）与 `iPadnFeedbackToken`；源码仓库与社区自行编译版本默认不包含任何私有地址，界面自动优雅回退为「复制反馈内容 / 导出脱敏反馈文件 / `@ipadnbug_bot`」。
 
 第三方组件及许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
@@ -170,9 +167,9 @@ Windows 手动发布说明必须从 UTF-8 文件生成并通过 `gh release ... 
 
 ## iPadn 更新检查
 
-优先使用 GitHub Releases API；请求失败、限流或返回异常数据时改读该仓库的公开 Atom 发布订阅。只接受本仓库的正式三段版本号，使用发布流程约定的 IPA 文件名。检查到的版本与当前安装版本相同时显示「已是最新版本」；两个通道都失败才提示检查失败，不把缓存或安装来源当作检查成功的依据。
+自 `v2.3.6` 起，应用内更新检查依次通过三路容灾通道读取 `mengangs/ipadn` 孤儿分支 `updates` 上的纯元信息 `version.json`（`raw.githubusercontent.com` → `cdn.jsdelivr.net` → GitHub Contents API，绝不含 `.ipa` 直链）。只接受正式三段版本号：检查到的版本与当前安装版本相同时显示「已是最新版本」；发现新版时展示更新说明并引导跳转爱发电与 `@ipadn_bot`；全部通道都失败才提示检查失败，不把缓存或安装来源当作检查成功的依据。
 
-诊断信息会记录 API 和订阅通道各自的 HTTP 状态、格式及是否限流，不包含响应正文或任意响应头。
+诊断信息会记录各通道的 HTTP 状态与格式，不包含响应正文或任意响应头。
 
 ## 认证参考与验证范围
 

@@ -11,16 +11,31 @@ final class AppLock: ObservableObject {
 
     enum Method { case faceID, touchID, passcode, unavailable }
 
-    /// How this device can confirm its owner.
+    private static var cachedMethod: Method?
+
+    /// Clears the cached biometry/passcode evaluation (called on scene foreground/background).
+    static func invalidateMethodCache() {
+        cachedMethod = nil
+    }
+
+    /// How this device can confirm its owner. Cached for the current foreground session
+    /// to avoid repeated synchronous `LAContext.canEvaluatePolicy` IPCs in SwiftUI `body`.
     static var method: Method {
+        if let cachedMethod { return cachedMethod }
         let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return .unavailable }
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        switch context.biometryType {
-        case .faceID: return .faceID
-        case .touchID: return .touchID
-        default: return .passcode
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+            cachedMethod = .unavailable
+            return .unavailable
         }
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        let resolved: Method
+        switch context.biometryType {
+        case .faceID: resolved = .faceID
+        case .touchID: resolved = .touchID
+        default: resolved = .passcode
+        }
+        cachedMethod = resolved
+        return resolved
     }
 
     static var unlockTitle: LocalizedStringKey {
@@ -35,10 +50,31 @@ final class AppLock: ObservableObject {
     /// The system prompt makes the scene inactive; that is not leaving the app.
     private var authenticating = false
     private var leftAt: Date?
-    private var window: UIWindow?
+    private var windows: [ObjectIdentifier: UIWindow] = [:]
+    private var sceneObservers: [NSObjectProtocol] = []
+    private var lastActive = true
+    private var lastBackground = false
+    private var hasConfigured = false
     private var enabled = false
     private var delay: TimeInterval = 0
     private var appearance = "system"
+
+    private init() {
+        let names: [Notification.Name] = [
+            UIScene.willConnectNotification,
+            UIScene.didActivateNotification,
+            UIScene.didDisconnectNotification
+        ]
+        for name in names {
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateCover(active: self.lastActive, background: self.lastBackground)
+                }
+            }
+            sceneObservers.append(token)
+        }
+    }
 
     /// Called with the settings at launch and whenever they change.
     func configure(enabled: Bool, delay: Int, appearance: String, launching: Bool) {
@@ -47,31 +83,54 @@ final class AppLock: ObservableObject {
         self.delay = TimeInterval(max(0, delay))
         self.appearance = appearance
         if !self.enabled { locked = false }
-        else if launching { locked = true }
-        updateCover(active: true)
-        window?.overrideUserInterfaceStyle = style
+        else if launching || !hasConfigured { locked = true }
+        hasConfigured = true
+        updateCover(active: lastActive, background: lastBackground)
+        for cover in windows.values {
+            cover.overrideUserInterfaceStyle = style
+        }
+    }
+
+    /// Evaluates whether an incoming AppIntent / background entry must be
+    /// blocked behind authentication (accounting for background lock delay).
+    func shouldRequireUnlock() -> Bool {
+        guard enabled, Self.method != .unavailable else { return false }
+        if locked { return true }
+        if let left = leftAt, Date().timeIntervalSince(left) >= delay {
+            locked = true
+            updateCover(active: lastActive, background: lastBackground)
+            return true
+        }
+        if UIApplication.shared.applicationState != .active, delay == 0 {
+            locked = true
+            updateCover(active: lastActive, background: lastBackground)
+            return true
+        }
+        return false
     }
 
     func sceneChanged(to phase: ScenePhase) {
         switch phase {
         case .background:
+            Self.invalidateMethodCache()
             if leftAt == nil { leftAt = Date() }
-            updateCover(active: false)
+            updateCover(active: false, background: true)
         case .inactive:
-            updateCover(active: false)
+            updateCover(active: false, background: false)
         case .active:
+            Self.invalidateMethodCache()
             if Self.method == .unavailable {
                 locked = false
                 leftAt = nil
-                updateCover(active: true)
+                updateCover(active: true, background: false)
                 return
             }
             // Only a return from the background asks again: the scene also
             // turns active when a cancelled prompt goes away.
-            guard let left = leftAt else { updateCover(active: true); return }
+            guard let left = leftAt else { updateCover(active: true, background: false); return }
             leftAt = nil
             if enabled, Date().timeIntervalSince(left) >= delay { locked = true }
-            updateCover(active: true)
+            updateCover(active: true, background: false)
             if locked { Task { await unlock() } }
         @unknown default: break
         }
@@ -99,13 +158,13 @@ final class AppLock: ObservableObject {
     func unlock() async {
         if Self.method == .unavailable {
             locked = false
-            updateCover(active: true)
+            updateCover(active: true, background: false)
             return
         }
         guard locked, UIApplication.shared.applicationState == .active else { return }
         if await authenticate(reason: AppText.text("解锁 iPadn")) {
             locked = false
-            updateCover(active: true)
+            updateCover(active: true, background: false)
         }
     }
 
@@ -113,22 +172,53 @@ final class AppLock: ObservableObject {
         switch appearance { case "light": return .light; case "dark": return .dark; default: return .unspecified }
     }
 
-    private func updateCover(active: Bool) {
-        let visible = enabled && (locked || (!active && !authenticating))
-        if visible, window == nil {
-            guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
-            let cover = UIWindow(windowScene: scene)
-            cover.windowLevel = .alert + 1
-            cover.overrideUserInterfaceStyle = style
-            let host = UIHostingController(rootView: AppLockScreen(lock: self))
-            host.view.backgroundColor = .systemBackground
-            cover.rootViewController = host
-            cover.makeKeyAndVisible()
-            window = cover
-        } else if !visible, let cover = window {
-            window = nil
+    private func updateCover(active: Bool, background: Bool = false) {
+        lastActive = active
+        lastBackground = background
+        let visible = enabled && (locked || background || (!active && !authenticating))
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let connectedIDs = Set(scenes.map { ObjectIdentifier($0) })
+
+        for (id, cover) in windows where !connectedIDs.contains(id) {
+            windows.removeValue(forKey: id)
             cover.isHidden = true
-            cover.windowScene?.windows.first { $0 !== cover && !$0.isHidden }?.makeKey()
+        }
+
+        if visible {
+            for scene in scenes {
+                let id = ObjectIdentifier(scene)
+                if let existing = windows[id] {
+                    existing.overrideUserInterfaceStyle = style
+                    if existing.isHidden {
+                        if locked { existing.makeKeyAndVisible() }
+                        else { existing.isHidden = false }
+                    } else if locked && !existing.isKeyWindow {
+                        existing.makeKey()
+                    }
+                } else {
+                    let cover = UIWindow(windowScene: scene)
+                    cover.windowLevel = .alert + 1
+                    cover.overrideUserInterfaceStyle = style
+                    let host = UIHostingController(rootView: AppLockScreen(lock: self))
+                    host.view.backgroundColor = .systemBackground
+                    cover.rootViewController = host
+                    // Avoid stealing key-window focus during passive `.inactive` privacy shielding
+                    // (e.g. iPad Split View divider drag, Stage Manager focus switch, or Duo fold/unfold).
+                    if locked {
+                        cover.makeKeyAndVisible()
+                    } else {
+                        cover.isHidden = false
+                    }
+                    windows[id] = cover
+                }
+            }
+        } else if !windows.isEmpty {
+            let activeCovers = windows
+            windows.removeAll()
+            for cover in activeCovers.values {
+                cover.isHidden = true
+                cover.windowScene?.windows.first { $0 !== cover && !$0.isHidden }?.makeKey()
+            }
         }
     }
 }
@@ -138,13 +228,22 @@ struct AppLockScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var shown = false
     /// The icon the Home Screen shows: its style, and its light or dark look.
-    private let icon = AppIconService().current
+    private let icon = AppIconService.shared.current
     private var brand: String { icon.style.preview }
     private var iconScheme: ColorScheme {
         switch icon.theme {
         case .light: return .light
         case .dark: return .dark
-        case .automatic: return UIScreen.main.traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        case .automatic:
+            guard #available(iOS 18, *) else { return .light }
+            let style = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first(where: { $0.activationState == .foregroundActive })?.screen.traitCollection.userInterfaceStyle
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .first?.screen.traitCollection.userInterfaceStyle
+            if let style { return style == .dark ? .dark : .light }
+            return colorScheme
         }
     }
     private var symbol: String {

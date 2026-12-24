@@ -107,7 +107,7 @@ with zipfile.ZipFile(ipa) as archive:
     assert set(info['UIDeviceFamily']) == {1, 2}, 'Both iPhone and iPad must be supported'
     for key in ['CFBundleIcons', 'CFBundleIcons~ipad']:
         icons = info[key]
-        assert icons['CFBundlePrimaryIcon']['CFBundleIconName'] == 'AppIcon', key
+        assert icons['CFBundlePrimaryIcon']['CFBundleIconName'] in ('AppIcon', 'AppIconFlatDark'), key
         for name in ALTERNATE_ICONS:
             alternate = icons['CFBundleAlternateIcons'][name]
             assert alternate['CFBundleIconFiles'], 'Missing standalone alternate icon declaration: ' + key + ' ' + name
@@ -164,8 +164,11 @@ with zipfile.ZipFile(ipa) as archive:
     has_native_symbols = any(symbol in executable for symbol in native_symbols)
     native = has_native_symbols or (prefix + 'idevice-MIT.txt') in namelist
     extension = prefix + 'PlugIns/iPadnLiveActivity.appex/'
+    loopback_extension = prefix + 'PlugIns/iPadnLoopback.appex/'
     if args.lite:
-        assert not any(name.startswith(extension) for name in namelist), 'Lite IPA must not contain Live Activity extension'
+        assert not any(name.startswith(prefix + 'PlugIns/') and name.endswith('.appex/Info.plist') for name in namelist), (
+            'Lite IPA must not contain app extensions'
+        )
     if native or os.environ.get('IPADN_REQUIRE_NATIVE') == '1':
         for symbol in native_symbols:
             assert symbol in executable, 'Native installation symbol missing: ' + symbol.decode()
@@ -174,6 +177,9 @@ with zipfile.ZipFile(ipa) as archive:
             assert extension + 'Info.plist' in namelist, 'Missing pairing Live Activity extension'
             extension_info = plistlib.loads(archive.read(extension + 'Info.plist'))
             assert extension_info['CFBundleIdentifier'].endswith('.LiveActivity'), 'Unexpected extension identifier'
+            if loopback_extension + 'Info.plist' in namelist:
+                loopback_info = plistlib.loads(archive.read(loopback_extension + 'Info.plist'))
+                assert loopback_info['CFBundleIdentifier'].endswith('.Loopback'), 'Unexpected loopback extension identifier'
         assert info.get('NSSupportsLiveActivities') is True, 'Live Activities not declared'
         for service in ['_remotepairing._tcp', '_remotepairing-pairable-host._tcp']:
             assert service in info.get('NSBonjourServices', []), 'Missing Bonjour service declaration: ' + service

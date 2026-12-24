@@ -208,19 +208,30 @@ static int fp_parse_thin(int fd, uint64_t off, uint64_t size, fp_slice_t *s,
     }
     uint64_t pos = 0;
     uint64_t limit = mh.sizeofcmds;
-    for (uint32_t i = 0; i < mh.ncmds && pos + sizeof(struct load_command) <= limit; i++) {
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (pos + sizeof(struct load_command) > limit) {
+            free(cmds);
+            snprintf(err, errlen, "truncated load command %u", i);
+            return -1;
+        }
         struct load_command lc;
         memcpy(&lc, cmds + pos, sizeof lc);
         if (lc.cmdsize < sizeof(struct load_command) ||
             (lc.cmdsize & 3u) != 0 ||
             (uint64_t)lc.cmdsize > limit - pos) {
-            break;
+            free(cmds);
+            snprintf(err, errlen, "malformed load command %u (cmdsize=%u)", i, lc.cmdsize);
+            return -1;
         }
         if (lc.cmd == LC_ENCRYPTION_INFO_64 || lc.cmd == LC_ENCRYPTION_INFO) {
             size_t min_size = (lc.cmd == LC_ENCRYPTION_INFO_64)
                 ? sizeof(struct encryption_info_command_64)
                 : sizeof(struct encryption_info_command);
-            if (lc.cmdsize < min_size) break;
+            if (lc.cmdsize < min_size) {
+                free(cmds);
+                snprintf(err, errlen, "truncated encryption load command (cmdsize=%u)", lc.cmdsize);
+                return -1;
+            }
             struct encryption_info_command e;
             memcpy(&e, cmds + pos, sizeof e);
             if (!s->has_enc || s->cryptid == 0 || e.cryptid != 0) {
@@ -231,7 +242,11 @@ static int fp_parse_thin(int fd, uint64_t off, uint64_t size, fp_slice_t *s,
                 s->cryptid = e.cryptid;
             }
         } else if (lc.cmd == LC_CODE_SIGNATURE) {
-            if (lc.cmdsize < sizeof(struct linkedit_data_command)) break;
+            if (lc.cmdsize < sizeof(struct linkedit_data_command)) {
+                free(cmds);
+                snprintf(err, errlen, "truncated code signature load command (cmdsize=%u)", lc.cmdsize);
+                return -1;
+            }
             struct linkedit_data_command l;
             memcpy(&l, cmds + pos, sizeof l);
             s->cs_off = l.dataoff;
@@ -281,6 +296,7 @@ int fp_parse(const char *path, fp_slice_t *slices, int max, int *count,
         uint32_t n = OSSwapBigToHostInt32(fh.nfat_arch);
         if (n > 64) n = 64;
         uint64_t p = sizeof fh;
+        char last_detail[128] = {0};
         for (uint32_t i = 0; i < n && *count < max; i++) {
             uint64_t o = 0, sz = 0;
             uint32_t ct = 0;
@@ -300,11 +316,20 @@ int fp_parse(const char *path, fp_slice_t *slices, int max, int *count,
                 ct = OSSwapBigToHostInt32(fa.cputype);
             }
             if (!(ct & CPU_ARCH_ABI64)) continue; // 32-bit slices never execute here
-            if (st.st_size < 0 || o > (uint64_t)st.st_size || sz > (uint64_t)st.st_size - o) continue;
+            if (st.st_size < 0 || o > (uint64_t)st.st_size || sz > (uint64_t)st.st_size - o) {
+                snprintf(last_detail, sizeof last_detail, "fat slice out of bounds");
+                continue;
+            }
             char detail[128] = {0};
             if (fp_parse_thin(fd, o, sz, &slices[*count], detail, sizeof detail) == 0) {
                 (*count)++;
+            } else if (detail[0] != '\0') {
+                snprintf(last_detail, sizeof last_detail, "%s", detail);
             }
+        }
+        if (*count == 0) {
+            snprintf(err, errlen, "%s", last_detail[0] ? last_detail : "no valid 64-bit slice");
+            rc = -1;
         }
     } else if (magic == MH_MAGIC_64) {
         rc = fp_parse_thin(fd, 0, (uint64_t)st.st_size, &slices[0], err, errlen);
@@ -398,12 +423,21 @@ static const char *fp_attempt_reason(bool legacy, const fp_attempt_t *a) {
 #pragma mark - attempt
 
 void fp_attempt_describe(const fp_attempt_t *a, char *buf, size_t len) {
+    char mremap_desc[96];
+    if (a->mremap_ret == 0) {
+        snprintf(mremap_desc, sizeof mremap_desc, "0(ok)");
+    } else if (a->mmap_errno != 0 && a->mremap_errno == 0) {
+        snprintf(mremap_desc, sizeof mremap_desc, "skipped");
+    } else {
+        snprintf(mremap_desc, sizeof mremap_desc, "%d(%s)",
+                 a->mremap_ret,
+                 strerror(a->mremap_errno ? a->mremap_errno : EINVAL));
+    }
     snprintf(buf, len,
-             "%s%s mremap=%d(%s) mmap=%s pages=%llu/%llu changed=%d "
+             "%s%s mremap=%s mmap=%s pages=%llu/%llu changed=%d "
              "code %u->%u entropy %.2f->%.2f %.0fms verdict new=%s/legacy=%s",
              fp_mode_name(a->mode), a->addsigs ? "+sigs" : "",
-             a->mremap_ret,
-             a->mremap_ret == 0 ? "ok" : strerror(a->mremap_errno ? a->mremap_errno : EINVAL),
+             mremap_desc,
              a->mmap_errno ? strerror(a->mmap_errno) : "ok",
              (unsigned long long)a->pages_ok, (unsigned long long)a->pages_total,
              a->changed ? 1 : 0, a->ret_before, a->ret_after,

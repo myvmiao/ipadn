@@ -140,8 +140,15 @@ final class TFProductIndex: ObservableObject {
         var timer: Task<Void, Never>?
     }
 
-    @Published private(set) var items: [TFProductItem] = []
+    @Published private(set) var items: [TFProductItem] = [] {
+        didSet {
+            rebuildCanonicalIndex()
+            WidgetSnapshotBridge.shared.scheduleSync(reloadCommandCenter: true, reloadTFRadar: false)
+        }
+    }
     @Published private(set) var recentlyRestoredBundleIDs: Set<String> = []
+    private var byCanonicalPath: [String: TFProductItem] = [:]
+    private var byStandardizedPath: [String: TFProductItem] = [:]
     private var refreshTask: Task<Void, Never>?
     private var pendingRemovals: [UUID: StagedRemoval] = [:]
     nonisolated private static let stagingPrefix = "tf-removing-"
@@ -150,9 +157,32 @@ final class TFProductIndex: ObservableObject {
         sweepOrphanedRemovals()
     }
 
+    private func rebuildCanonicalIndex() {
+        var canonicalMap: [String: TFProductItem] = [:]
+        var standardizedMap: [String: TFProductItem] = [:]
+        canonicalMap.reserveCapacity(items.count)
+        standardizedMap.reserveCapacity(items.count * 2)
+        for item in items {
+            let canonical = PackageOutputPolicy.canonicalPath(item.fileURL)
+            canonicalMap[canonical] = item
+            standardizedMap[canonical] = item
+            standardizedMap[item.fileURL.standardizedFileURL.path] = item
+        }
+        byCanonicalPath = canonicalMap
+        byStandardizedPath = standardizedMap
+    }
+
     func item(forFile url: URL) -> TFProductItem? {
-        let canonical = PackageOutputPolicy.canonicalPath(url)
-        return items.first { PackageOutputPolicy.canonicalPath($0.fileURL) == canonical }
+        guard !items.isEmpty else { return nil }
+        let standardized = url.standardizedFileURL.path
+        if let hit = byStandardizedPath[standardized] { return hit }
+        if standardized.hasPrefix("/private/") {
+            if let hit = byStandardizedPath[String(standardized.dropFirst("/private".count))] { return hit }
+        } else if let hit = byStandardizedPath["/private" + standardized] {
+            return hit
+        }
+        guard standardized.contains("/TestFlight/") else { return nil }
+        return byCanonicalPath[PackageOutputPolicy.canonicalPath(url)]
     }
 
     func refresh() {
@@ -163,6 +193,7 @@ final class TFProductIndex: ObservableObject {
                 Self.scanOnDisk(productMap: productMap)
             }.value
             guard !Task.isCancelled, let self else { return }
+            guard self.items != scanned else { return }
             self.items = scanned
         }
     }
@@ -171,9 +202,14 @@ final class TFProductIndex: ObservableObject {
     /// `DownloadsView` and `PackagesView` transition from active download to completed
     /// with zero single-frame disappearances before the disk scan finishes.
     func registerCompleted(_ item: TFProductItem) {
-        items.removeAll {
-            $0.bundleID.caseInsensitiveCompare(item.bundleID) == .orderedSame
-                && $0.normalizedPlatform == item.normalizedPlatform
+        let canonical = PackageOutputPolicy.canonicalPath(item.fileURL)
+        items.removeAll { existing in
+            if PackageOutputPolicy.canonicalPath(existing.fileURL) == canonical {
+                return true
+            }
+            return existing.bundleID.caseInsensitiveCompare(item.bundleID) == .orderedSame
+                && existing.buildID == item.buildID
+                && existing.normalizedPlatform == item.normalizedPlatform
         }
         items.insert(item, at: 0)
         items.sort { $0.modifiedAt > $1.modifiedAt }
@@ -188,16 +224,38 @@ final class TFProductIndex: ObservableObject {
             return nil
         }
         let fm = FileManager.default
-        let buildDir = item.fileURL.deletingLastPathComponent()
-        let isBuildSubdir = buildDir.standardizedFileURL != bundleRoot.standardizedFileURL
-            && buildDir.deletingLastPathComponent().standardizedFileURL == bundleRoot.standardizedFileURL
-        let targetDir = isBuildSubdir ? buildDir : bundleRoot
+        let resolvedBundleRoot = bundleRoot.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedBuildDir = item.fileURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let isBuildSubdir = resolvedBuildDir != resolvedBundleRoot
+            && resolvedBuildDir.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == resolvedBundleRoot
+        let targetDir: URL
+        if isBuildSubdir {
+            targetDir = resolvedBuildDir
+        } else {
+            let siblings = (try? fm.contentsOfDirectory(atPath: resolvedBundleRoot.path)) ?? []
+            let hasOtherBuildsOrWork = siblings.contains { name in
+                if name.hasPrefix(".work") { return true }
+                if name == item.fileURL.lastPathComponent || name == "product.json" || name == "metadata.json" { return false }
+                var isDir: ObjCBool = false
+                let path = resolvedBundleRoot.appendingPathComponent(name).path
+                return fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+            }
+            if hasOtherBuildsOrWork {
+                delete(item)
+                return nil
+            }
+            targetDir = resolvedBundleRoot
+        }
         guard fm.fileExists(atPath: targetDir.path) else {
             delete(item)
             return nil
         }
         // Clean transient scratch files inside the target folder before staging.
-        try? fm.removeItem(at: targetDir.appendingPathComponent(".work", isDirectory: true))
+        if let contents = try? fm.contentsOfDirectory(at: targetDir, includingPropertiesForKeys: nil) {
+            for entry in contents where entry.lastPathComponent == ".work" || entry.lastPathComponent.hasPrefix(".work-") {
+                try? fm.removeItem(at: entry)
+            }
+        }
         LocalResources.ensureDirectoriesExist()
         let token = UUID()
         let created = Date()
@@ -237,36 +295,45 @@ final class TFProductIndex: ObservableObject {
 
     func undoRemovalGroup(_ tokens: [UUID]) throws {
         var restoredAny = false
+        defer {
+            if restoredAny {
+                items.sort { $0.modifiedAt > $1.modifiedAt }
+                TFHomeModel.shared.loadProducts()
+                FairPlayPresentation.shared.markFilesChanged()
+                refresh()
+            }
+        }
         for token in tokens.reversed() {
             guard let entry = pendingRemovals.removeValue(forKey: token) else { continue }
             entry.timer?.cancel()
             let fm = FileManager.default
             guard fm.fileExists(atPath: entry.stagedDir.path) else { continue }
-            let parent = entry.originalDir.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: entry.originalDir.path) {
-                // If a fresh download replaced it, keep the newer download and discard staged copy.
-                let staged = entry.stagedDir
-                Task.detached(priority: .utility) { try? FileManager().removeItem(at: staged) }
-                continue
+            do {
+                let parent = entry.originalDir.deletingLastPathComponent()
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: entry.originalDir.path) {
+                    // If a fresh download replaced it, keep the newer download and discard staged copy.
+                    let staged = entry.stagedDir
+                    Task.detached(priority: .utility) { try? FileManager().removeItem(at: staged) }
+                    continue
+                }
+                try fm.moveItem(at: entry.stagedDir, to: entry.originalDir)
+                if !items.contains(where: { $0.id == entry.item.id }) {
+                    items.append(entry.item)
+                }
+                let restoredID = entry.item.id
+                recentlyRestoredBundleIDs.insert(restoredID)
+                Task { @MainActor [weak self] in
+                    try? await compatSleep(milliseconds: Double(1600))
+                    self?.recentlyRestoredBundleIDs.remove(restoredID)
+                }
+                restoredAny = true
+            } catch {
+                var restoredEntry = entry
+                restoredEntry.timer = makeExpiryTimer(for: token, delay: UndoNotice.duration + 0.5)
+                pendingRemovals[token] = restoredEntry
+                throw error
             }
-            try fm.moveItem(at: entry.stagedDir, to: entry.originalDir)
-            if !items.contains(where: { $0.id == entry.item.id }) {
-                items.append(entry.item)
-            }
-            let restoredID = entry.item.id
-            recentlyRestoredBundleIDs.insert(restoredID)
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(1600))
-                self?.recentlyRestoredBundleIDs.remove(restoredID)
-            }
-            restoredAny = true
-        }
-        if restoredAny {
-            items.sort { $0.modifiedAt > $1.modifiedAt }
-            TFHomeModel.shared.loadProducts()
-            FairPlayPresentation.shared.markFilesChanged()
-            refresh()
         }
     }
 
@@ -284,10 +351,12 @@ final class TFProductIndex: ObservableObject {
     private func sweepOrphanedRemovals() {
         let activeNames = Set(pendingRemovals.keys.map { Self.stagingPrefix + $0.uuidString })
         let support = LocalResources.support
+        let preExisting = ((try? FileManager.default.contentsOfDirectory(at: support, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(Self.stagingPrefix) && !activeNames.contains($0.lastPathComponent) }
+        guard !preExisting.isEmpty else { return }
         Task.detached(priority: .utility) {
             let fm = FileManager()
-            guard let entries = try? fm.contentsOfDirectory(at: support, includingPropertiesForKeys: nil) else { return }
-            for url in entries where url.lastPathComponent.hasPrefix(Self.stagingPrefix) && !activeNames.contains(url.lastPathComponent) {
+            for url in preExisting {
                 try? fm.removeItem(at: url)
             }
         }
@@ -296,24 +365,43 @@ final class TFProductIndex: ObservableObject {
     /// Permanently deletes a single TestFlight IPA build on disk and synchronizes
     /// `TestFlightHomeView`, `DownloadsView`, and `PackagesView` immediately.
     func delete(_ item: TFProductItem) {
-        try? FileManager.default.removeItem(at: item.fileURL)
-        let buildDir = item.fileURL.deletingLastPathComponent()
-        if buildDir.lastPathComponent != item.bundleID {
-            try? FileManager.default.removeItem(at: buildDir)
-        }
-        if let bundleRoot = TFDownload.directoryURL(bundle: item.bundleID) {
-            let remaining = TFProducts.all(bundle: item.bundleID)
-            if remaining.isEmpty {
-                try? FileManager.default.removeItem(at: bundleRoot.appendingPathComponent(".work", isDirectory: true))
-                for suffix in [".ipa", "-transport.bin", "-base.ipa", "-applezip.ipa"] {
-                    try? FileManager.default.removeItem(at: bundleRoot.appendingPathComponent(item.bundleID + suffix))
-                }
-            }
-        }
+        Self.removeFilesOnDisk(fileURL: item.fileURL, bundleID: item.bundleID)
+        finishDelete(item)
+    }
+
+    /// Offloads the TestFlight IPA file deletion to a background task before updating UI state.
+    func deleteAsync(_ item: TFProductItem) async {
+        let fileURL = item.fileURL
+        let bundleID = item.bundleID
+        await Task.detached(priority: .utility) {
+            Self.removeFilesOnDisk(fileURL: fileURL, bundleID: bundleID)
+        }.value
+        finishDelete(item)
+    }
+
+    private func finishDelete(_ item: TFProductItem) {
         items.removeAll { $0.id == item.id }
         TFHomeModel.shared.didDeleteProduct(appID: item.appID, bundleID: item.bundleID)
         FairPlayPresentation.shared.markFilesChanged()
         refresh()
+    }
+
+    nonisolated private static func removeFilesOnDisk(fileURL: URL, bundleID: String) {
+        let fm = FileManager()
+        try? fm.removeItem(at: fileURL)
+        let buildDir = fileURL.deletingLastPathComponent()
+        if buildDir.lastPathComponent != bundleID {
+            try? fm.removeItem(at: buildDir)
+        }
+        if let bundleRoot = TFDownload.directoryURL(bundle: bundleID) {
+            let remaining = TFProducts.all(bundle: bundleID)
+            if remaining.isEmpty {
+                try? fm.removeItem(at: bundleRoot.appendingPathComponent(".work", isDirectory: true))
+                for suffix in [".ipa", "-transport.bin", "-base.ipa", "-applezip.ipa"] {
+                    try? fm.removeItem(at: bundleRoot.appendingPathComponent(bundleID + suffix))
+                }
+            }
+        }
     }
 
     nonisolated private static func scanOnDisk(productMap: [String: String]) -> [TFProductItem] {
@@ -357,11 +445,11 @@ final class TFProductIndex: ObservableObject {
             guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             let allProducts = TFProducts.all(bundle: bundle)
             let flatIPA = folder.appendingPathComponent(bundle + ".ipa")
-            let candidates: [(buildID: String, ipa: URL, recordedPlatform: String?)]
+            let candidates: [(buildID: String, ipa: URL, recordedPlatform: String?, recordedVersion: String?)]
             if !allProducts.isEmpty {
-                candidates = allProducts.map { ($0.buildID, $0.ipa, $0.platform) }
+                candidates = allProducts.map { ($0.buildID, $0.ipa, $0.platform, $0.version) }
             } else if fm.fileExists(atPath: flatIPA.path) {
-                candidates = [("", flatIPA, nil)]
+                candidates = [("", flatIPA, nil, nil)]
             } else {
                 continue
             }
@@ -373,9 +461,11 @@ final class TFProductIndex: ObservableObject {
             let iconURL = TFIcon.cached(appID: appID)
             let iconColors = detail?.iconAsset?.colors ?? TFIcon.cachedAsset(appID: appID)?.colors
 
-            var seenPlatforms = Set<String>()
+            var seenPaths = Set<String>()
             for candidate in candidates {
                 let ipa = candidate.ipa
+                let canonical = PackageOutputPolicy.canonicalPath(ipa)
+                guard seenPaths.insert(canonical).inserted else { continue }
                 let quick = PackageInfoService.quickBuildInfo(ipa)
                 let resolvedPlatform: String = {
                     if let p = candidate.recordedPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !p.isEmpty {
@@ -383,7 +473,6 @@ final class TFProductIndex: ObservableObject {
                     }
                     return quick?.platformKey ?? "ios"
                 }()
-                guard seenPlatforms.insert(resolvedPlatform).inserted else { continue }
 
                 let attrs = try? fm.attributesOfItem(atPath: ipa.path)
                 let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
@@ -399,20 +488,18 @@ final class TFProductIndex: ObservableObject {
                     return inspected?.name ?? bundle
                 }()
 
+                // Prefer each build's own Info.plist / product.json metadata so coexisting builds display distinct versions.
                 let shortVersion: String = {
-                    if !isNativeIOS, let v = inspected?.version, !v.isEmpty { return v }
-                    return installMeta?.shortVersion
-                        ?? (inspected?.version.isEmpty == false ? inspected?.version : nil)
-                        ?? (detail?.shortVersion.isEmpty == false ? detail?.shortVersion : nil)
-                        ?? ""
+                    if let v = inspected?.version, !v.isEmpty { return v }
+                    if let v = candidate.recordedVersion, !v.isEmpty { return v }
+                    if isNativeIOS, let v = installMeta?.shortVersion, !v.isEmpty { return v }
+                    return (detail?.shortVersion.isEmpty == false ? detail?.shortVersion : nil) ?? ""
                 }()
 
                 let buildVersion: String = {
-                    if !isNativeIOS, let b = inspected?.bundleVersion, !b.isEmpty { return b }
-                    return installMeta?.buildVersion
-                        ?? (inspected?.bundleVersion?.isEmpty == false ? inspected?.bundleVersion : nil)
-                        ?? (detail?.buildVersion.isEmpty == false ? detail?.buildVersion : nil)
-                        ?? ""
+                    if let b = inspected?.bundleVersion, !b.isEmpty { return b }
+                    if isNativeIOS, let b = installMeta?.buildVersion, !b.isEmpty { return b }
+                    return (detail?.buildVersion.isEmpty == false ? detail?.buildVersion : nil) ?? ""
                 }()
 
                 found.append(TFProductItem(

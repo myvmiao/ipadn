@@ -10,7 +10,7 @@ struct PackageLibraryRow: View {
     var iconSize: CGFloat = 54
     var trailingNote: String? = nil
     var badge: String? = nil
-    var badgeTint: Color = .blue
+    var badgeTint: Color = UX.tint
     var isTestFlight: Bool = false
     var platform: String? = nil
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -27,13 +27,14 @@ struct PackageLibraryRow: View {
                                     .font(.body.weight(.medium))
                                     .fixedSize(horizontal: false, vertical: true)
                                 if let badge, !badge.isEmpty {
-                                    TagBadge(text: LocalizedStringKey(badge), tint: badgeTint)
+                                    TagBadge(text: LocalizedStringKey(badge), tint: badgeTint, flexibleWidth: true)
                                 }
                             }
                             if let trailingNote, !trailingNote.isEmpty {
                                 Text(verbatim: trailingNote)
                                     .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -50,13 +51,16 @@ struct PackageLibraryRow: View {
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                             if let badge, !badge.isEmpty {
-                                TagBadge(text: LocalizedStringKey(badge), tint: badgeTint)
+                                TagBadge(text: LocalizedStringKey(badge), tint: badgeTint, flexibleWidth: true)
+                                    .layoutPriority(1)
                             }
                             if let trailingNote, !trailingNote.isEmpty {
                                 Spacer(minLength: 4)
                                 Text(verbatim: trailingNote)
                                     .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
                             }
                         }
                         rowDetails
@@ -77,7 +81,7 @@ struct PackageLibraryRow: View {
                         .frame(minWidth: 15)
                 }
                 if let platform, !platform.isEmpty {
-                    PlatformGlyph(platform: platform, size: 13)
+                    PlatformGlyph(platform: platform, size: 14)
                         .frame(minWidth: 15)
                 }
                 if !metadata.isEmpty {
@@ -106,6 +110,7 @@ struct PackageLibraryRow: View {
 
 struct DecryptLiveSummary: View {
     @ObservedObject private var service = FairPlayHub.shared.service
+    @ObservedObject private var liveProgress = FairPlayHub.shared.service.liveProgress
     @ObservedObject private var records = DecryptRecordStore.shared
     @ObservedObject private var ui = FairPlayPresentation.shared
     @EnvironmentObject private var manager: DownloadManager
@@ -113,7 +118,9 @@ struct DecryptLiveSummary: View {
         if service.isRunning, let id = service.activeRecordID {
             let record = records.records.first(where: { $0.id == id })
             let icon = record.flatMap { ui.iconURL(for: $0, manager: manager) }
-            Section("正在处理") {
+            Section(service.batchTotalCount > 1
+                    ? AppText.text("正在批量解密（\(min(service.batchCompletedCount + 1, service.batchTotalCount))/\(service.batchTotalCount)）")
+                    : AppText.text("正在处理")) {
                 CompatNavigationLink(value: PackageRoute.record(id)) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 12) {
@@ -135,6 +142,8 @@ struct DecryptLiveSummary: View {
                             Text("约 \(Int(service.fraction * 100))%")
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
                         }
                         ProgressView(value: service.fraction)
                             .tint(UX.tint)
@@ -144,19 +153,18 @@ struct DecryptLiveSummary: View {
                             Text(verbatim: ui.isCancelling
                                  ? AppText.text("将在当前操作安全结束后停止。")
                                  : PackageStage.shortDetail(service.detail))
-                                .font(.footnote)
+                                .font(.footnote.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                             Spacer(minLength: 0)
                             if ui.canCancel {
                                 Text("取消")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(UX.Semantic.dangerText)
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .padding(.vertical, 5)
                                     .background(Color.red.opacity(0.12), in: Capsule())
-                                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                                    .contentShape(Rectangle())
+                                    .contentShape(Rectangle().inset(by: -8))
                                     .tactileNavigationTap { ui.cancel() }
                                     .accessibilityAddTraits(.isButton)
                                     .accessibilityLabel("取消解密")

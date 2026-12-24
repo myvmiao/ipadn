@@ -49,19 +49,33 @@ enum StoreProofStore {
          kSecAttrService as String: service,
          kSecAttrAccount as String: "store-proof-v1"]
     }
-    static func load() -> [String: StoreProofRecord] {
+    enum LoadResult {
+        case loaded([String: StoreProofRecord])
+        case failed(OSStatus)
+    }
+    static func loadChecked() -> LoadResult {
         var request = query()
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data,
-              let decoded = try? JSONDecoder().decode([String: StoreProofRecord].self, from: data) else {
-            return [:]
+        if status == errSecItemNotFound { return .loaded([:]) }
+        guard status == errSecSuccess, let data = result as? Data else {
+            return .failed(status == errSecSuccess ? errSecDecode : status)
         }
-        return decoded
+        guard let decoded = try? JSONDecoder().decode([String: StoreProofRecord].self, from: data) else {
+            return .failed(errSecDecode)
+        }
+        return .loaded(decoded)
     }
-    static func save(_ records: [String: StoreProofRecord]) {
+    static func load() -> [String: StoreProofRecord] {
+        switch loadChecked() {
+        case .loaded(let records): return records
+        case .failed: return [:]
+        }
+    }
+    @discardableResult
+    static func save(_ records: [String: StoreProofRecord]) -> OSStatus {
         let trimmed: [String: StoreProofRecord]
         if records.count > maxEntries {
             let kept = records.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(maxEntries)
@@ -69,7 +83,7 @@ enum StoreProofStore {
         } else {
             trimmed = records
         }
-        guard let data = try? JSONEncoder().encode(trimmed) else { return }
+        guard let data = try? JSONEncoder().encode(trimmed) else { return errSecParam }
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -77,7 +91,8 @@ enum StoreProofStore {
         let status = SecItemUpdate(query() as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var item = query(); attributes.forEach { item[$0.key] = $0.value }
-            _ = SecItemAdd(item as CFDictionary, nil)
+            return SecItemAdd(item as CFDictionary, nil)
         }
+        return status
     }
 }

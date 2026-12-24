@@ -609,6 +609,140 @@ def compile_tab_account():
     }
 
 
+def compile_leave_tf():
+    """Original iPadn Leave TestFlight icon: rounded exit doorway + spring-eject arrow + detached wake."""
+    frames_count = 36
+    # Anticipation -> brisk exit launch -> elastic return -> crisp settle.
+    arrow_dx_keys = [(0, 0.0), (5, -2.2), (14, 4.8), (23, -0.9), (30, 0.30), (35, 0.0)]
+    arrow_sx_keys = [(0, 1.0), (5, 0.92), (12, 1.10), (20, 0.97), (28, 1.01), (35, 1.0)]
+    arrow_sy_keys = [(0, 1.0), (5, 0.96), (12, 0.94), (20, 1.03), (28, 1.0), (35, 1.0)]
+    door_dx_keys = [(0, 0.0), (5, -0.8), (14, 0.4), (23, -0.25), (30, 0.1), (35, 0.0)]
+    door_rot_keys = [(0, 0.0), (5, -3.0), (14, 2.2), (23, -0.6), (30, 0.2), (35, 0.0)]
+    # Short detached slipstream tick behind the launching arrow (never touches the doorway jamb).
+    wake_alpha_keys = [(0, 0.0), (8, 0.0), (12, 0.80), (16, 0.45), (20, 0.0), (35, 0.0)]
+    wake_x_keys = [(0, 21.6), (8, 21.6), (14, 24.4), (20, 25.8), (35, 25.8)]
+    wake_len_keys = [(0, 1.2), (8, 1.2), (13, 2.6), (20, 1.0), (35, 1.0)]
+
+    def rot_pt(pt, pivot, rad, dx=0.0):
+        co, si = math.cos(rad), math.sin(rad)
+        vx, vy = pt[0] - pivot[0], pt[1] - pivot[1]
+        return (pivot[0] + vx * co - vy * si + dx, pivot[1] + vx * si + vy * co)
+
+    def doorway_contour(dx, rad):
+        """Open-right rounded exit portal (with subtle top/bottom return stubs) via explicit cubic arcs."""
+        k = 0.55228475
+        r = 2.8
+        x0, x1 = 15.6, 27.6
+        y0, y1 = 15.6, 36.4
+        stub = 2.4
+        pivot = (15.6, 26.0)
+        p = lambda pt: rot_pt(pt, pivot, rad, dx)
+
+        def line_seg(a, b):
+            l1 = (a[0] + (b[0] - a[0]) / 3.0, a[1] + (b[1] - a[1]) / 3.0)
+            l2 = (a[0] + (b[0] - a[0]) * 2.0 / 3.0, a[1] + (b[1] - a[1]) * 2.0 / 3.0)
+            return [round(l1[0], 5), round(l1[1], 5), round(l2[0], 5), round(l2[1], 5), round(b[0], 5), round(b[1], 5)]
+
+        def arc_seg(c1, c2, end):
+            return [round(c1[0], 5), round(c1[1], 5), round(c2[0], 5), round(c2[1], 5), round(end[0], 5), round(end[1], 5)]
+
+        # Top-right return -> top-right corner -> top bar -> top-left corner -> left jamb -> bottom-left corner -> bottom bar -> bottom-right corner -> bottom-right return
+        s0 = p((x1, y0 + r + stub))
+        s1 = p((x1, y0 + r))
+        tr_c1 = p((x1, y0 + r * (1.0 - k)))
+        tr_c2 = p((x1 - r * (1.0 - k), y0))
+        tr_e = p((x1 - r, y0))
+
+        tl_s = p((x0 + r, y0))
+        tl_c1 = p((x0 + r * (1.0 - k), y0))
+        tl_c2 = p((x0, y0 + r * (1.0 - k)))
+        tl_e = p((x0, y0 + r))
+
+        bl_s = p((x0, y1 - r))
+        bl_c1 = p((x0, y1 - r * (1.0 - k)))
+        bl_c2 = p((x0 + r * (1.0 - k), y1))
+        bl_e = p((x0 + r, y1))
+
+        br_s = p((x1 - r, y1))
+        br_c1 = p((x1 - r * (1.0 - k), y1))
+        br_c2 = p((x1, y1 - r * (1.0 - k)))
+        br_e = p((x1, y1 - r))
+        e_end = p((x1, y1 - r - stub))
+
+        pts = [round(s0[0], 5), round(s0[1], 5)]
+        pts += line_seg(s0, s1)
+        pts += arc_seg(tr_c1, tr_c2, tr_e)
+        pts += line_seg(tr_e, tl_s)
+        pts += arc_seg(tl_c1, tl_c2, tl_e)
+        pts += line_seg(tl_e, bl_s)
+        pts += arc_seg(bl_c1, bl_c2, bl_e)
+        pts += line_seg(bl_e, br_s)
+        pts += arc_seg(br_c1, br_c2, br_e)
+        pts += line_seg(br_e, e_end)
+        return {'closed': False, 'points': pts}
+
+    def polyline_contour(points):
+        pts = [round(points[0][0], 5), round(points[0][1], 5)]
+        for a, b in zip(points, points[1:]):
+            l1 = (a[0] + (b[0] - a[0]) / 3.0, a[1] + (b[1] - a[1]) / 3.0)
+            l2 = (a[0] + (b[0] - a[0]) * 2.0 / 3.0, a[1] + (b[1] - a[1]) * 2.0 / 3.0)
+            pts += [round(l1[0], 5), round(l1[1], 5), round(l2[0], 5), round(l2[1], 5), round(b[0], 5), round(b[1], 5)]
+        return {'closed': False, 'points': pts}
+
+    door_frames, arrow_frames, wake_frames = [], [], []
+    ax_pivot, ay_pivot = 29.2, 26.0
+    for f in range(frames_count):
+        ddx = _interp_keys(door_dx_keys, f)
+        drot = math.radians(_interp_keys(door_rot_keys, f))
+        adx = _interp_keys(arrow_dx_keys, f)
+        asx = _interp_keys(arrow_sx_keys, f)
+        asy = _interp_keys(arrow_sy_keys, f)
+
+        door_frames.append({
+            'opacity': 1.0,
+            'width': 2.1,
+            'contours': [doorway_contour(ddx, drot)],
+        })
+
+        def xform_arrow(pt):
+            return (ax_pivot + (pt[0] - ax_pivot) * asx + adx,
+                    ay_pivot + (pt[1] - ay_pivot) * asy)
+
+        shaft = polyline_contour([xform_arrow((22.6, 26.0)), xform_arrow((35.8, 26.0))])
+        chevron = polyline_contour([
+            xform_arrow((31.2, 21.2)),
+            xform_arrow((36.1, 26.0)),
+            xform_arrow((31.2, 30.8)),
+        ])
+        arrow_frames.append({
+            'opacity': 1.0,
+            'width': 2.1,
+            'contours': [shaft, chevron],
+        })
+
+        wx = _interp_keys(wake_x_keys, f)
+        wl = _interp_keys(wake_len_keys, f)
+        wa = _interp_keys(wake_alpha_keys, f)
+        wake_frames.append({
+            'opacity': round(wa, 6),
+            'width': 1.8,
+            'contours': [polyline_contour([(wx - wl, 26.0), (wx, 26.0)])],
+        })
+
+    return {
+        'version': 1,
+        'canvas': [52, 52],
+        'duration': (frames_count - 1) / 60.0,
+        'sourceSHA256': hashlib.sha256(b'iPadn-original-leave-tf-v2').hexdigest(),
+        'sourceCommit': 'iPadn-original',
+        'tracks': [
+            {'name': 'doorframe', 'stroke': True, 'evenOdd': False, 'lineCap': 2, 'lineJoin': 2, 'frames': door_frames},
+            {'name': 'wake', 'stroke': True, 'evenOdd': False, 'lineCap': 2, 'lineJoin': 2, 'frames': wake_frames},
+            {'name': 'arrow', 'stroke': True, 'evenOdd': False, 'lineCap': 2, 'lineJoin': 2, 'frames': arrow_frames},
+        ],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
@@ -618,6 +752,7 @@ def main():
     generators = [
         ('trash.json', lambda: compile_asset(SOURCE / 'anim_delete.json')),
         ('share.json', compile_share),
+        ('leave_tf.json', compile_leave_tf),
         ('tab_search.json', compile_tab_search),
         ('tab_downloads.json', compile_tab_downloads),
         ('tab_purchased.json', compile_tab_purchased),

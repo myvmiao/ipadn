@@ -117,12 +117,14 @@ final class ServiceResponseTests: XCTestCase {
         XCTAssertNil(AppReleaseFeed.parse(feed(entry("1.7.4") + "<entry>")))
     }
 
-    func testRateLimitedAPIFallsBackToFeedAndReportsSuccessForInstalledVersion() async throws {
-        let data = feed(entry("1.7.4"))
+    func testUpdateManifestFallsBackToCDNAndAPIForAfdianDistribution() async throws {
+        let manifest = #"{"version":"2.3.6","published_at":"2026-12-03T12:00:00Z","page":"https://afdian.com/a/mengangs","notes":"## iPadn 2.3.6\n- 修复问题"}"#
         UpdateResponseProtocol.set { request in
-            if request.url?.host == "api.github.com" { return (403, Data(#"{"message":"API rate limit exceeded"}"#.utf8), ["X-RateLimit-Remaining": "0"]) }
-            XCTAssertEqual(request.url?.absoluteString, "https://github.com/mengangs/ipadn/releases.atom")
-            return (200, data, [:])
+            if request.url?.host == "raw.githubusercontent.com" {
+                return (503, Data("unavailable".utf8), [:])
+            }
+            XCTAssertEqual(request.url?.absoluteString, "https://cdn.jsdelivr.net/gh/mengangs/ipadn@updates/version.json")
+            return (200, Data(manifest.utf8), [:])
         }
         defer { UpdateResponseProtocol.set(nil) }
         let configuration = URLSessionConfiguration.ephemeral
@@ -131,14 +133,15 @@ final class ServiceResponseTests: XCTestCase {
         defer { session.invalidateAndCancel() }
         var report = ""
         let result = await AppUpdateService.latest(session: session, report: { report = $0 })
-        XCTAssertEqual(result?.version, "1.7.4")
-        XCTAssertTrue(report.contains("http=403"))
-        XCTAssertTrue(report.contains("rate-limited=true"))
-        XCTAssertTrue(report.contains("source=feed; http=200"))
+        XCTAssertEqual(result?.version, "2.3.6")
+        XCTAssertEqual(result?.page.absoluteString, "https://afdian.com/a/mengangs")
+        XCTAssertFalse(result?.hasAnyPackage ?? true)
+        XCTAssertTrue(report.contains("source=raw; http=503"))
+        XCTAssertTrue(report.contains("source=cdn; http=200"))
         XCTAssertTrue(report.contains("result=valid"))
     }
 
-    func testBothUpdateSourcesFailWithoutLeakingServerText() async throws {
+    func testAllUpdateSourcesFailWithoutLeakingServerText() async throws {
         let secret = "account@example.com passwordToken=secret"
         UpdateResponseProtocol.set { _ in (503, Data(secret.utf8), [:]) }
         defer { UpdateResponseProtocol.set(nil) }
@@ -149,8 +152,9 @@ final class ServiceResponseTests: XCTestCase {
         var report = ""
         let result = await AppUpdateService.latest(session: session, report: { report = $0 })
         XCTAssertNil(result)
+        XCTAssertTrue(report.contains("source=raw; http=503"))
+        XCTAssertTrue(report.contains("source=cdn; http=503"))
         XCTAssertTrue(report.contains("source=api; http=503"))
-        XCTAssertTrue(report.contains("source=feed; http=503"))
         XCTAssertFalse(report.contains(secret))
     }
 }

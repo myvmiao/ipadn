@@ -33,6 +33,9 @@ final class OnDevicePairing: ObservableObject {
     nonisolated static let activityLifetime: TimeInterval = 310
 
     private var service: NetService?
+    private var serviceDelegate: PairingNetServiceDelegate?
+    private var advertiseRetryCount = 0
+    private var advertiseRetryTask: Task<Void, Never>?
     // ActivityKit is unavailable on iOS 16.0. Access the handle only in guarded methods.
     private var activity: Any?
     private var activityTask: Task<Void, Never>?
@@ -42,6 +45,7 @@ final class OnDevicePairing: ObservableObject {
     private var stateGeneration = 0
     private var activityStartedAt = Date.distantPast
     private let keepAlive = BackgroundKeepAlive(name: "iPadn pairing")
+    private var usingLocationKeepAlive = false
     private var running = false
     /// Non-isolated box so `deinit` can immediately release native pairing gate & keep-alive
     /// if the view pops while pairing is still in flight.
@@ -49,28 +53,68 @@ final class OnDevicePairing: ObservableObject {
         private let lock = NSLock()
         private var active = false
         private var cancelHook: (@MainActor () -> Void)?
+        private var task: Task<Void, Never>?
+        private var netService: NetService?
         func arm(_ hook: @escaping @MainActor () -> Void) {
             lock.lock(); active = true; cancelHook = hook; lock.unlock()
         }
+        func track(task: Task<Void, Never>?) {
+            lock.lock(); self.task = task; lock.unlock()
+        }
+        func track(service: NetService?) {
+            lock.lock(); self.netService = service; lock.unlock()
+        }
         func disarm() {
-            lock.lock(); active = false; cancelHook = nil; lock.unlock()
+            lock.lock(); active = false; cancelHook = nil; task = nil; netService = nil; lock.unlock()
         }
         func triggerIfArmed() {
             lock.lock()
             let wasActive = active
             let hook = cancelHook
+            let pendingTask = task
+            let pendingService = netService
             active = false
             cancelHook = nil
+            task = nil
+            netService = nil
             lock.unlock()
             guard wasActive else { return }
+            pendingTask?.cancel()
             NativeInstaller.cancelPairing()
-            if let hook {
-                Task { @MainActor in hook() }
+            Task { @MainActor in
+                pendingService?.stop()
+                hook?()
             }
         }
     }
     private var backgroundObserver: NSObjectProtocol?
     private let cleanup = DeinitCleanup()
+
+    private final class PairingNetServiceDelegate: NSObject, NetServiceDelegate {
+        weak var owner: OnDevicePairing?
+        init(owner: OnDevicePairing) { self.owner = owner }
+
+        func netServiceDidPublish(_ sender: NetService) {
+            let name = sender.name
+            Task { @MainActor [weak owner] in
+                owner?.advertiseRetryCount = 0
+                InstallLog.shared.add("pairable host published: \(name)")
+            }
+        }
+
+        func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+            Task { @MainActor [weak owner] in
+                InstallLog.shared.add("pairable host didNotPublish: \(errorDict)")
+                owner?.scheduleAdvertiseRetryIfWaiting(for: sender)
+            }
+        }
+
+        func netServiceDidStop(_ sender: NetService) {
+            Task { @MainActor [weak owner] in
+                owner?.scheduleAdvertiseRetryIfWaiting(for: sender)
+            }
+        }
+    }
 
     deinit {
         if let backgroundObserver {
@@ -83,32 +127,31 @@ final class OnDevicePairing: ObservableObject {
         guard !running else { return }
         running = true
         phase = .waiting
+        advertiseRetryCount = 0
+        advertiseRetryTask?.cancel()
+        advertiseRetryTask = nil
         // iPadn must keep answering while Settings is in front; a background
-        // task alone ends within seconds, which stops the pairing.
-        keepAlive.start()
+        // task alone ends within seconds, which unpublishes Bonjour and stops pairing.
+        // Prefer low-power location keep-alive when enabled & authorized so pairing
+        // Live Activity updates bypass Apple's ~30s MediaPlayback block; otherwise
+        // fall back to silent audio keep-alive.
+        if BackgroundLocationKeepAlive.shared.canUseForBackgroundTasks {
+            usingLocationKeepAlive = true
+            BackgroundLocationKeepAlive.shared.acquire(lease: "pairing")
+            InstallLog.shared.add("on-device pairing using low-power location keep-alive")
+        } else {
+            usingLocationKeepAlive = false
+            keepAlive.start()
+        }
         if let existingObserver = backgroundObserver {
             NotificationCenter.default.removeObserver(existingObserver)
-        }
-        backgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.running, self.phase == .waiting else { return }
-                // Pause silent audio right as iPadn leaves the screen (whether via "Open Settings"
-                // or manually switching apps) so audiomxd's 5.4s media assertion finishes clearing
-                // while the user navigates to Developer Mode, letting the PIN Live Activity pop up immediately.
-                self.keepAlive.pauseForHandoff(resumeAfter: 22)
-            }
+            backgroundObserver = nil
         }
         startActivity()
         let keepAliveRef = keepAlive
-        cleanup.arm { [weak self] in
-            self?.pairTask?.cancel()
-            self?.service?.stop()
-            self?.service = nil
+        cleanup.arm {
             keepAliveRef.stop()
+            BackgroundLocationKeepAlive.shared.release(lease: "pairing")
             if #available(iOS 16.2, *) {
                 Task {
                     for item in Activity<PairingActivityAttributes>.activities {
@@ -150,6 +193,7 @@ final class OnDevicePairing: ObservableObject {
                 self?.finish(.failed(error.localizedDescription))
             }
         }
+        cleanup.track(task: pairTask)
     }
 
     func cancel() {
@@ -160,9 +204,10 @@ final class OnDevicePairing: ObservableObject {
 
     /// Triggered when leaving iPadn for Settings during Step 1 so the Dynamic Island
     /// shows an immediate banner with the Privacy & Security path once backgrounded.
+    /// Does NOT pause `keepAlive` here — Step 1 uses `allowLaunchGrantBypass: true`,
+    /// and pausing audio during `.waiting` lets iOS suspend `NetService` before Settings discovers iPadn.
     func notifyHandoffIfWaiting() {
         guard running, phase == .waiting else { return }
-        keepAlive.pauseForHandoff(resumeAfter: 22)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard let self, self.running, self.phase == .waiting else { return }
@@ -196,7 +241,7 @@ final class OnDevicePairing: ObservableObject {
         case 1:
             return AlertConfiguration(
                 title: LocalizedStringResource("在「设置」中配对 \(host)"),
-                body: LocalizedStringResource("点左上角「< 设置」返回 › 隐私与安全性 › 开发者模式 › 选 \(host)"),
+                body: LocalizedStringResource("点左上角「< 设置」返回 › 隐私与安全性 › 开发者模式 › 选 \(host)（非首页「开发者」）"),
                 sound: .default
             )
         case 2:
@@ -246,14 +291,19 @@ final class OnDevicePairing: ObservableObject {
             advertise(port: port, identifier: identifier, txt: txt)
         case .connected:
             phase = .connected
-            if UIApplication.shared.applicationState != .active {
-                keepAlive.pauseForHandoff(resumeAfter: 27)
+            advertiseRetryTask?.cancel()
+            advertiseRetryTask = nil
+            // Only pause audio briefly when an active Live Activity needs the Dynamic Island
+            // budget to alert the upcoming PIN and our FinishTask assertion has already expired;
+            // when low-power location keep-alive or UIBackgroundTask is active, updates deliver with 0s wait.
+            if !usingLocationKeepAlive && UIApplication.shared.applicationState != .active && hasActiveLiveActivity && !keepAlive.hasActiveBackgroundTimeAssertion {
+                keepAlive.pauseForHandoff(resumeAfter: 12)
             }
             update(step: 2)
         case .code(let code):
             phase = .code(code)
-            if UIApplication.shared.applicationState != .active {
-                keepAlive.pauseForHandoff(resumeAfter: 27)
+            if !usingLocationKeepAlive && UIApplication.shared.applicationState != .active && hasActiveLiveActivity && !keepAlive.hasActiveBackgroundTimeAssertion {
+                keepAlive.pauseForHandoff(resumeAfter: 12)
             }
             update(step: 3, code: code)
             if Self.shouldSendFallbackNotification(hasActiveLiveActivity: hasActiveLiveActivity) {
@@ -264,12 +314,33 @@ final class OnDevicePairing: ObservableObject {
     }
 
     private func advertise(port: Int, identifier: String, txt: [String: String]) {
+        service?.delegate = nil
+        service?.stop()
         let service = NetService(domain: "local.", type: Self.serviceType, name: identifier, port: Int32(port))
         service.includesPeerToPeer = true
         service.setTXTRecord(NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) }))
+        let delegate = PairingNetServiceDelegate(owner: self)
+        service.delegate = delegate
+        service.schedule(in: .main, forMode: .common)
         service.publish()
+        self.serviceDelegate = delegate
         self.service = service
+        cleanup.track(service: service)
         InstallLog.shared.add("pairable host advertised on port \(port)")
+    }
+
+    private func scheduleAdvertiseRetryIfWaiting(for stoppedService: NetService) {
+        guard running, phase == .waiting, service === stoppedService, advertiseRetryCount < 5 else { return }
+        advertiseRetryCount += 1
+        let attempt = advertiseRetryCount
+        advertiseRetryTask?.cancel()
+        advertiseRetryTask = Task { @MainActor [weak self, weak stoppedService] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, let self, self.running, self.phase == .waiting,
+                  let activeService = self.service, activeService === stoppedService else { return }
+            InstallLog.shared.add("pairable host republishing (attempt \(attempt))")
+            activeService.publish()
+        }
     }
 
     private func finish(_ phase: Phase) {
@@ -279,19 +350,25 @@ final class OnDevicePairing: ObservableObject {
             NotificationCenter.default.removeObserver(backgroundObserver)
             self.backgroundObserver = nil
         }
+        advertiseRetryTask?.cancel()
+        advertiseRetryTask = nil
         pairTask = nil
+        service?.delegate = nil
         service?.stop(); service = nil
+        serviceDelegate = nil
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["ipadn-pairing-code"])
         // Hold a background assertion BEFORE stopping keep-alive so the final
         // Live Activity update/end never drops between keepAlive.stop() and Task scheduling.
         let bg = UIApplication.shared.applicationState != .active ? PairingBackgroundTime(name: "iPadn pairing finish") : nil
+        let usedLocation = usingLocationKeepAlive
+        usingLocationKeepAlive = false
         keepAlive.stop()
         running = false
         self.phase = phase
         switch phase {
-        case .finished: endActivity(step: 4, message: nil, keepingAlive: bg)
-        case .failed(let message): endActivity(step: 0, message: message, keepingAlive: bg)
-        default: endActivity(step: nil, message: nil, keepingAlive: bg)
+        case .finished: endActivity(step: 4, message: nil, keepingAlive: bg, releaseLocationLease: usedLocation)
+        case .failed(let message): endActivity(step: 0, message: message, keepingAlive: bg, releaseLocationLease: usedLocation)
+        default: endActivity(step: nil, message: nil, keepingAlive: bg, releaseLocationLease: usedLocation)
         }
     }
 
@@ -345,12 +422,14 @@ final class OnDevicePairing: ObservableObject {
             guard let self,
                   self.activityGeneration == generation,
                   self.stateGeneration == targetStateGeneration else { return }
-            await self.keepAlive.waitUntilActivityUpdatePermitted(
-                activityStartedAt: startedAt,
-                allowLaunchGrantBypass: step == 1
-            ) { [weak self] in
-                guard let self else { return false }
-                return self.activityGeneration == generation && self.stateGeneration == targetStateGeneration
+            if !self.usingLocationKeepAlive {
+                await self.keepAlive.waitUntilActivityUpdatePermitted(
+                    activityStartedAt: startedAt,
+                    allowLaunchGrantBypass: step == 1
+                ) { [weak self] in
+                    guard let self else { return false }
+                    return self.activityGeneration == generation && self.stateGeneration == targetStateGeneration
+                }
             }
             guard self.activityGeneration == generation,
                   self.stateGeneration == targetStateGeneration else { return }
@@ -366,20 +445,24 @@ final class OnDevicePairing: ObservableObject {
         }
     }
 
-    private func endActivity(step: Int?, message: String?, keepingAlive bg: PairingBackgroundTime? = nil) {
+    private func endActivity(step: Int?, message: String?, keepingAlive bg: PairingBackgroundTime? = nil, releaseLocationLease: Bool = false) {
         activityGeneration += 1
         stateGeneration += 1
         let startedAt = activityStartedAt
         guard #available(iOS 16.2, *), let current = activity as? Activity<PairingActivityAttributes> else {
+            if releaseLocationLease { BackgroundLocationKeepAlive.shared.release(lease: "pairing") }
             bg?.end()
             return
         }
         self.activity = nil
         let finishBg = bg ?? (UIApplication.shared.applicationState != .active ? PairingBackgroundTime(name: "iPadn pairing finish") : nil)
         enqueueActivityWork { [weak self] in
-            defer { finishBg?.end() }
+            defer {
+                if releaseLocationLease { BackgroundLocationKeepAlive.shared.release(lease: "pairing") }
+                finishBg?.end()
+            }
             if let step {
-                if let self {
+                if let self, !releaseLocationLease, !(finishBg?.hasActiveAssertion == true) {
                     await self.keepAlive.waitUntilActivityUpdatePermitted(activityStartedAt: startedAt)
                 }
                 let state = PairingActivityAttributes.ContentState(step: step, message: message)
@@ -413,6 +496,9 @@ final class OnDevicePairing: ObservableObject {
 @MainActor
 private final class PairingBackgroundTime {
     private var id = UIBackgroundTaskIdentifier.invalid
+    var hasActiveAssertion: Bool {
+        id != .invalid && UIApplication.shared.backgroundTimeRemaining > 3.0
+    }
     init(name: String) {
         id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
             MainActor.assumeIsolated { self?.end() }
@@ -424,6 +510,183 @@ private final class PairingBackgroundTime {
     }
 }
 
+/// Process-wide coordinator for silent background audio keep-alive.
+/// All `AVAudioSession` / `AVAudioPlayer` XPC calls execute off `@MainActor` on a
+/// dedicated serial utility queue, and lease keys prevent download keep-alive and
+/// on-device pairing from deactivating each other's shared `AVAudioSession`.
+final class BackgroundAudioKeepAliveCoordinator: @unchecked Sendable {
+    static let shared = BackgroundAudioKeepAliveCoordinator()
+
+    private let audioQueue = DispatchQueue(label: "iPadn.keepalive.audio", qos: .utility)
+    private let lock = NSLock()
+    private var leases = Set<String>()
+    private var pausedForHandoff = false
+    private var player: AVAudioPlayer?
+    private var interruptionObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
+
+    private init() {
+        let center = NotificationCenter.default
+        interruptionObserver = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self,
+                  let info = notification.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            if type == .ended {
+                self.audioQueue.async { [self] in
+                    self.startAudioLockedCheck()
+                }
+            }
+        }
+        mediaResetObserver = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async { [self] in
+                self.player = nil
+                self.startAudioLockedCheck()
+            }
+        }
+    }
+
+    var isPlayingAudio: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !leases.isEmpty && !pausedForHandoff
+    }
+
+    func acquire(lease: String) {
+        let shouldStart: Bool
+        lock.lock()
+        leases.insert(lease)
+        pausedForHandoff = false
+        shouldStart = !leases.isEmpty
+        lock.unlock()
+        guard shouldStart else { return }
+        audioQueue.async { [self] in
+            startAudioLockedCheck()
+        }
+    }
+
+    func release(lease: String, notifyOthers: Bool = true) {
+        let shouldStop: Bool
+        lock.lock()
+        leases.remove(lease)
+        shouldStop = leases.isEmpty
+        if shouldStop { pausedForHandoff = false }
+        lock.unlock()
+        guard shouldStop else { return }
+        audioQueue.async { [self] in
+            stopAudioLockedCheck(notifyOthers: notifyOthers)
+        }
+    }
+
+    /// Temporarily pauses silent playback so `audiomxd` releases MediaPlayback assertions
+    /// during Live Activity / pairing handoff while preserving all active leases.
+    @discardableResult
+    func pauseForHandoff() -> Bool {
+        let wasActive: Bool
+        lock.lock()
+        wasActive = !leases.isEmpty && !pausedForHandoff
+        if wasActive { pausedForHandoff = true }
+        lock.unlock()
+        guard wasActive else { return false }
+        audioQueue.async { [self] in
+            pauseAudioLockedCheck()
+        }
+        return true
+    }
+
+    func resumeAfterHandoff(lease: String) {
+        let shouldResume: Bool
+        lock.lock()
+        shouldResume = leases.contains(lease) && pausedForHandoff
+        if shouldResume { pausedForHandoff = false }
+        lock.unlock()
+        guard shouldResume else { return }
+        audioQueue.async { [self] in
+            startAudioLockedCheck()
+        }
+    }
+
+    private func startAudioLockedCheck() {
+        lock.lock()
+        let active = !leases.isEmpty && !pausedForHandoff
+        lock.unlock()
+        guard active else { return }
+        if let existing = player, existing.isPlaying { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            // Mixing leaves the user's music alone and adds no Now Playing entry.
+            try session.setCategory(.playback, options: [.mixWithOthers])
+            try session.setActive(true)
+            let p: AVAudioPlayer
+            if let existing = player {
+                p = existing
+            } else {
+                p = try AVAudioPlayer(data: Self.silence)
+                p.numberOfLoops = -1
+                p.volume = 0
+                player = p
+            }
+            p.play()
+        } catch {
+            let message = error.localizedDescription
+            Task { @MainActor in
+                InstallLog.shared.add("pairing keep-alive unavailable: \(message)")
+            }
+        }
+    }
+
+    private func pauseAudioLockedCheck() {
+        lock.lock()
+        let paused = pausedForHandoff
+        lock.unlock()
+        guard paused else { return }
+        if let existing = player, existing.isPlaying {
+            existing.pause()
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.ambient)
+            try? session.setActive(false, options: [])
+        }
+    }
+
+    private func stopAudioLockedCheck(notifyOthers: Bool) {
+        lock.lock()
+        let empty = leases.isEmpty
+        lock.unlock()
+        guard empty else { return }
+        let wasPlaying = player?.isPlaying == true
+        player?.stop()
+        player = nil
+        if wasPlaying {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.ambient)
+            try? session.setActive(false, options: notifyOthers ? [.notifyOthersOnDeactivation] : [])
+        }
+    }
+
+    /// One second of 8 kHz, 16-bit mono silence as a WAV file.
+    private static let silence: Data = {
+        let rate: UInt32 = 8000, samples: UInt32 = 8000
+        let bytes = samples * 2
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36 + bytes))
+        data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
+        append(rate); append(rate * 2); append(UInt16(2)); append(UInt16(16))
+        data.append(contentsOf: Array("data".utf8)); append(bytes)
+        data.append(Data(count: Int(bytes)))
+        return data
+    }()
+}
+
 /// Keeps iPadn running in the background by playing silence mixed with other
 /// audio: while the user pairs in Settings, and from a download to its
 /// automatic installation. Runs only during those.
@@ -432,37 +695,55 @@ final class BackgroundKeepAlive {
     /// audiomxd holds background MediaPlayback assertions for ~5.0s after pause/stop
     /// via CMSMSleep_ExtendPlaybackProcessAssertion; ActivityKit permits background
     /// updates once that assertion invalidates (or within ActivityKit's ~30s launch grant).
-    private static let mediaAssertionGraceSeconds: TimeInterval = 5.4
-    private static let deliveryWindowSeconds: TimeInterval = 24.0
+    nonisolated private static let mediaAssertionGraceSeconds: TimeInterval = 5.4
+    nonisolated private static let deliveryWindowSeconds: TimeInterval = 24.0
 
     private let name: String
-    private var player: AVAudioPlayer?
     private var background = UIBackgroundTaskIdentifier.invalid
     private var releasedAt: Date?
     private var resumedInBackground = false
     private var activeSession = false
     private var safetyResumeTask: Task<Void, Never>?
+    private var resignActiveObserver: NSObjectProtocol?
 
     init(name: String) { self.name = name }
+
+    deinit {
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
+    }
+
+    /// True while iOS holds a live `FinishTask` (`UIBackgroundTask`) assertion alongside
+    /// silent audio — `liveactivitiesd` allows updates immediately because the process is
+    /// not *only* playing background media.
+    var hasActiveBackgroundTimeAssertion: Bool {
+        guard background != .invalid else { return false }
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        return remaining > 3.0
+    }
 
     func start() {
         safetyResumeTask?.cancel(); safetyResumeTask = nil
         releasedAt = nil
         resumedInBackground = false
         activeSession = true
+        installResignObserverIfNeeded()
         beginBackgroundTask()
-        do {
-            let session = AVAudioSession.sharedInstance()
-            // Mixing leaves the user's music alone and adds no Now Playing entry.
-            try session.setCategory(.playback, options: [.mixWithOthers])
-            try session.setActive(true)
-            let player = try AVAudioPlayer(data: Self.silence)
-            player.numberOfLoops = -1
-            player.volume = 0
-            player.play()
-            self.player = player
-        } catch {
-            InstallLog.shared.add("pairing keep-alive unavailable: \(error.localizedDescription)")
+        BackgroundAudioKeepAliveCoordinator.shared.acquire(lease: name)
+    }
+
+    private func installResignObserverIfNeeded() {
+        guard resignActiveObserver == nil else { return }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.activeSession else { return }
+                self.beginBackgroundTask()
+            }
         }
     }
 
@@ -473,11 +754,7 @@ final class BackgroundKeepAlive {
         guard activeSession else { return }
         safetyResumeTask?.cancel()
         beginBackgroundTask()
-        if let player, player.isPlaying {
-            let session = AVAudioSession.sharedInstance()
-            player.pause()
-            try? session.setCategory(.ambient)
-            try? session.setActive(false, options: [])
+        if BackgroundAudioKeepAliveCoordinator.shared.pauseForHandoff() {
             if releasedAt == nil { releasedAt = Date() }
         }
         safetyResumeTask = Task { @MainActor [weak self] in
@@ -488,17 +765,16 @@ final class BackgroundKeepAlive {
     }
 
     func stop() {
+        let wasActive = activeSession
         activeSession = false
         resumedInBackground = false
         safetyResumeTask?.cancel(); safetyResumeTask = nil
-        let wasPlaying = player?.isPlaying == true
-        player?.stop(); player = nil
-        if wasPlaying {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.ambient)
-            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
-            releasedAt = Date()
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
         }
+        BackgroundAudioKeepAliveCoordinator.shared.release(lease: name)
+        if wasActive { releasedAt = Date() }
         endBackgroundTask()
     }
 
@@ -523,7 +799,9 @@ final class BackgroundKeepAlive {
         shouldContinue: () -> Bool = { true }
     ) async {
         guard UIApplication.shared.applicationState != .active else { return }
-        if player?.isPlaying == true {
+        // While a FinishTask assertion is alive, liveactivitiesd permits updates immediately.
+        if hasActiveBackgroundTimeAssertion { return }
+        if BackgroundAudioKeepAliveCoordinator.shared.isPlayingAudio {
             pauseForHandoff()
         }
         guard let releasedAt else { return }
@@ -541,18 +819,11 @@ final class BackgroundKeepAlive {
     }
 
     private func resumeIfPaused() {
-        guard activeSession, let player, !player.isPlaying else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, options: [.mixWithOthers])
-            try session.setActive(true)
-            player.play()
-            releasedAt = nil
-            if UIApplication.shared.applicationState != .active {
-                resumedInBackground = true
-            }
-        } catch {
-            InstallLog.shared.add("pairing keep-alive resume failed: \(error.localizedDescription)")
+        guard activeSession else { return }
+        BackgroundAudioKeepAliveCoordinator.shared.resumeAfterHandoff(lease: name)
+        releasedAt = nil
+        if UIApplication.shared.applicationState != .active {
+            resumedInBackground = true
         }
         endBackgroundTask()
     }
@@ -570,18 +841,4 @@ final class BackgroundKeepAlive {
     private func endBackgroundTask() {
         if background != .invalid { UIApplication.shared.endBackgroundTask(background); background = .invalid }
     }
-
-    /// One second of 8 kHz, 16-bit mono silence as a WAV file.
-    private static let silence: Data = {
-        let rate: UInt32 = 8000, samples: UInt32 = 8000
-        let bytes = samples * 2
-        var data = Data()
-        func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
-        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36 + bytes))
-        data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
-        append(rate); append(rate * 2); append(UInt16(2)); append(UInt16(16))
-        data.append(contentsOf: Array("data".utf8)); append(bytes)
-        data.append(Data(count: Int(bytes)))
-        return data
-    }()
 }

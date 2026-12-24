@@ -1,6 +1,11 @@
 import Foundation
 import ZIPFoundation
 import FairPlayCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Progress of one decryption run, for the UI.
 struct FairPlayProgress: Sendable {
@@ -115,6 +120,40 @@ enum FairPlayDecryptor {
         }
     }
 
+    private static func readPrimarySinfData(appDir: URL) -> Data? {
+        let scInfo = appDir.appendingPathComponent("SC_Info", isDirectory: true)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: scInfo.path) else { return nil }
+        let sinfs = names.filter { $0.hasSuffix(".sinf") }.sorted()
+        guard let picked = sinfs.first(where: { !$0.hasSuffix(".v4.sinf") }) ?? sinfs.first else { return nil }
+        return try? Data(contentsOf: scInfo.appendingPathComponent(picked))
+    }
+
+    private static func readAdjacentSupfData(for binaryURL: URL) -> Data? {
+        let scInfo = binaryURL.deletingLastPathComponent().appendingPathComponent("SC_Info", isDirectory: true)
+        let stem = binaryURL.lastPathComponent
+        for suffix in [".v5.supf", ".supf"] {
+            let candidate = scInfo.appendingPathComponent(stem + suffix)
+            if let data = try? Data(contentsOf: candidate), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
+    }
+
+    private static func readAdjacentSinfData(for binaryURL: URL, fallbackPrimary: Data?) -> Data? {
+        let scInfo = binaryURL.deletingLastPathComponent().appendingPathComponent("SC_Info", isDirectory: true)
+        let stem = binaryURL.lastPathComponent
+        let hasV5Supf = FileManager.default.fileExists(atPath: scInfo.appendingPathComponent(stem + ".v5.supf").path)
+        let order = hasV5Supf ? [".v4.sinf", ".sinf"] : [".sinf", ".v4.sinf"]
+        for suffix in order {
+            let candidate = scInfo.appendingPathComponent(stem + suffix)
+            if let data = try? Data(contentsOf: candidate), !data.isEmpty {
+                return data
+            }
+        }
+        return fallbackPrimary
+    }
+
     /// Staging root: App Group container first, bundle only when explicitly allowed.
     static func stagingRoot(allowBundle: Bool) -> URL? {
         if let group = FairPlayEnvironment.groupContainer() { return group }
@@ -127,7 +166,8 @@ enum FairPlayDecryptor {
     static func decrypt(
         ipaURL: URL,
         allowBundleStaging: Bool = false,
-        isCancelled: () -> Bool = { false },
+        stripStoreMetadata: Bool = false,
+        isCancelled: @Sendable () -> Bool = { false },
         report: (FairPlayProgress) -> Void = { _ in },
         log: @escaping (FairPlayLine) -> Void
     ) throws -> Outcome {
@@ -136,7 +176,18 @@ enum FairPlayDecryptor {
         }
         defer { releaseActive() }
 
-        guard let rawRoot = stagingRoot(allowBundle: allowBundleStaging) else {
+        let importedModels = FairPlayModelStore.loadAllModelsSnapshot()
+        let rawRoot: URL
+        let offlineOnly: Bool
+        if let groupRoot = stagingRoot(allowBundle: allowBundleStaging) {
+            rawRoot = groupRoot
+            offlineOnly = false
+        } else if !importedModels.isEmpty {
+            rawRoot = FileManager.default.temporaryDirectory
+            offlineOnly = true
+            log(FairPlayLine(kind: .info,
+                             text: "no App Group container; using temporary staging with \(importedModels.count) offline FairPlay model(s)"))
+        } else {
             throw Failure.noStagingRoot
         }
         let root = rawRoot.resolvingSymlinksInPath()
@@ -148,7 +199,9 @@ enum FairPlayDecryptor {
         try manager.createDirectory(at: work, withIntermediateDirectories: true)
 
         let sourceSize = (try? manager.attributesOfItem(atPath: ipaURL.path)[.size] as? Int64) ?? 0
+        let maxArchiveEntries = 100_000
         let maxArchiveExpandedBytes: Int64 = 16 * 1024 * 1024 * 1024
+        var entryCount = 0
         var declaredUncompressed: Int64 = 0
         let preflightArchive: Archive
         do {
@@ -157,21 +210,31 @@ enum FairPlayDecryptor {
             throw Failure.badArchive(error.localizedDescription)
         }
         for entry in preflightArchive {
+            entryCount += 1
+            if entryCount > maxArchiveEntries {
+                throw Failure.badArchive("安装包条目数量异常（超过 \(maxArchiveEntries) 上限）")
+            }
             guard isSafeZipEntryPath(entry.path) else {
                 throw Failure.badArchive("安装包内包含不安全的路径条目")
             }
             if entry.type == .symlink {
+                guard entry.compressedSize <= 4096, entry.uncompressedSize <= 4096 else {
+                    throw Failure.badArchive("安装包内包含越界符号链接")
+                }
                 var targetData = Data()
-                var oversized = false
-                _ = try? preflightArchive.extract(entry, bufferSize: 4096, skipCRC32: true) { chunk in
-                    if targetData.count + chunk.count > 4096 {
-                        oversized = true
-                    } else {
+                do {
+                    _ = try preflightArchive.extract(entry, bufferSize: 4096, skipCRC32: true) { chunk in
+                        guard targetData.count + chunk.count <= 4096 else {
+                            throw Failure.badArchive("安装包内包含越界符号链接")
+                        }
                         targetData.append(chunk)
                     }
+                } catch let failure as Failure {
+                    throw failure
+                } catch {
+                    throw Failure.badArchive("安装包内包含越界符号链接")
                 }
-                guard !oversized,
-                      let targetPath = String(data: targetData, encoding: .utf8),
+                guard let targetPath = String(data: targetData, encoding: .utf8),
                       isSafeRelativeSymlinkTarget(targetPath, fromEntryPath: entry.path) else {
                     throw Failure.badArchive("安装包内包含越界符号链接")
                 }
@@ -200,7 +263,12 @@ enum FairPlayDecryptor {
         report(FairPlayProgress(phase: "解包安装包", fraction: 0, detail: ipaURL.lastPathComponent))
         log(FairPlayLine(kind: .phase, text: "UNPACK \(ipaURL.lastPathComponent) (\(sourceSize) B)"))
         do {
-            try manager.unzipItem(at: ipaURL, to: work)
+            try extractArchiveSafely(preflightArchive, to: work,
+                                     maxEntries: maxArchiveEntries,
+                                     maxExpandedBytes: maxArchiveExpandedBytes,
+                                     isCancelled: isCancelled)
+        } catch let failure as Failure {
+            throw failure
         } catch {
             throw Failure.badArchive(error.localizedDescription)
         }
@@ -223,6 +291,17 @@ enum FairPlayDecryptor {
             guard let first = encrypted.first else { continue }
             encryptedSlicesByPath[row.path] = Int(first.cryptsize)
         }
+        let sinfFormat = inspectPrimarySinf(appDir: appDir)
+        switch sinfFormat {
+        case .classicSinf(let size):
+            log(FairPlayLine(kind: .info, text: "SINF format: classic sinf (\(size) B)"))
+        case .uuidUniversal(let size):
+            log(FairPlayLine(kind: .warn, text: "SINF format: UUID universal (\(size) B)"))
+        case .other(let tag, let size):
+            log(FairPlayLine(kind: .warn, text: "SINF format: unknown '\(tag)' (\(size) B)"))
+        case .missing:
+            log(FairPlayLine(kind: .warn, text: "SINF format: missing"))
+        }
         let replicated = replicateSinf(appDir: appDir, machos: inventory)
         log(FairPlayLine(kind: replicated > 0 ? .info : .warn,
                          text: "SINF placed beside \(replicated) nested binaries"))
@@ -232,6 +311,33 @@ enum FairPlayDecryptor {
         if encryptedFiles.isEmpty {
             log(FairPlayLine(kind: .info, text: "all \(inventory.count) Mach-O files are already plain (cryptid=0)"))
             throw Failure.alreadyPlain
+        }
+        let primarySinfData = readPrimarySinfData(appDir: appDir)
+        let matchedOfflineModel: (record: FairPlayModelRecord, model: FairPlayEnrollmentModel)? = {
+            guard !importedModels.isEmpty, let sinfData = primarySinfData else { return nil }
+            let selector = try? SINFTransferCore.parseSelector(sinf: sinfData)
+            // 1) Try exact selector matches first (both FPSENR2 and selector-tagged 16B credentials).
+            if let selector {
+                for entry in importedModels where entry.model.hasSelector
+                    && entry.model.userID == selector.userID && entry.model.keyIndex == selector.keyIndex {
+                    if (try? SINFTransferCore.extractWorkKey(sinf: sinfData, model: entry.model)) != nil {
+                        return entry
+                    }
+                }
+            }
+            // 2) Try selectorless 16-byte credentials via private header validation.
+            for entry in importedModels where !entry.model.hasSelector {
+                if (try? SINFTransferCore.extractWorkKey(sinf: sinfData, model: entry.model)) != nil {
+                    return entry
+                }
+            }
+            return nil
+        }()
+        if let matched = matchedOfflineModel {
+            let tag = matched.record.isCredential16 ? "16B credential" : "FPSENR2"
+            log(FairPlayLine(kind: .ok, text: "matched offline model: \(matched.record.label) (\(tag))"))
+        } else if offlineOnly {
+            throw Failure.noStagingRoot
         }
         log(FairPlayLine(kind: .phase,
                          text: "DECRYPT \(encryptedFiles.count) encrypted of \(inventory.count) Mach-O"))
@@ -251,6 +357,57 @@ enum FairPlayDecryptor {
             report(FairPlayProgress(phase: "正在解密",
                                     fraction: 0.05 + 0.75 * Double(index) / Double(total),
                                     detail: "\(index + 1)/\(encryptedFiles.count) · \(row.path)"))
+            // Try pure offline model decryption first when a matching model + SUPF exists
+            // (zero kernel/App Group dependency; works even for other accounts' IPAs).
+            if let offlineMatch = matchedOfflineModel,
+               let supfData = readAdjacentSupfData(for: url),
+               let sinfData = readAdjacentSinfData(for: url, fallbackPrimary: primarySinfData) {
+                do {
+                    let sourceBytes = try Data(contentsOf: url)
+                    let offlineResult = try OfflineFairPlayDecryptor.decryptBinary(
+                        source: sourceBytes,
+                        sinf: sinfData,
+                        supf: supfData,
+                        model: offlineMatch.model,
+                        isCancelled: isCancelled
+                    )
+                    let scratchOffline = url.appendingPathExtension("fpdec")
+                    try? manager.removeItem(at: scratchOffline)
+                    try offlineResult.data.write(to: scratchOffline, options: .atomic)
+                    var replaced = false
+                    do {
+                        _ = try manager.replaceItemAt(url, withItemAt: scratchOffline)
+                        replaced = true
+                    } catch {
+                        if (try? manager.removeItem(at: url)) != nil,
+                           (try? manager.moveItem(at: scratchOffline, to: url)) != nil {
+                            replaced = true
+                        }
+                    }
+                    if replaced {
+                        decrypted += 1
+                        log(FairPlayLine(kind: .ok, text: "offline-decrypted \(row.path) (\(offlineResult.decryptedPages) pages)"))
+                        continue
+                    } else {
+                        try? manager.removeItem(at: scratchOffline)
+                    }
+                } catch is CancellationError {
+                    throw Failure.cancelled
+                } catch {
+                    log(FairPlayLine(kind: .warn, text: "offline decrypt skipped for \(row.path): \(error.localizedDescription)"))
+                    if offlineOnly {
+                        failed += 1
+                        if firstFailure == nil { firstFailure = error.localizedDescription }
+                        continue
+                    }
+                }
+            } else if offlineOnly {
+                failed += 1
+                let reason = "缺少对应的 SC_Info/*.supf 页表，离线引擎无法解密 \(row.path)"
+                if firstFailure == nil { firstFailure = reason }
+                log(FairPlayLine(kind: .fail, text: reason))
+                continue
+            }
             let scratch = url.appendingPathExtension("fpdec")
             try? manager.removeItem(at: scratch)
             var attemptLines: [String] = []
@@ -273,7 +430,11 @@ enum FairPlayDecryptor {
                 try? manager.removeItem(at: scratch)
                 throw Failure.cancelled
             }
-            lastAttempt = attemptLines.last
+            let primaryAttempt = attemptLines.last { line in
+                let lower = line.lowercased()
+                return (lower.contains("cryptid2") || lower.contains("cid2")) && !lower.contains("exec")
+            }
+            lastAttempt = primaryAttempt ?? attemptLines.last
             switch status {
             case 0:
                 var replaced = false
@@ -331,7 +492,7 @@ enum FairPlayDecryptor {
         log(FairPlayLine(kind: stillEncrypted == 0 ? .ok : .fail,
                          text: "prepack: \(after.count) Mach-O, \(stillEncrypted) still encrypted"))
 
-        guard decrypted > 0 else {
+        guard decrypted > 0 || flagsCleared > 0 else {
             throw Failure.notDecryptable(diagnose(firstFailure: firstFailure,
                                                  failed: failed, stillEncrypted: stillEncrypted))
         }
@@ -347,19 +508,35 @@ enum FairPlayDecryptor {
         let output = outDir.appendingPathComponent("\(stem)\(suffix).ipa")
         let temp = outDir.appendingPathComponent("\(stem)\(suffix).ipa.tmp")
         try? manager.removeItem(at: temp)
+        let omittedEntries: Int
         do {
-            try pack(directory: work, to: temp)
+            omittedEntries = try pack(directory: work, to: temp,
+                                      stripStoreMetadata: stripStoreMetadata,
+                                      omitSCInfo: stripStoreMetadata && !partial,
+                                      isCancelled: isCancelled)
+        } catch let failure as Failure {
+            try? manager.removeItem(at: temp)
+            throw failure
         } catch {
             try? manager.removeItem(at: temp)
             throw Failure.packFailed(error.localizedDescription)
+        }
+        if stripStoreMetadata && omittedEntries > 0 {
+            let scope = partial
+                ? "META-INF, iTunesMetadata.plist (SC_Info kept for partial output)"
+                : "META-INF, iTunesMetadata.plist, SC_Info"
+            log(FairPlayLine(kind: .info, text: "stripped \(omittedEntries) store/account metadata entries (\(scope))"))
         }
         if isCancelled() {
             try? manager.removeItem(at: temp)
             throw Failure.cancelled
         }
-        try? manager.removeItem(at: output)
         do {
-            try manager.moveItem(at: temp, to: output)
+            if manager.fileExists(atPath: output.path) {
+                _ = try manager.replaceItemAt(output, withItemAt: temp)
+            } else {
+                try manager.moveItem(at: temp, to: output)
+            }
         } catch {
             try? manager.removeItem(at: temp)
             throw Failure.packFailed(error.localizedDescription)
@@ -404,7 +581,7 @@ enum FairPlayDecryptor {
         guard let raw = firstFailure else { return text }
         let line = raw.trimmingCharacters(in: .whitespaces)
         let lower = line.lowercased()
-        let mainPath = lower.contains("cid2") && !lower.contains("exec")
+        let mainPath = (lower.contains("cryptid2") || lower.contains("cid2")) && !lower.contains("exec")
         if mainPath && (lower.contains("not permitted") || lower.contains("permission denied")) {
             // The most common cause by far, and the only one the user can fix:
             // the account that downloaded the app was never signed into the
@@ -423,6 +600,117 @@ enum FairPlayDecryptor {
             text += "\n映射参数被拒绝：请确认包内有与二进制同名的 SC_Info/<名称>.sinf。"
         }
         return text
+    }
+
+    /// Streams archive entries into `work` while enforcing entry count, path/symlink
+    /// containment, and actual decompressed byte totals against zip bombs.
+    private static func extractArchiveSafely(
+        _ archive: Archive,
+        to work: URL,
+        maxEntries: Int,
+        maxExpandedBytes: Int64,
+        isCancelled: () -> Bool
+    ) throws {
+        let manager = FileManager.default
+        var extractedEntries = 0
+        var actualExpandedBytes: Int64 = 0
+
+        for entry in archive {
+            if isCancelled() { throw Failure.cancelled }
+            extractedEntries += 1
+            if extractedEntries > maxEntries {
+                throw Failure.badArchive("安装包条目数量异常（超过 \(maxEntries) 上限）")
+            }
+            guard isSafeZipEntryPath(entry.path) else {
+                throw Failure.badArchive("安装包内包含不安全的路径条目")
+            }
+            var normalized = entry.path
+            while normalized.contains("//") {
+                normalized = normalized.replacingOccurrences(of: "//", with: "/")
+            }
+            if normalized.hasSuffix("/") {
+                normalized.removeLast()
+            }
+            guard let destination = safeChildURL(in: work, relative: normalized) else {
+                throw Failure.badArchive("安装包内包含不安全的路径条目")
+            }
+            let rawPerms = (entry.fileAttributes[.posixPermissions] as? NSNumber)?.uint16Value
+
+            switch entry.type {
+            case .directory:
+                try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+                if let rawPerms {
+                    let dirPerms = (rawPerms & 0o777) | 0o700
+                    try? manager.setAttributes([.posixPermissions: NSNumber(value: dirPerms)], ofItemAtPath: destination.path)
+                }
+
+            case .symlink:
+                guard entry.compressedSize <= 4096, entry.uncompressedSize <= 4096 else {
+                    throw Failure.badArchive("安装包内包含越界符号链接")
+                }
+                var targetData = Data()
+                _ = try archive.extract(entry, bufferSize: 4096, skipCRC32: true) { chunk in
+                    guard targetData.count + chunk.count <= 4096 else {
+                        throw Failure.badArchive("安装包内包含越界符号链接")
+                    }
+                    targetData.append(chunk)
+                }
+                guard let targetPath = String(data: targetData, encoding: .utf8),
+                      isSafeRelativeSymlinkTarget(targetPath, fromEntryPath: entry.path) else {
+                    throw Failure.badArchive("安装包内包含越界符号链接")
+                }
+                try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard safeChildURL(in: work, relative: normalized) != nil else {
+                    throw Failure.badArchive("安装包内包含不安全的路径条目")
+                }
+                if let attrs = try? manager.attributesOfItem(atPath: destination.path),
+                   (attrs[.type] as? FileAttributeType) != .typeDirectory {
+                    try manager.removeItem(at: destination)
+                }
+                try manager.createSymbolicLink(atPath: destination.path, withDestinationPath: targetPath)
+
+            case .file:
+                try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard safeChildURL(in: work, relative: normalized) != nil else {
+                    throw Failure.badArchive("安装包内包含不安全的路径条目")
+                }
+                if let attrs = try? manager.attributesOfItem(atPath: destination.path),
+                   (attrs[.type] as? FileAttributeType) != .typeDirectory {
+                    try manager.removeItem(at: destination)
+                }
+                let fileMode = mode_t(((rawPerms ?? 0o644) & 0o777) | 0o600)
+                let fd = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, fileMode)
+                guard fd >= 0 else {
+                    throw Failure.badArchive("写入文件失败：\(String(cString: strerror(errno)))")
+                }
+                defer { close(fd) }
+                _ = try archive.extract(entry, bufferSize: 65536) { chunk in
+                    if isCancelled() { throw Failure.cancelled }
+                    let (nextTotal, overflow) = actualExpandedBytes.addingReportingOverflow(Int64(chunk.count))
+                    if overflow || nextTotal > maxExpandedBytes {
+                        throw Failure.badArchive("解压后体积异常（超过 16 GB 安全上限）")
+                    }
+                    actualExpandedBytes = nextTotal
+                    guard !chunk.isEmpty else { return }
+                    try chunk.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        var offset = 0
+                        while offset < raw.count {
+                            let written = write(fd, base.advanced(by: offset), raw.count - offset)
+                            if written < 0 {
+                                if errno == EINTR { continue }
+                                throw Failure.badArchive("写入文件失败：\(String(cString: strerror(errno)))")
+                            }
+                            if written == 0 {
+                                throw Failure.badArchive("写入文件失败：short write")
+                            }
+                            offset += written
+                        }
+                    }
+                }
+                _ = fchmod(fd, fileMode)
+            }
+        }
     }
 
     /// Rejects Zip-Slip entry names (including multi-slash `//../` bypasses) before extraction
@@ -492,6 +780,38 @@ enum FairPlayDecryptor {
         return current
     }
 
+    enum SinfContainerFormat: Equatable, Sendable {
+        case classicSinf(Int)
+        case uuidUniversal(Int)
+        case other(String, Int)
+        case missing
+    }
+
+    /// Inspects the top-level MP4 atom tag of the app's primary SINF (`sinf` vs `UUID`).
+    static func inspectPrimarySinf(appDir: URL) -> SinfContainerFormat {
+        guard let manifestURL = safeChildURL(in: appDir, relative: "SC_Info/Manifest.plist"),
+              let manifestData = try? Data(contentsOf: manifestURL),
+              let plist = try? PropertyListSerialization.propertyList(from: manifestData, format: nil),
+              let manifest = plist as? [String: Any],
+              let sources = manifest["SinfPaths"] as? [String],
+              let first = sources.first,
+              let sourceURL = safeChildURL(in: appDir, relative: first),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: sourceURL.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let handle = try? FileHandle(forReadingFrom: sourceURL) else {
+            return .missing
+        }
+        defer { try? handle.close() }
+        let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        guard let header = try? handle.read(upToCount: 8), header.count >= 8 else {
+            return .other("short", fileSize)
+        }
+        let tag = String(bytes: header[4..<8], encoding: .isoLatin1) ?? ""
+        if tag == "sinf" { return .classicSinf(fileSize) }
+        if tag == "UUID" { return .uuidUniversal(fileSize) }
+        return .other(tag, fileSize)
+    }
+
     /// fairplayd resolves the license as `<dir>/SC_Info/<name>.sinf` next to the
     /// binary, so every encrypted Mach-O needs one. A store IPA ships a single
     /// SINF plus `SinfReplicationPaths`; installd would fan it out, here the
@@ -539,7 +859,24 @@ enum FairPlayDecryptor {
         return copied
     }
 
-    private static func pack(directory: URL, to output: URL) throws {
+    /// Returns true when `relativePath` inside an unpacked IPA should be omitted
+    /// during repacking to avoid leaking Store / Apple Account identifiers.
+    static func shouldOmitOnPack(relativePath: String, stripStoreMetadata: Bool, omitSCInfo: Bool) -> Bool {
+        guard stripStoreMetadata else { return false }
+        let parts = relativePath.split(separator: "/").map(String.init)
+        guard let first = parts.first else { return false }
+        if first.caseInsensitiveCompare("META-INF") == .orderedSame { return true }
+        if parts.count == 1 && first.caseInsensitiveCompare("iTunesMetadata.plist") == .orderedSame { return true }
+        if parts.contains(where: { $0.caseInsensitiveCompare("_MASReceipt") == .orderedSame }) { return true }
+        if omitSCInfo && parts.contains(where: { $0.caseInsensitiveCompare("SC_Info") == .orderedSame }) { return true }
+        return false
+    }
+
+    @discardableResult
+    private static func pack(directory: URL, to output: URL,
+                             stripStoreMetadata: Bool = false,
+                             omitSCInfo: Bool = false,
+                             isCancelled: @Sendable () -> Bool = { false }) throws -> Int {
         let manager = FileManager.default
         try? manager.removeItem(at: output)
         let archive = try Archive(url: output, accessMode: .create)
@@ -550,19 +887,29 @@ enum FairPlayDecryptor {
         }
         let basePath = directory.resolvingSymlinksInPath().standardizedFileURL.path
         let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        var omitted = 0
         for case let url as URL in walker {
+            if isCancelled() { throw Failure.cancelled }
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if values?.isSymbolicLink == true {
                 walker.skipDescendants()
                 continue
             }
-            guard values?.isDirectory != true else { continue }
             let itemPath = url.resolvingSymlinksInPath().standardizedFileURL.path
             guard itemPath.hasPrefix(basePrefix) else { continue }
             let relative = String(itemPath.dropFirst(basePrefix.count))
+            if shouldOmitOnPack(relativePath: relative, stripStoreMetadata: stripStoreMetadata, omitSCInfo: omitSCInfo) {
+                if values?.isDirectory == true {
+                    walker.skipDescendants()
+                }
+                omitted += 1
+                continue
+            }
+            guard values?.isDirectory != true else { continue }
             guard PackageService.isSafeArchivePath(relative) else { continue }
             try archive.addEntry(with: relative, fileURL: url, compressionMethod: .deflate)
         }
+        return omitted
     }
 
     /// IPAs available in the app's Documents directory, newest first.

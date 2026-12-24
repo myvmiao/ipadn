@@ -171,18 +171,32 @@ enum RemoteZip {
         return parts.count == 3 && parts[0] == "Payload" && parts[1].hasSuffix(".app") && parts[2] == "Info.plist"
     }
 
+    private static let dateFormatterLock = NSLock()
+    private static let isoFormatter = ISO8601DateFormatter()
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions.insert(.withFractionalSeconds)
+        return f
+    }()
+    private static let posixDateFormatters: [DateFormatter] = {
+        ["EEEE, MMMM d, yyyy", "yyyy-MM-dd"].map { format in
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone(secondsFromGMT: 0)
+            f.dateFormat = format
+            return f
+        }
+    }()
+
     static func releaseDate(_ value: Any?) -> Date? {
         if let date = value as? Date { return date }
         if let number = value as? NSNumber { return Date(timeIntervalSince1970: number.doubleValue) }
         guard let text = (value as? String)?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
-        let iso = ISO8601DateFormatter()
-        if let date = iso.date(from: text) { return date }
-        iso.formatOptions.insert(.withFractionalSeconds)
-        if let date = iso.date(from: text) { return date }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for format in ["EEEE, MMMM d, yyyy", "yyyy-MM-dd"] {
-            formatter.dateFormat = format
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        if let date = isoFormatter.date(from: text) { return date }
+        if let date = isoFractionalFormatter.date(from: text) { return date }
+        for formatter in posixDateFormatters {
             if let date = formatter.date(from: text) { return date }
         }
         return nil
@@ -339,8 +353,11 @@ enum RemoteZip {
         let start = 30 + Int(data.le16(26)) + Int(data.le16(28))
         let end = start + Int(entry.compressedSize)
         if end > data.count {
-            guard entry.localOffset + Int64(end) <= fileSize else { throw Failure.unreadable }
-            data += try await reader.read(offset: entry.localOffset + Int64(data.count), count: end - data.count)
+            let (endOffset, endOverflow) = entry.localOffset.addingReportingOverflow(Int64(end))
+            guard !endOverflow, endOffset <= fileSize else { throw Failure.unreadable }
+            let (readOffset, readOverflow) = entry.localOffset.addingReportingOverflow(Int64(data.count))
+            guard !readOverflow, readOffset < fileSize else { throw Failure.unreadable }
+            data += try await reader.read(offset: readOffset, count: end - data.count)
         }
         let body = data.subdata(in: start..<end)
         switch entry.method {
@@ -442,11 +459,9 @@ enum VersionIconCache {
     }
 
     static func prepareThumbnail(from data: Data) async -> UIImage? {
-        guard let image = UIImage(data: data) else { return nil }
-        if let thumbnail = await image.byPreparingThumbnail(ofSize: CGSize(width: 144, height: 144)) {
-            return thumbnail
-        }
-        return await image.byPreparingForDisplay() ?? image
+        guard let decoded = ImageDownsampler.decode(data: data, maxPixelSize: 168) else { return nil }
+        let trimmed = ImageDownsampler.trimTransparentIconPadding(decoded)
+        return ImageDownsampler.prepareForDisplay(trimmed)
     }
 }
 
@@ -455,24 +470,33 @@ enum VersionIconCache {
 actor VersionMetadataStore {
     static let filename = "version-metadata.json"
     static let maxConcurrentFetches = 3
-    private var cache = LocalResources.load([String: VersionMetadata].self, filename: VersionMetadataStore.filename) ?? [:]
+    private var cache: [String: VersionMetadata] = [:]
+    private var cacheLoaded = false
     private var inFlight = 0
     private var waiters: [(UUID, CheckedContinuation<Void, Error>)] = []
     private let diskQueue = DispatchQueue(label: "ipadn.version-metadata.disk", qos: .utility)
     private var persistTask: Task<Void, Never>?
 
+    private func ensureLoaded() {
+        guard !cacheLoaded else { return }
+        cacheLoaded = true
+        cache = LocalResources.load([String: VersionMetadata].self, filename: Self.filename) ?? [:]
+    }
+
     static func key(platform: AppPlatform, appID: String, versionID: String) -> String {
         "\(platform.rawValue)|\(appID)|\(versionID)"
     }
 
-    func cached(_ key: String) -> VersionMetadata? { cache[key] }
+    func cached(_ key: String) -> VersionMetadata? { ensureLoaded(); return cache[key] }
     func cached(_ keys: [String]) -> [String: VersionMetadata] {
+        ensureLoaded()
         var found: [String: VersionMetadata] = [:]
         for key in keys { if let value = cache[key] { found[key] = value } }
         return found
     }
 
     func satisfiedCached(_ key: String, requiringPackageSize: Bool = false, requiringIcon: Bool = false) -> VersionMetadata? {
+        ensureLoaded()
         guard let value = cache[key],
               satisfies(value, key: key, size: requiringPackageSize, icon: requiringIcon) else { return nil }
         return value
@@ -528,6 +552,7 @@ actor VersionMetadataStore {
     }
 
     func flushSnapshot() {
+        guard cacheLoaded else { return }
         persistTask?.cancel()
         persistTask = nil
         let snapshot = cache
@@ -547,6 +572,7 @@ actor VersionMetadataStore {
     }
 
     func upgradeCachedVersion(_ key: String, version: String, replaceDotless: Bool = false) {
+        ensureLoaded()
         guard var existing = cache[key] else { return }
         let rejectingID = Self.versionID(from: key)
         let incoming = VersionService.sanitizedVersion(version, rejectingID: rejectingID)
@@ -580,6 +606,7 @@ actor VersionMetadataStore {
     func clearCache() throws {
         persistTask?.cancel()
         persistTask = nil
+        cacheLoaded = true
         cache.removeAll()
         VersionIconCache.removeAll()
         try diskQueue.sync {
@@ -594,6 +621,7 @@ actor VersionMetadataStore {
     private func reconciledCachedHit(for key: String, requiringPackageSize: Bool, requiringIcon: Bool,
                                      knownVersion: String?,
                                      allowCached: (VersionMetadata) -> Bool) -> VersionMetadata? {
+        ensureLoaded()
         guard var value = cache[key],
               allowCached(value),
               satisfies(value, key: key, size: requiringPackageSize, icon: requiringIcon) else { return nil }
@@ -672,8 +700,28 @@ actor VersionMetadataStore {
                 value.iconAvailable = true
             }
         }
+        ensureLoaded()
         cache[key] = value
-        if cache.count > 5_000 { cache.removeAll(); cache[key] = value }
+        if cache.count > 5_000 {
+            let evictCount = min(500, max(0, cache.count - 4_500))
+            var evictedKeys: [String] = []
+            evictedKeys.reserveCapacity(evictCount)
+            for candidate in cache.keys where candidate != key {
+                evictedKeys.append(candidate)
+                if evictedKeys.count >= evictCount { break }
+            }
+            for evictedKey in evictedKeys {
+                cache.removeValue(forKey: evictedKey)
+                VersionIconCache.remove(evictedKey)
+            }
+            let urlsToDelete = evictedKeys.map { Self.iconURL($0) }
+            if !urlsToDelete.isEmpty {
+                diskQueue.async {
+                    let fm = FileManager.default
+                    for url in urlsToDelete { try? fm.removeItem(at: url) }
+                }
+            }
+        }
         persistSnapshot()
         return value
     }

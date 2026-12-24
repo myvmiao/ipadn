@@ -4,6 +4,7 @@ import Foundation
 public final class TFTransferHandle: @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionDownloadTask?
+    private var pausedTask: URLSessionDownloadTask?
     private var cancelled = false
     private var paused = false
     private var pauseContinuation: CheckedContinuation<Void, Error>?
@@ -31,11 +32,23 @@ public final class TFTransferHandle: @unchecked Sendable {
         }
         paused = true
         let task = self.task
+        pausedTask = task
         lock.unlock()
         task?.cancel(byProducingResumeData: { [weak self] data in
             guard let self, let data, !data.isEmpty else { return }
             self.storePausedResumeData(data)
         })
+    }
+
+    func consumePauseInitiated(for task: URLSessionDownloadTask?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if paused && !cancelled { return true }
+        if let task, let pausedTask, pausedTask === task, !cancelled {
+            self.pausedTask = nil
+            return true
+        }
+        return false
     }
 
     public func resume() {
@@ -55,6 +68,7 @@ public final class TFTransferHandle: @unchecked Sendable {
         lock.lock()
         cancelled = true
         paused = false
+        pausedTask = nil
         pausedResumeData = nil
         let task = self.task
         let continuation = pauseContinuation
@@ -69,6 +83,9 @@ public final class TFTransferHandle: @unchecked Sendable {
         self.task = task
         let cancelled = self.cancelled
         let paused = self.paused
+        if paused && !cancelled {
+            pausedTask = task
+        }
         lock.unlock()
         if cancelled {
             task.cancel()
@@ -140,6 +157,8 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
     private var _preferForeground = false
     private var _backgroundUnavailable = false
     private var backgroundCompletion: (@Sendable () -> Void)?
+    private var pendingSessionEvents = false
+    private var activePostProcessing = 0
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: TFTransfer.backgroundSessionIdentifier)
@@ -148,6 +167,9 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
         config.httpMaximumConnectionsPerHost = 3
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 24 * 3600
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
@@ -156,9 +178,13 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
         set { lock.lock(); _preferForeground = newValue; lock.unlock() }
     }
 
+    private static let insideLiveContainer: Bool = {
+        ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
+    }()
+
     var shouldUseForeground: Bool {
         lock.lock(); defer { lock.unlock() }
-        return _preferForeground || _backgroundUnavailable
+        return Self.insideLiveContainer || _preferForeground || _backgroundUnavailable
     }
 
     func markBackgroundUnavailable() {
@@ -168,18 +194,57 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
     }
 
     func setBackgroundCompletion(_ handler: @escaping @Sendable () -> Void) {
+        guard !Self.insideLiveContainer else {
+            DispatchQueue.main.async { handler() }
+            return
+        }
         lock.lock()
         let previous = backgroundCompletion
         backgroundCompletion = {
             previous?()
             handler()
         }
-        let idle = attempts.isEmpty
+        pendingSessionEvents = true
         lock.unlock()
         // Touch the lazy session so iOS delivers pending delegate events for this identifier.
         _ = session
-        if idle {
-            // Wait for urlSessionDidFinishEvents(forBackgroundURLSession:) from UIKit/CFNetwork.
+    }
+
+    func beginPostProcessing() {
+        lock.lock()
+        activePostProcessing += 1
+        lock.unlock()
+    }
+
+    func endPostProcessing() {
+        lock.lock()
+        activePostProcessing = max(0, activePostProcessing - 1)
+        let completion = (!pendingSessionEvents && activePostProcessing == 0) ? backgroundCompletion : nil
+        if completion != nil { backgroundCompletion = nil }
+        lock.unlock()
+        if let completion {
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    private func preserveOrphanedDownload(_ location: URL, taskDescription: String?) {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            try? fm.removeItem(at: location)
+            return
+        }
+        let dir = appSupport.appendingPathComponent("tf-bg-staging", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let rawName = (taskDescription ?? UUID().uuidString)
+            .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        let safeName = rawName.isEmpty ? UUID().uuidString : String(rawName.prefix(64))
+        let dest = dir.appendingPathComponent(safeName + ".bin")
+        try? fm.removeItem(at: dest)
+        do {
+            try fm.moveItem(at: location, to: dest)
+        } catch {
+            try? fm.copyItem(at: location, to: dest)
+            try? fm.removeItem(at: location)
         }
     }
 
@@ -194,6 +259,25 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
         lock.lock()
         attempts.removeValue(forKey: taskID)
         lock.unlock()
+    }
+
+    func pollActiveProgress() {
+        lock.lock()
+        let hasAttempts = !attempts.isEmpty
+        lock.unlock()
+        guard hasAttempts else { return }
+        session.getTasksWithCompletionHandler { [weak self] _, _, downloadTasks in
+            guard let self else { return }
+            for task in downloadTasks where task.state == .running {
+                let received = task.countOfBytesReceived
+                let expected = max(0, task.countOfBytesExpectedToReceive)
+                guard received > 0 || expected > 0 else { continue }
+                self.attempt(for: task)?.handlePolledProgress(
+                    totalBytesWritten: received,
+                    totalBytesExpectedToWrite: expected
+                )
+            }
+        }
     }
 
     private func attempt(for task: URLSessionTask) -> TFTransferAttempt? {
@@ -214,7 +298,7 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         guard let target = attempt(for: downloadTask) else {
-            try? FileManager.default.removeItem(at: location)
+            preserveOrphanedDownload(location, taskDescription: downloadTask.taskDescription)
             return
         }
         target.handleDidFinishDownloading(downloadTask: downloadTask, location: location)
@@ -232,8 +316,9 @@ final class TFBackgroundSessionHub: NSObject, URLSessionDownloadDelegate, @unche
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         lock.lock()
-        let completion = backgroundCompletion
-        backgroundCompletion = nil
+        pendingSessionEvents = false
+        let completion = (activePostProcessing == 0) ? backgroundCompletion : nil
+        if completion != nil { backgroundCompletion = nil }
         lock.unlock()
         guard let completion else { return }
         DispatchQueue.main.async {
@@ -263,6 +348,10 @@ public enum TFTransfer {
         TFBackgroundSessionHub.shared.setBackgroundCompletion(completionHandler)
     }
 
+    public static func pollActiveProgress() {
+        TFBackgroundSessionHub.shared.pollActiveProgress()
+    }
+
     public struct Outcome {
         public var bytes: Int
         public var attempts: [String]
@@ -274,14 +363,23 @@ public enum TFTransfer {
            let bgID = plist["NSURLSessionResumeInfoBackgroundIdentifier"] as? String, !bgID.isEmpty {
             return usingBackground
         }
-        return !usingBackground ? true : true
+        return !usingBackground
     }
 
     static func isBackgroundFileError(_ error: Error) -> Bool {
         let ns = error as NSError
-        if ns.domain == NSURLErrorDomain,
-           ns.code == NSURLErrorCannotCreateFile || ns.code == NSURLErrorCannotWriteToFile {
-            return true
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorCannotCreateFile,
+                 NSURLErrorCannotWriteToFile,
+                 NSURLErrorUnknown,
+                 NSURLErrorBackgroundSessionRequiresSharedContainer,
+                 NSURLErrorBackgroundSessionInUseByAnotherProcess,
+                 NSURLErrorBackgroundSessionWasDisconnected:
+                return true
+            default:
+                break
+            }
         }
         if ns.domain == NSCocoaErrorDomain,
            ns.code == NSFileReadNoPermissionError || ns.code == NSFileWriteNoPermissionError {
@@ -390,17 +488,20 @@ public enum TFTransfer {
 
 /// One download attempt with `didWriteData` progress, throttled to 4 Hz.
 final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
     private let handle: TFTransferHandle
     private let progress: @Sendable (Int64, Int64) -> Void
     private let useBackground: Bool
     private let taskID = UUID().uuidString
     private var continuation: CheckedContinuation<(URL, URLResponse?), Error>?
     private var foregroundSession: URLSession?
+    private var downloadTask: URLSessionDownloadTask?
     private var saved: URL?
     private var response: URLResponse?
     private var failure: Error?
     private var finished = false
     private var lastEmit: CFAbsoluteTime = 0
+    private var lastReportedBytes: Int64 = 0
 
     init(handle: TFTransferHandle, progress: @escaping @Sendable (Int64, Int64) -> Void, useBackground: Bool = false) {
         self.handle = handle
@@ -412,34 +513,54 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
         if useBackground {
             TFBackgroundSessionHub.shared.unregister(taskID: taskID)
         } else {
-            foregroundSession?.invalidateAndCancel()
+            lock.lock()
+            let fg = foregroundSession
+            foregroundSession = nil
+            lock.unlock()
+            fg?.invalidateAndCancel()
         }
     }
 
     func run(url: URL, resume: Data?) async throws -> (URL, URLResponse?) {
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 300
-            let session: URLSession
-            if useBackground {
-                session = TFBackgroundSessionHub.shared.register(taskID: taskID, attempt: self)
-            } else {
-                let fg = URLSession(configuration: TFNet.configuration(), delegate: self, delegateQueue: nil)
-                self.foregroundSession = fg
-                session = fg
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 300
+                let session: URLSession
+                if useBackground {
+                    session = TFBackgroundSessionHub.shared.register(taskID: taskID, attempt: self)
+                } else {
+                    let fg = URLSession(configuration: TFNet.configuration(), delegate: self, delegateQueue: nil)
+                    lock.lock()
+                    self.foregroundSession = fg
+                    lock.unlock()
+                    session = fg
+                }
+                let task: URLSessionDownloadTask
+                if let resume, !resume.isEmpty {
+                    task = session.downloadTask(withResumeData: resume)
+                } else {
+                    task = session.downloadTask(with: request)
+                }
+                if useBackground {
+                    task.taskDescription = taskID
+                }
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    task.cancel()
+                    continuation.resume(throwing: TFError.cancelled)
+                    return
+                }
+                self.continuation = continuation
+                self.downloadTask = task
+                lock.unlock()
+                handle.attach(task)
+                task.resume()
             }
-            let task: URLSessionDownloadTask
-            if let resume, !resume.isEmpty {
-                task = session.downloadTask(withResumeData: resume)
-            } else {
-                task = session.downloadTask(with: request)
-            }
-            if useBackground {
-                task.taskDescription = taskID
-            }
-            handle.attach(task)
-            task.resume()
+        } onCancel: { [weak self] in
+            self?.handle.cancel()
+            self?.finish(.failure(TFError.cancelled))
         }
     }
 
@@ -464,20 +585,42 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
 
     func handleDidWriteData(totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastEmit >= 0.25 || totalBytesWritten == totalBytesExpectedToWrite else { return }
-        lastEmit = now
+        lock.lock()
+        let shouldEmit = (now - lastEmit >= 0.25) || (totalBytesWritten == totalBytesExpectedToWrite)
+        if shouldEmit {
+            lastEmit = now
+            lastReportedBytes = max(lastReportedBytes, totalBytesWritten)
+        }
+        lock.unlock()
+        guard shouldEmit else { return }
+        progress(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func handlePolledProgress(totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let shouldEmit = !finished && (now - lastEmit >= 0.8) && (totalBytesWritten > lastReportedBytes)
+        if shouldEmit {
+            lastEmit = now
+            lastReportedBytes = totalBytesWritten
+        }
+        lock.unlock()
+        guard shouldEmit else { return }
         progress(totalBytesWritten, totalBytesExpectedToWrite)
     }
 
     func handleDidFinishDownloading(downloadTask: URLSessionDownloadTask, location: URL) {
-        response = downloadTask.response
-        if let http = downloadTask.response as? HTTPURLResponse,
+        let resp = downloadTask.response
+        if let http = resp as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: location)
-            saved = nil
-            failure = TFError.http(status: http.statusCode,
-                                   path: downloadTask.currentRequest?.url?.path ?? "/cdn",
-                                   body: "")
+            lock.lock()
+            self.response = resp
+            self.saved = nil
+            self.failure = TFError.http(status: http.statusCode,
+                                        path: downloadTask.currentRequest?.url?.path ?? "/cdn",
+                                        body: "")
+            lock.unlock()
             return
         }
         let copy = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -490,23 +633,39 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
                 try FileManager.default.copyItem(at: location, to: copy)
                 try? FileManager.default.removeItem(at: location)
             }
-            saved = copy
+            lock.lock()
+            self.response = resp
+            self.saved = copy
+            lock.unlock()
         } catch {
             try? FileManager.default.removeItem(at: copy)
-            saved = nil
-            failure = (useBackground && TFTransfer.isBackgroundFileError(error))
+            let mapped: Error = (useBackground && TFTransfer.isBackgroundFileError(error))
                 ? TFBackgroundFallbackError()
                 : error
+            lock.lock()
+            self.response = resp
+            self.saved = nil
+            self.failure = mapped
+            lock.unlock()
         }
     }
 
     func handleDidComplete(error: Error?) {
+        lock.lock()
+        let currentSaved = self.saved
+        let currentResponse = self.response
+        let currentFailure = self.failure
+        let currentTask = self.downloadTask
+        if error != nil {
+            self.saved = nil
+        }
+        lock.unlock()
+
         if let error {
-            if let saved {
-                try? FileManager.default.removeItem(at: saved)
-                self.saved = nil
+            if let currentSaved {
+                try? FileManager.default.removeItem(at: currentSaved)
             }
-            if handle.isPaused && !handle.isCancelled {
+            if handle.consumePauseInitiated(for: currentTask) && !handle.isCancelled {
                 let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
                 finish(.failure(TFTransferPausedError(resumeData: data)))
             } else if (error as NSError).code == NSURLErrorCancelled || handle.isCancelled {
@@ -518,25 +677,39 @@ final class TFTransferAttempt: NSObject, URLSessionDownloadDelegate, @unchecked 
             }
             return
         }
-        guard let saved else {
-            finish(.failure(failure ?? TFError.networkLost))
+        guard let currentSaved else {
+            finish(.failure(currentFailure ?? TFError.networkLost))
             return
         }
-        finish(.success((saved, response)))
+        finish(.success((currentSaved, currentResponse)))
     }
 
     private func finish(_ result: Result<(URL, URLResponse?), Error>) {
-        guard !finished else { return }
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
         finished = true
+        let pending = continuation
+        continuation = nil
+        let fg = foregroundSession
+        foregroundSession = nil
+        let leftover = saved
+        if case .failure = result { saved = nil }
+        lock.unlock()
+
+        if case .failure = result, let leftover {
+            try? FileManager.default.removeItem(at: leftover)
+        }
         if useBackground {
             TFBackgroundSessionHub.shared.unregister(taskID: taskID)
         } else {
-            foregroundSession?.invalidateAndCancel()
+            fg?.invalidateAndCancel()
         }
         switch result {
-        case let .success(value): continuation?.resume(returning: value)
-        case let .failure(error): continuation?.resume(throwing: error)
+        case let .success(value): pending?.resume(returning: value)
+        case let .failure(error): pending?.resume(throwing: error)
         }
-        continuation = nil
     }
 }

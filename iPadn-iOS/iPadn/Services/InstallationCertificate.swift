@@ -57,7 +57,8 @@ enum InstallationCertificate {
         guard SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess, let certificate else {
             throw ToolError.message(AppText.text("证书无效"))
         }
-        let chain = item[kSecImportItemCertChain as String] as? [SecCertificate] ?? [certificate]
+        let rawChain = item[kSecImportItemCertChain as String] as? [SecCertificate]
+        let chain = (rawChain?.isEmpty == false) ? rawChain! : [certificate]
         return Identity(identity: identity, certificates: chain, name: SecCertificateCopySubjectSummary(certificate) as String? ?? AppText.text("本地安装证书"))
     }
     #if DEBUG

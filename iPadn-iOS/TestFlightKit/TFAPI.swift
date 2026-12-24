@@ -2,6 +2,25 @@ import CryptoKit
 import Foundation
 import AppleAuth
 
+/// Public App Store territory availability snapshot for a TestFlight app ID.
+/// Used solely to diagnose `HTTP 404 code 200` download rejections when an account's
+/// registered Apple ID country is outside the app's distribution territories.
+public struct TFRegionAvailability: Sendable, Equatable {
+    public let appID: String
+    public let availableCountries: [String]
+
+    public init(appID: String, availableCountries: [String]) {
+        self.appID = appID
+        self.availableCountries = availableCountries
+    }
+
+    public func isRestricted(for accountCountry: String) -> Bool {
+        let code = accountCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !code.isEmpty, !availableCountries.isEmpty else { return false }
+        return !availableCountries.contains(code)
+    }
+}
+
 /// TestFlight's HTTP surface: session handshake + app catalog.
 ///
 /// Only what S1 needs. Downloads, `SINF` injection and installation belong to S2 and
@@ -11,6 +30,7 @@ public enum TFAPI {
 
     public static func authenticate(context: TFContext,
                                     log: @escaping @Sendable (String) -> Void) async throws -> TFSession {
+        try TFInvariants.check(log: log)
         let path = "/v1/session/authenticate"
         var request = URLRequest(url: URL(string: TFConstants.host + path)!)
         request.httpMethod = "POST"
@@ -47,8 +67,12 @@ public enum TFAPI {
               !sessionID.isEmpty else {
             throw TFError.malformed("authenticate: 没有 sessionId（键：\(payload.keys.sorted().joined(separator: ","))）")
         }
-        // The response's dsid is authoritative; the body's is the fallback.
-        let dsid = firstString(in: payload, keys: ["dsid", "dsId", "DSID"]) ?? context.dsid
+        // The response's dsid must match the authenticated context's dsid when present.
+        let responseDsid = firstString(in: payload, keys: ["dsid", "dsId", "DSID"])
+        if let responseDsid, !responseDsid.isEmpty, !context.dsid.isEmpty, responseDsid != context.dsid {
+            throw TFError.invariant("authenticate dsid", expected: context.dsid, actual: responseDsid)
+        }
+        let dsid = responseDsid ?? context.dsid
         // The catalog is keyed by TestFlight's account id, not the Store dsid.
         let account = firstString(in: payload, keys: ["accountId", "accountID", "account_id"]) ?? ""
         log("authenticate: response keys [" + payload.keys.sorted().joined(separator: ",") + "]")
@@ -56,7 +80,211 @@ public enum TFAPI {
             + " dsid " + String(dsid.count) + " digits")
         // Session id is bearer-like: log only its length.
         log("authenticate: ok, sessionId \(sessionID.count) chars")
-        return TFSession(id: sessionID, dsid: dsid, account: account, baseHeaders: context.headers)
+        var pendingTerms: TFTermsAndConditions?
+        let hasNewTerms = (payload["hasNewTermsAndConditions"] as? Bool)
+            ?? ((payload["hasNewTermsAndConditions"] as? NSNumber)?.boolValue ?? false)
+        if hasNewTerms {
+            let tcObj = payload["termsAndConditions"] as? [String: Any]
+            let versionID = firstString(in: tcObj ?? [:], keys: ["termsVersionId", "versionId", "id"])
+                ?? firstString(in: payload, keys: ["termsVersionId"]) ?? ""
+            let contentText = (tcObj?["termsContentText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !versionID.isEmpty {
+                pendingTerms = TFTermsAndConditions(
+                    versionID: versionID,
+                    contentText: (contentText?.isEmpty == false) ? contentText : nil
+                )
+                log("authenticate: pending TestFlight terms version \(versionID)")
+            }
+        }
+        return TFSession(id: sessionID, dsid: dsid, account: account, baseHeaders: context.headers, pendingTerms: pendingTerms)
+    }
+
+    /// Gracefully closes an authenticated TestFlight session (`POST /v1/session/close`,
+    /// verified against `TestFlightServices.framework` `_TFServerEndpointSessionClose`).
+    /// Best-effort: never throws so sign-out / account cleanup cannot be blocked.
+    public static func closeSession(_ session: TFSession,
+                                    cookieStorage: HTTPCookieStorage? = .shared,
+                                    log: @escaping @Sendable (String) -> Void) async {
+        do {
+            _ = try await signedRequest(
+                method: "POST",
+                path: "/v1/session/close",
+                body: nil,
+                session: session,
+                cookieStorage: cookieStorage,
+                log: log
+            )
+            log("session: closed")
+        } catch {
+            log("session: close ignored (\(shortText(error)))")
+        }
+    }
+
+    /// Fetches the latest TestFlight Terms & Conditions text for the storefront
+    /// (`GET /v1/tc/{storeFrontID}/latest`, verified against `TestFlightServices.framework`).
+    public static func fetchTermsContent(storefront: String,
+                                         session: TFSession,
+                                         cookieStorage: HTTPCookieStorage? = .shared,
+                                         log: @escaping @Sendable (String) -> Void) async throws -> String {
+        let shortFront = storefront.split(separator: ",").first.map(String.init)
+            ?? session.baseHeaders["X-Apple-Store-Front"]?.split(separator: ",").first.map(String.init)
+            ?? "143441-1"
+        let path = "/v1/tc/\(shortFront)/latest"
+        let data = try await signedGET(path: path, session: session, cookieStorage: cookieStorage, log: log)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
+            throw TFError.malformed("terms: invalid response")
+        }
+        if let text = root["data"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let dict = root["data"] as? [String: Any],
+           let text = (dict["termsContentText"] as? String) ?? (dict["content"] as? String) ?? (dict["text"] as? String),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let text = root["termsContentText"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        throw TFError.malformed("terms: empty content")
+    }
+
+    /// Accepts pending TestFlight Terms & Conditions (`POST /v1/tc/{versionID}/accept`,
+    /// verified against `TestFlightServices.framework` `_TFServerEndpointTermsAndConditionsAcceptFormat`).
+    public static func acceptTerms(versionID: String,
+                                   session: TFSession,
+                                   cookieStorage: HTTPCookieStorage? = .shared,
+                                   log: @escaping @Sendable (String) -> Void) async throws {
+        let clean = versionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            throw TFError.malformed("terms: empty versionID")
+        }
+        let path = "/v1/tc/\(clean)/accept"
+        _ = try await signedRequest(
+            method: "POST",
+            path: path,
+            body: nil,
+            session: session,
+            cookieStorage: cookieStorage,
+            log: log
+        )
+        log("terms: accepted version \(clean)")
+    }
+
+    /// Fetches app preview screenshots (`GET /v1/apps/{appID}/screenshots?preferredLocale={locale}`,
+    /// verified against `TestFlightServices.framework` `_TFServerEndpointAppScreenshots`).
+    public static func screenshots(appID: String,
+                                   isPhone: Bool = true,
+                                   session: TFSession,
+                                   cookieStorage: HTTPCookieStorage? = .shared,
+                                   log: @escaping @Sendable (String) -> Void) async -> [TFScreenshotAsset] {
+        let trimmedID = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return [] }
+        let locale = (Locale.preferredLanguages.first ?? "en-US")
+            .replacingOccurrences(of: "_", with: "-")
+        let encodedLocale = locale.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "en-US"
+        let path = "/v1/apps/\(trimmedID)/screenshots?preferredLocale=\(encodedLocale)"
+        let data: Data
+        do {
+            data = try await signedGETWithStorefrontFallback(path: path, session: session, cookieStorage: cookieStorage, log: log)
+        } catch {
+            log("screenshots \(trimmedID): \(shortText(error))")
+            return []
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+        let groups: [[String: Any]]
+        if let dict = root as? [String: Any] {
+            if let arr = dict["data"] as? [[String: Any]] {
+                groups = arr
+            } else if let nested = dict["data"] as? [String: Any],
+                      let arr = (nested["screenshots"] as? [[String: Any]]) ?? (nested["items"] as? [[String: Any]]) {
+                groups = arr
+            } else if let arr = dict["screenshots"] as? [[String: Any]] {
+                groups = arr
+            } else {
+                groups = []
+            }
+        } else if let arr = root as? [[String: Any]] {
+            groups = arr
+        } else {
+            groups = []
+        }
+
+        func parseGroup(_ group: [String: Any]) -> (type: String, items: [TFScreenshotAsset]) {
+            let rawType = (group["screenshotType"] as? String ?? group["type"] as? String ?? "").uppercased()
+            let tokens = (group["tokens"] as? [[String: Any]]) ?? (group["screenshots"] as? [[String: Any]]) ?? []
+            var assets: [TFScreenshotAsset] = []
+            var seen = Set<String>()
+            for entry in tokens {
+                guard let token = (entry["token"] as? String ?? entry["url"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else { continue }
+                let width = (entry["width"] as? NSNumber)?.intValue ?? 0
+                let height = (entry["height"] as? NSNumber)?.intValue ?? 0
+                let urlString = Self.screenshotImageURL(token: token, width: width, height: height)
+                if seen.insert(urlString).inserted {
+                    assets.append(TFScreenshotAsset(
+                        urlString: urlString,
+                        width: width,
+                        height: height,
+                        platformType: rawType
+                    ))
+                }
+            }
+            return (rawType, assets)
+        }
+
+        let parsed = groups.map(parseGroup).filter { !$0.items.isEmpty }
+        guard !parsed.isEmpty else {
+            log("screenshots \(trimmedID): 0")
+            return []
+        }
+
+        // Prefer native device family screenshots (iPhone on iPhone, iPad on iPad),
+        // falling back to the first available platform screenshot group.
+        func priority(for type: String) -> Int {
+            let t = type.uppercased()
+            if isPhone {
+                if t.contains("IPHONE") || t.contains("IOS") { return 0 }
+                if t.contains("IPAD") { return 1 }
+                if t.contains("MAC") || t.contains("OSX") { return 2 }
+                return 3
+            } else {
+                if t.contains("IPAD") { return 0 }
+                if t.contains("IPHONE") || t.contains("IOS") { return 1 }
+                if t.contains("MAC") || t.contains("OSX") { return 2 }
+                return 3
+            }
+        }
+
+        let chosen = parsed.min { priority(for: $0.type) < priority(for: $1.type) } ?? parsed[0]
+        log("screenshots \(trimmedID): \(chosen.items.count) (\(chosen.type.isEmpty ? "default" : chosen.type))")
+        return chosen.items
+    }
+
+    private static func screenshotImageURL(token: String, width: Int, height: Int) -> String {
+        let maxSide = 1800
+        let targetW: Int
+        let targetH: Int
+        if width > 0 && height > 0 {
+            let scale = min(1.0, Double(maxSide) / Double(max(width, height)))
+            targetW = max(1, Int((Double(width) * scale).rounded()))
+            targetH = max(1, Int((Double(height) * scale).rounded()))
+        } else {
+            targetW = 600
+            targetH = 1200
+        }
+        if token.hasPrefix("http://") || token.hasPrefix("https://") {
+            return token
+                .replacingOccurrences(of: "{w}", with: String(targetW))
+                .replacingOccurrences(of: "{h}", with: String(targetH))
+                .replacingOccurrences(of: "{c}", with: "bb")
+                .replacingOccurrences(of: "{f}", with: "jpg")
+        }
+        let cleaned = token.hasPrefix("/") ? String(token.dropFirst()) : token
+        return "https://is1-ssl.mzstatic.com/image/thumb/\(cleaned)/\(targetW)x\(targetH)bb.jpg"
     }
 
     // MARK: - catalog
@@ -115,9 +343,10 @@ public enum TFAPI {
     /// or iPad-only builds on iPhone), and `previouslyTested` (build removed/expired or 404 on server,
     /// still preserving icon/name/developer info).
     public static func appDetailV3(appID: String, session: TFSession,
+                                   cookieStorage: HTTPCookieStorage? = .shared,
                                    log: @escaping @Sendable (String) -> Void) async -> TFAppDetail? {
         await appDetailV3(appID: appID, fallbackName: nil, fallbackDeveloper: nil,
-                          isPhone: true, session: session, log: log)
+                          isPhone: true, session: session, cookieStorage: cookieStorage, log: log)
     }
 
     public static func appDetailV3(appID: String,
@@ -125,20 +354,23 @@ public enum TFAPI {
                                    fallbackDeveloper: String?,
                                    isPhone: Bool = true,
                                    session: TFSession,
+                                   cookieStorage: HTTPCookieStorage? = .shared,
                                    log: @escaping @Sendable (String) -> Void) async -> TFAppDetail? {
         let account = session.account.isEmpty ? session.dsid : session.account
-        let primaryPath = "/v3/accounts/\(account)/apps/\(appID)?allDetailsCount=10000"
+        let primaryPath = "/v3/accounts/\(account)/apps/\(appID)"
         do {
-            let data = try await signedGET(path: primaryPath, session: session, log: log)
+            let data = try await signedGETWithStorefrontFallback(path: primaryPath, session: session, cookieStorage: cookieStorage, log: log)
             if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let payload = (root["data"] as? [String: Any]) ?? (root["platforms"] != nil ? root : nil) {
-                return parseDetailPayload(
+                var detail = parseDetailPayload(
                     payload,
                     appID: appID,
                     fallbackName: fallbackName,
                     fallbackDeveloper: fallbackDeveloper,
                     isPhone: isPhone
                 )
+                detail.detailHydrated = true
+                return detail
             }
             return nil
         } catch let TFError.http(status, _, body) where status == 404 || status == 410 {
@@ -184,7 +416,7 @@ public enum TFAPI {
                                        session: TFSession,
                                        log: @escaping @Sendable (String) -> Void) async -> [String: TFAppDetail] {
         guard !catalogApps.isEmpty else { return [:] }
-        let byID = Dictionary(uniqueKeysWithValues: catalogApps.map { ($0.id, $0) })
+        let byID = Dictionary(catalogApps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let account = session.account.isEmpty ? session.dsid : session.account
         let path = "/v3/accounts/\(account)/apps?allDetailsCount=10000"
         var results: [String: TFAppDetail] = [:]
@@ -350,6 +582,25 @@ public enum TFAPI {
         return nil
     }
 
+    private static func isActiveBuild(_ build: [String: Any]) -> Bool {
+        if let expired = build["expired"] as? Bool, expired { return false }
+        if let removed = build["removed"] as? Bool, removed { return false }
+        if let removed = build["buildRemoved"] as? Bool, removed { return false }
+        if let removalType = build["buildRemovalType"] as? String, !removalType.isEmpty { return false }
+        if let expStr = firstString(in: build, keys: ["expiration", "expirationDate"]),
+           let expDate = TFAppDetail.parseISO8601(expStr),
+           expDate.timeIntervalSinceReferenceDate <= Date().timeIntervalSinceReferenceDate {
+            return false
+        }
+        let size = (build["fileSize"] as? NSNumber)?.int64Value ?? -1
+        let uncomp = (build["fileSizeUncompressed"] as? NSNumber)?.int64Value ?? -1
+        let compat = (firstString(in: build, keys: ["compatibilityMessage", "compatibilityStatement"]) ?? "").lowercased()
+        if size == 0 && uncomp <= 0 && (compat.contains("移除") || compat.contains("removed") || compat.contains("expired") || compat.contains("过期")) {
+            return false
+        }
+        return true
+    }
+
     private static func parseDetailPayload(_ payload: [String: Any],
                                            appID: String,
                                            fallbackName: String?,
@@ -357,24 +608,6 @@ public enum TFAPI {
                                            isPhone: Bool) -> TFAppDetail {
         let platforms = (payload["platforms"] as? [[String: Any]]) ?? []
         let previouslyTestedFlag = (payload["previouslyTested"] as? Bool) ?? false
-
-        func isActiveBuild(_ build: [String: Any]) -> Bool {
-            if let expired = build["expired"] as? Bool, expired { return false }
-            if let removed = build["removed"] as? Bool, removed { return false }
-            if let removed = build["buildRemoved"] as? Bool, removed { return false }
-            if let removalType = build["buildRemovalType"] as? String, !removalType.isEmpty { return false }
-            if let expStr = firstString(in: build, keys: ["expiration", "expirationDate"]),
-               let expDate = TFAppDetail.parseISO8601(expStr), expDate <= Date() {
-                return false
-            }
-            let size = (build["fileSize"] as? NSNumber)?.int64Value ?? -1
-            let uncomp = (build["fileSizeUncompressed"] as? NSNumber)?.int64Value ?? -1
-            let compat = (firstString(in: build, keys: ["compatibilityMessage", "compatibilityStatement"]) ?? "").lowercased()
-            if size == 0 && uncomp <= 0 && (compat.contains("移除") || compat.contains("removed") || compat.contains("expired") || compat.contains("过期")) {
-                return false
-            }
-            return true
-        }
 
         func isIPadOnlyBuild(_ build: [String: Any]) -> Bool {
             guard isPhone, let families = build["deviceFamilyInfo"] as? [[String: Any]], !families.isEmpty else {
@@ -403,7 +636,7 @@ public enum TFAPI {
         var iosFallbackBuild: [String: Any]?
         var anyFallbackBuild: [String: Any]?
 
-        func makePlatformBuild(rawPlatform: String, build: [String: Any], ipadOnly: Bool, watchOnly: Bool) -> TFPlatformBuild? {
+        func makePlatformBuild(rawPlatform: String, build: [String: Any], ipadOnly: Bool, watchOnly: Bool, hasPreviousBuilds: Bool?) -> TFPlatformBuild? {
             let bID = firstString(in: build, keys: ["id"]) ?? ""
             guard !bID.isEmpty else { return nil }
             let bFramework = (build["framework"] as? [String: Any]) ?? (payload["framework"] as? [String: Any])
@@ -423,7 +656,8 @@ public enum TFAPI {
                 compatibilityStatement: firstString(in: build, keys: ["compatibilityMessage", "compatibilityStatement"]),
                 whatsNew: bNotes?.isEmpty == true ? nil : bNotes,
                 isIPadOnly: ipadOnly,
-                isWatchOnly: watchOnly
+                isWatchOnly: watchOnly,
+                hasPreviousBuilds: hasPreviousBuilds
             )
         }
 
@@ -445,8 +679,9 @@ public enum TFAPI {
             guard isActiveBuild(build) else { continue }
             let watchOnly = (build["watchOnly"] as? Bool) ?? false
             let ipadOnly = pname == "ios" && isIPadOnlyBuild(build)
+            let hasPrevious = platform["hasPreviousBuilds"] as? Bool
             if !previouslyTestedFlag,
-               let entry = makePlatformBuild(rawPlatform: pname, build: build, ipadOnly: ipadOnly, watchOnly: watchOnly) {
+               let entry = makePlatformBuild(rawPlatform: pname, build: build, ipadOnly: ipadOnly, watchOnly: watchOnly, hasPreviousBuilds: hasPrevious) {
                 activePlatformBuilds.append(entry)
             }
             if pname == "ios" && !watchOnly && !ipadOnly {
@@ -522,8 +757,8 @@ public enum TFAPI {
         let fileSizeUncompressed = (build["fileSizeUncompressed"] as? NSNumber)?.int64Value
         let compatibility = firstString(in: build, keys: ["compatibilityMessage", "compatibilityStatement"])
         let supportEmail = firstString(in: build, keys: ["supportEmail", "feedbackEmail"])
-        let shareURL = firstString(in: payload, keys: ["shareUrl", "publicUrl"])
-            ?? firstString(in: build, keys: ["shareUrl"])
+        let shareURL = firstString(in: payload, keys: ["shareUrl", "publicUrl", "publicLink", "shareLink"])
+            ?? firstString(in: build, keys: ["shareUrl", "publicUrl", "publicLink", "shareLink"])
         let privacyPolicyURL = firstString(in: build, keys: ["privacyPolicyUrl"])
             ?? firstString(in: payload, keys: ["privacyPolicyUrl"])
 
@@ -643,6 +878,60 @@ public enum TFAPI {
         return (bundle, builds)
     }
 
+    private static let regionCacheLock = NSLock()
+    private static var regionCache: [String: TFRegionAvailability] = [:]
+
+    /// Probes public App Store availability (`itunes.apple.com/lookup?id=<appID>&country=<cc>`)
+    /// across major storefronts with zero Apple ID credentials. Returns empty `availableCountries`
+    /// for unreleased private betas so they are never misclassified as region-restricted.
+    public static func availableRegions(appID: String,
+                                        currentCountry: String?,
+                                        log: @escaping @Sendable (String) -> Void) async -> TFRegionAvailability {
+        let cleanID = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty else { return TFRegionAvailability(appID: appID, availableCountries: []) }
+
+        let currentCode = (currentCountry ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cacheKey = "\(cleanID)|\(currentCode)"
+        if let cached = regionCacheLock.withLock({ regionCache[cacheKey] }) {
+            return cached
+        }
+
+        var probeOrder = ["CN", "US", "HK", "JP", "TW"]
+        if !currentCode.isEmpty, !probeOrder.contains(currentCode) {
+            probeOrder.insert(currentCode, at: 0)
+        }
+
+        let found: [String] = await withTaskGroup(of: (Int, String?).self) { group in
+            for (idx, cc) in probeOrder.enumerated() {
+                group.addTask {
+                    guard let url = URL(string: "https://itunes.apple.com/lookup?id=\(cleanID)&country=\(cc.lowercased())") else {
+                        return (idx, nil)
+                    }
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 8
+                    guard let (data, resp) = try? await TFNet.data(for: req, cookieStorage: nil, acceptCookies: false),
+                          resp.statusCode == 200,
+                          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let results = root["results"] as? [[String: Any]],
+                          !results.isEmpty else {
+                        return (idx, nil)
+                    }
+                    return (idx, cc)
+                }
+            }
+            var hits: [(Int, String)] = []
+            for await (idx, cc) in group {
+                if let cc { hits.append((idx, cc)) }
+            }
+            return hits.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+
+        let result = TFRegionAvailability(appID: cleanID, availableCountries: found)
+        regionCacheLock.withLock { regionCache[cacheKey] = result }
+        log("regions \(cleanID): available=[\(found.joined(separator: ","))] current=\(currentCode.isEmpty ? "-" : currentCode)")
+        return result
+    }
+
     // MARK: - bundle resolution
 
     /// TestFlight's catalog carries no bundle id, so it comes from the public lookup
@@ -731,7 +1020,7 @@ public enum TFAPI {
                                log: @escaping @Sendable (String) -> Void) async throws -> String {
         let account = session.account.isEmpty ? session.dsid : session.account
         let path = "/v3/accounts/\(account)/apps/\(appID)"
-        let data = try await signedGET(path: path, session: session, log: log)
+        let data = try await signedGETWithStorefrontFallback(path: path, session: session, log: log)
         // Kept for offline inspection of the real shape (metadata only; no cookies).
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw TFError.malformed("builds: response is not a JSON object")
@@ -740,16 +1029,16 @@ public enum TFAPI {
         // Builds live under `platforms[].build`, one entry per platform (appletvos / ios / osx / xros).
         let platforms = (payload["platforms"] as? [[String: Any]]) ?? []
         let target = targetPlatform.lowercased()
-        var best = 0
+        var best: Int64 = 0
         var chosen = ""
         for platform in platforms {
             let name = (platform["name"] as? String)?.lowercased() ?? ""
             let matched = (name == target) || (target == "ios" && name.contains("ios"))
             guard matched else { continue }
             guard let build = platform["build"] as? [String: Any] else { continue }
-            if let expired = build["expired"] as? Bool, expired { continue }
+            guard isActiveBuild(build) else { continue }
             let raw = (build["id"] as? NSNumber)?.stringValue ?? (build["id"] as? String) ?? ""
-            guard let value = Int(raw) else { continue }
+            guard let value = Int64(raw) else { continue }
             log("  platform " + name + ": build " + String(value)
                 + " (" + ((build["cfBundleShortVersion"] as? String) ?? "?")
                 + "/" + ((build["cfBundleVersion"] as? String) ?? "?") + ")")
@@ -763,15 +1052,228 @@ public enum TFAPI {
         return chosen
     }
 
+    /// Fetches active (non-expired) previous builds for `appID` on `targetPlatform`
+    /// using TestFlight's `/v2/accounts/{account}/apps/{appID}/platforms/{platform}/trains`
+    /// and `/trains/{trainVersion}/builds` endpoints.
+    public static func previousBuilds(appID: String, platform targetPlatform: String = "ios",
+                                      isIPadOnly: Bool = false, isWatchOnly: Bool = false,
+                                      session: TFSession,
+                                      log: @escaping @Sendable (String) -> Void) async throws -> [TFPlatformBuild] {
+        let account = session.account.isEmpty ? session.dsid : session.account
+        let normalizedPlatform = targetPlatform.lowercased().isEmpty ? "ios" : targetPlatform.lowercased()
+        let trainsPath = "/v2/accounts/\(account)/apps/\(appID)/platforms/\(normalizedPlatform)/trains"
+        let trainsData = try await signedGETWithStorefrontFallback(path: trainsPath, session: session, log: log)
+        guard let trainsRoot = try? JSONSerialization.jsonObject(with: trainsData) as? [String: Any] else {
+            throw TFError.malformed("trains: response is not a JSON object")
+        }
+
+        var trainVersions: [String] = []
+        var seenTrains = Set<String>()
+        if let rawList = trainsRoot["data"] as? [[String: Any]] {
+            for item in rawList {
+                if let version = firstString(in: item, keys: ["trainVersion", "version", "cfBundleShortVersion", "versionString"])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !version.isEmpty, seenTrains.insert(version).inserted {
+                    trainVersions.append(version)
+                }
+            }
+        } else if let rawStrings = trainsRoot["data"] as? [String] {
+            for raw in rawStrings {
+                let version = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !version.isEmpty, seenTrains.insert(version).inserted {
+                    trainVersions.append(version)
+                }
+            }
+        } else if let dataDict = trainsRoot["data"] as? [String: Any],
+                  let nestedTrains = dataDict["trains"] as? [Any] {
+            for entry in nestedTrains {
+                if let raw = entry as? String {
+                    let version = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !version.isEmpty, seenTrains.insert(version).inserted {
+                        trainVersions.append(version)
+                    }
+                } else if let item = entry as? [String: Any],
+                          let version = firstString(in: item, keys: ["trainVersion", "version", "cfBundleShortVersion", "versionString"])?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                          !version.isEmpty, seenTrains.insert(version).inserted {
+                    trainVersions.append(version)
+                }
+            }
+        }
+        if trainVersions.isEmpty {
+            let preview = String(decoding: trainsData.prefix(240), as: UTF8.self)
+            log("previousBuilds: 0 trains parsed, raw=" + TFRedaction.clean(preview))
+        }
+
+        let nowRef = Date().timeIntervalSinceReferenceDate
+        let trainsToFetch = Array(trainVersions.prefix(12))
+        var pathAllowed = CharacterSet.urlPathAllowed
+        pathAllowed.remove(charactersIn: "/?#")
+        let allowed = pathAllowed
+
+        // Bounded 3-way concurrency cuts multi-train previous-builds fetch latency by ~3-4x.
+        let batchBuilds: [[TFPlatformBuild]] = try await withThrowingTaskGroup(of: (Int, [TFPlatformBuild]).self) { group in
+            let maxConcurrency = 3
+            var nextIndex = 0
+            var results: [(Int, [TFPlatformBuild])] = []
+            results.reserveCapacity(trainsToFetch.count)
+
+            func enqueue(_ idx: Int) {
+                let train = trainsToFetch[idx]
+                group.addTask {
+                    try Task.checkCancellation()
+                    guard let encoded = train.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+                        return (idx, [])
+                    }
+                    let buildsPath = "/v2/accounts/\(account)/apps/\(appID)/platforms/\(normalizedPlatform)/trains/\(encoded)/builds"
+                    let buildsData: Data
+                    do {
+                        buildsData = try await signedGETWithStorefrontFallback(path: buildsPath, session: session, log: log)
+                    } catch {
+                        log("trains/\(train)/builds: " + shortText(error))
+                        return (idx, [])
+                    }
+                    guard let buildsRoot = try? JSONSerialization.jsonObject(with: buildsData) as? [String: Any] else {
+                        return (idx, [])
+                    }
+                    let rawBuilds: [[String: Any]] = (buildsRoot["data"] as? [[String: Any]])
+                        ?? ((buildsRoot["data"] as? [String: Any])?["builds"] as? [[String: Any]])
+                        ?? []
+                    var parsed: [TFPlatformBuild] = []
+                    for item in rawBuilds {
+                        if let expired = item["expired"] as? Bool, expired { continue }
+                        let expISO = firstString(in: item, keys: ["expiration", "expirationDate"])
+                        if let expDate = TFAppDetail.parseISO8601(expISO),
+                           expDate.timeIntervalSinceReferenceDate < nowRef {
+                            continue
+                        }
+                        guard let bID = firstString(in: item, keys: ["id", "buildId"]), !bID.isEmpty else {
+                            continue
+                        }
+                        let shortVer = firstString(in: item, keys: ["cfBundleShortVersion", "shortVersion"]) ?? train
+                        let buildVer = firstString(in: item, keys: ["cfBundleVersion", "version"]) ?? ""
+                        let releaseISO = firstString(in: item, keys: ["uploadDate", "releaseDate", "lastModified"])
+                        let sizeBytes = (item["fileSize"] as? NSNumber)?.int64Value
+                            ?? (item["fileSizeInBytes"] as? NSNumber)?.int64Value
+                        let uncompBytes = (item["fileSizeUncompressed"] as? NSNumber)?.int64Value
+                        let itemFramework = item["framework"] as? [String: Any]
+                        let notes = localizedValue(from: itemFramework?["testNotes"])
+                            ?? (item["whatsNew"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? (item["releaseNotes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let compat = firstString(in: item, keys: ["compatibilityMessage", "compatibilityStatement"])
+                        parsed.append(TFPlatformBuild(
+                            platform: normalizedPlatform,
+                            buildID: bID,
+                            shortVersion: shortVer,
+                            buildVersion: buildVer,
+                            expirationISO: expISO,
+                            releaseDateISO: releaseISO,
+                            fileSizeBytes: sizeBytes ?? uncompBytes,
+                            fileSizeUncompressedBytes: uncompBytes,
+                            compatibilityStatement: compat,
+                            whatsNew: notes?.isEmpty == true ? nil : notes,
+                            isIPadOnly: isIPadOnly,
+                            isWatchOnly: isWatchOnly,
+                            hasPreviousBuilds: nil
+                        ))
+                    }
+                    return (idx, parsed)
+                }
+            }
+
+            while nextIndex < min(maxConcurrency, trainsToFetch.count) {
+                enqueue(nextIndex)
+                nextIndex += 1
+            }
+            for try await pair in group {
+                results.append(pair)
+                if nextIndex < trainsToFetch.count {
+                    enqueue(nextIndex)
+                    nextIndex += 1
+                }
+            }
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+
+        var collected: [TFPlatformBuild] = []
+        var seenIDs = Set<String>()
+        for list in batchBuilds {
+            for build in list where seenIDs.insert(build.buildID).inserted {
+                collected.append(build)
+            }
+        }
+
+        collected.sort { lhs, rhs in
+            let lTime = lhs.releaseDate?.timeIntervalSinceReferenceDate ?? 0
+            let rTime = rhs.releaseDate?.timeIntervalSinceReferenceDate ?? 0
+            if lTime != rTime { return lTime > rTime }
+            return (Int64(lhs.buildID) ?? 0) > (Int64(rhs.buildID) ?? 0)
+        }
+        log("previousBuilds: \(trainVersions.count) train(s) -> \(collected.count) active build(s)")
+        return collected
+    }
+
+    private static func isUSStorefront(_ storefront: String?) -> Bool {
+        guard let storefront else { return false }
+        return storefront.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("143441")
+    }
+
+    private static func shouldRetryWithUSStorefront(status: Int, storefront: String?) -> Bool {
+        (status == 404 || status == 403 || status == 451) && !isUSStorefront(storefront)
+    }
+
     /// POSTs the install request ourselves so the build id is the one we selected.
     /// The body mirrors what the native client sends (same five keys); `kbSync` is
     /// generated for this dsid and this 40-hex udid, which must be the same identity.
+    /// When a non-US account (e.g. Mainland China `143465`) redeemed a region-restricted
+    /// overseas TestFlight app, Apple returns 404/403/451 for the account's storefront;
+    /// automatically retry once with the US storefront (`143441-1,29`) while keeping all
+    /// identity/session invariants intact.
     public static func installMetadata(appID: String, buildID: String, session: TFSession,
                                        headers: [String: String], dsid: String, hardware20: Data,
                                        storefront: String,
                                        log: @escaping @Sendable (String) -> Void) async throws -> Data {
+        do {
+            return try await postInstallMetadata(
+                appID: appID,
+                buildID: buildID,
+                session: session,
+                headers: headers,
+                dsid: dsid,
+                hardware20: hardware20,
+                storefront: storefront,
+                log: log
+            )
+        } catch let TFError.http(status, _, _) where shouldRetryWithUSStorefront(status: status, storefront: storefront) {
+            let shortFront = storefront.split(separator: ",").first.map(String.init) ?? storefront
+            let fallbackFront = TFStoreCapture.defaultStoreFront
+            log("install: app \(appID) build \(buildID) HTTP \(status) on storefront \(shortFront), retrying with US storefront \(fallbackFront)")
+            return try await postInstallMetadata(
+                appID: appID,
+                buildID: buildID,
+                session: session,
+                headers: headers,
+                dsid: dsid,
+                hardware20: hardware20,
+                storefront: fallbackFront,
+                log: log
+            )
+        }
+    }
+
+    private static func postInstallMetadata(appID: String, buildID: String, session: TFSession,
+                                            headers: [String: String], dsid: String, hardware20: Data,
+                                            storefront: String,
+                                            log: @escaping @Sendable (String) -> Void) async throws -> Data {
+        try TFInvariants.check()
+        guard dsid == session.dsid else {
+            throw TFError.invariant("install dsid", expected: session.dsid, actual: dsid)
+        }
+        let udid = hardware20.map { String(format: "%02x", $0) }.joined()
+        _ = try StoreContextBuilder.identityTag(dsid: dsid, udid: udid)
+        let numericDsid = try StoreContextBuilder.numericDsid(dsid)
+        let dsidValue = UInt64(numericDsid)
         let account = session.account.isEmpty ? session.dsid : session.account
-        guard let dsidValue = UInt64(dsid) else { throw TFError.malformed("install: dsid 不是数字") }
         let kbsync = try StoreSupport.generateKBSync(dsid: dsidValue, hardware: hardware20)
         let shortFront = storefront.split(separator: ",").first.map(String.init) ?? storefront
         let payload: [String: Any] = [
@@ -779,7 +1281,7 @@ public enum TFAPI {
             "isFromAutoUpdate": false,
             "kbSync": kbsync.base64EncodedString(),
             "storefrontId": shortFront,
-            "udid": hardware20.map { String(format: "%02x", $0) }.joined(),
+            "udid": udid,
         ]
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
 
@@ -798,25 +1300,130 @@ public enum TFAPI {
         for key in ["X-Apple-AMD-M", "X-Apple-Store-Front", "X-Apple-Device-Model", "X-Apple-TA-Device"] {
             if let value = headers[key] { request.setValue(value, forHTTPHeaderField: key) }
         }
+        if !storefront.isEmpty {
+            request.setValue(storefront, forHTTPHeaderField: "X-Apple-Store-Front")
+        }
         let summary = "install: app " + appID + " build " + buildID
+            + " front " + shortFront
             + " body " + String(body.count) + " B kbsync " + String(kbsync.count)
             + " B dsid ..." + String(dsid.suffix(4))
         log(summary)
 
         let (data, response) = try await send(request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        let status = response.statusCode
         guard status == 200 else {
             let text = String(decoding: data.prefix(200), as: UTF8.self)
-            throw TFError.malformed("install HTTP \(status): " + text)
+            throw TFError.http(status: status, path: path, body: TFRedaction.clean(text))
         }
         log("install: metadata " + String(data.count) + " B")
         return data
     }
 
+    // MARK: - stop testing (withdraw)
+
+    /// Removes the current TestFlight account from testing the specified app ("Stop Testing").
+    /// Verified against Apple's official TestFlight 4.4.1 (`TestFlightServices.framework`:
+    /// `_TFServerEndpointAppUnsubscribeFormat = "/v1/apps/%@/withdraw"`, HTTP `POST`, empty body;
+    /// `/v1/` routes intentionally omit `/accounts/{account}/`).
+    public static func stopTesting(appID: String,
+                                   session: TFSession,
+                                   cookieStorage: HTTPCookieStorage? = .shared,
+                                   log: @escaping @Sendable (String) -> Void) async throws {
+        try TFInvariants.check()
+        let trimmedID = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            throw TFError.malformed("stopTesting: empty appID")
+        }
+        let path = "/v1/apps/\(trimmedID)/withdraw"
+        do {
+            _ = try await signedRequest(
+                method: "POST",
+                path: path,
+                body: nil,
+                session: session,
+                cookieStorage: cookieStorage,
+                log: log
+            )
+            log("stopTesting: ok app \(trimmedID) via POST \(path)")
+        } catch let TFError.http(status, _, _)
+            where shouldRetryWithUSStorefront(status: status, storefront: session.baseHeaders["X-Apple-Store-Front"]) {
+            let fallbackFront = TFStoreCapture.defaultStoreFront
+            log("stopTesting: POST \(path) HTTP \(status) on account storefront, retrying with US storefront \(fallbackFront)")
+            _ = try await signedRequest(
+                method: "POST",
+                path: path,
+                body: nil,
+                session: session,
+                cookieStorage: cookieStorage,
+                storefrontOverride: fallbackFront,
+                log: log
+            )
+            log("stopTesting: ok app \(trimmedID) via POST \(path) (US storefront)")
+        }
+    }
+
     // MARK: - signed request
 
+    private static func signedRequest(method: String,
+                                      path: String,
+                                      body: Data?,
+                                      session: TFSession,
+                                      cookieStorage: HTTPCookieStorage? = .shared,
+                                      storefrontOverride: String? = nil,
+                                      log: @escaping @Sendable (String) -> Void) async throws -> Data {
+        try TFInvariants.check()
+        let requestID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        var request = URLRequest(url: URL(string: TFConstants.host + path)!)
+        request.httpMethod = method
+        if let body {
+            request.httpBody = body
+        }
+        request.setValue(TFConstants.agent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Locale.preferredLanguages.first ?? "en-US", forHTTPHeaderField: "Accept-Language")
+        request.setValue(session.id, forHTTPHeaderField: "X-Session-Id")
+        request.setValue(requestID, forHTTPHeaderField: "X-Request-Id")
+        request.setValue(digest(sessionID: session.id, requestID: requestID, dsid: session.dsid),
+                         forHTTPHeaderField: "X-Session-Digest")
+        for key in ["X-Apple-AMD-M", "X-Apple-Store-Front", "X-Apple-Device-Model", "X-Apple-TA-Device"] {
+            if let value = session.baseHeaders[key] { request.setValue(value, forHTTPHeaderField: key) }
+        }
+        if let storefrontOverride, !storefrontOverride.isEmpty {
+            request.setValue(storefrontOverride, forHTTPHeaderField: "X-Apple-Store-Front")
+        }
+        log("\(method) " + (request.url?.absoluteString ?? path) + " · digest ok · req "
+            + String(requestID.count) + " hex")
+
+        let (data, response) = try await send(request, cookieStorage: cookieStorage)
+        try ensure(response, data: data, path: path)
+        return data
+    }
+
+    private static func signedGETWithStorefrontFallback(path: String, session: TFSession,
+                                                        cookieStorage: HTTPCookieStorage? = .shared,
+                                                        log: @escaping @Sendable (String) -> Void) async throws -> Data {
+        do {
+            return try await signedGET(path: path, session: session, cookieStorage: cookieStorage, log: log)
+        } catch let TFError.http(status, _, _)
+            where shouldRetryWithUSStorefront(status: status, storefront: session.baseHeaders["X-Apple-Store-Front"]) {
+            let fallbackFront = TFStoreCapture.defaultStoreFront
+            log("GET \(path): HTTP \(status) on account storefront, retrying with US storefront \(fallbackFront)")
+            return try await signedGET(
+                path: path,
+                session: session,
+                cookieStorage: cookieStorage,
+                storefrontOverride: fallbackFront,
+                log: log
+            )
+        }
+    }
+
     private static func signedGET(path: String, session: TFSession,
+                                  cookieStorage: HTTPCookieStorage? = .shared,
+                                  storefrontOverride: String? = nil,
                                   log: @escaping @Sendable (String) -> Void) async throws -> Data {
+        try TFInvariants.check()
         // SHA1(sessionId + requestId + dsid + salt), lowercase hex, and the same request
         // id must also travel in `X-Request-Id` — without that header the service cannot
         // verify the digest and answers 401 no matter how correct the rest is.
@@ -834,10 +1441,13 @@ public enum TFAPI {
         for key in ["X-Apple-AMD-M", "X-Apple-Store-Front", "X-Apple-Device-Model", "X-Apple-TA-Device"] {
             if let value = session.baseHeaders[key] { request.setValue(value, forHTTPHeaderField: key) }
         }
+        if let storefrontOverride, !storefrontOverride.isEmpty {
+            request.setValue(storefrontOverride, forHTTPHeaderField: "X-Apple-Store-Front")
+        }
         log("GET " + (request.url?.absoluteString ?? path) + " · digest ok · req "
             + String(requestID.count) + " hex")
 
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, cookieStorage: cookieStorage)
         try ensure(response, data: data, path: path)
         return data
     }
@@ -855,10 +1465,11 @@ public enum TFAPI {
 
     // MARK: - transport
 
-    private static func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private static func send(_ request: URLRequest,
+                             cookieStorage: HTTPCookieStorage? = .shared) async throws -> (Data, HTTPURLResponse) {
         var request = request
         request.timeoutInterval = 30
-        return try await TFNet.data(for: request, cookieStorage: .shared, acceptCookies: true)
+        return try await TFNet.data(for: request, cookieStorage: cookieStorage, acceptCookies: cookieStorage != nil)
     }
 
     private static func ensure(_ response: HTTPURLResponse, data: Data, path: String) throws {

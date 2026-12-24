@@ -60,17 +60,28 @@ public enum StoreContextBuilder {
     /// ten, assert the signed cookie, and encode the six-field body with a numeric `dsId`.
     public static func contextFromCookies(dsid: String,
                                           macHeaders: [String: String],
+                                          wireCookies: [String: String]? = nil,
+                                          amdm explicitAMDM: String? = nil,
+                                          storeFront explicitStoreFront: String? = nil,
                                           log: @escaping @Sendable (String) -> Void) throws -> TFContext {
+        let sharedOwner = AccountScope.currentSharedDsid()
+        let sharedMatchesTarget = (sharedOwner == nil || sharedOwner == dsid)
         TFLogin.purgeForeignCookies(dsid: dsid, log: log)
 
         var raw: [String: String] = [:]
-        for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.domain.contains("apple.com") {
-            let isOurs = cookie.name == "X-Dsid"
-                ? cookie.value == dsid
-                : TFLogin.cookieBelongs(cookie.name, dsid: dsid)
-            if isOurs, !cookie.value.isEmpty { raw[cookie.name] = cookie.value }
+        // Merge shared jar cookies belonging to `dsid` first (only if shared jar wasn't owned by another dsid).
+        if sharedMatchesTarget {
+            for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.domain.contains("apple.com") {
+                let isOurs = cookie.name == "X-Dsid"
+                    ? cookie.value == dsid
+                    : TFLogin.cookieBelongs(cookie.name, dsid: dsid)
+                if isOurs, !cookie.value.isEmpty { raw[cookie.name] = cookie.value }
+            }
         }
-        for (name, value) in TFStoreCapture.cookies where !value.isEmpty {
+        // Wire Set-Cookie values (explicit per-login capture or global TFStoreCapture) always win
+        // and allow assembling the full 10-cookie set even with zero shared jar dependency.
+        let captured = wireCookies ?? TFStoreCapture.cookies
+        for (name, value) in captured where !value.isEmpty {
             let isOurs = name == "X-Dsid" ? value == dsid : TFLogin.cookieBelongs(name, dsid: dsid)
             if isOurs { raw[name] = value }
         }
@@ -83,12 +94,12 @@ public enum StoreContextBuilder {
 
         var headers = macHeaders
         headers["User-Agent"] = TFConstants.effectiveUserAgent
-        headers["X-Apple-Store-Front"] = TFStoreCapture.storeFront ?? TFStoreCapture.defaultStoreFront
+        headers["X-Apple-Store-Front"] = explicitStoreFront ?? TFStoreCapture.storeFront ?? TFStoreCapture.defaultStoreFront
         headers["X-Apple-Device-Model"] = TFConstants.macModel
         headers["X-Apple-TA-Device"] = TFConstants.macModel
         headers["X-Apple-TestFlight-iOS"] = "0"
         headers["X-Apple-Rosetta-Available"] = "0"
-        guard let amdm = TFStoreCapture.amdm, !amdm.isEmpty else {
+        guard let amdm = (explicitAMDM ?? TFStoreCapture.amdm), !amdm.isEmpty else {
             throw TFError.invariant("X-Apple-AMD-M", expected: "登录响应里捕获", actual: "缺失")
         }
         headers["X-Apple-AMD-M"] = amdm

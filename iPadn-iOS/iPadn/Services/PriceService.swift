@@ -164,7 +164,7 @@ enum PriceComparison {
 }
 
 /// An in-app purchase as an App Store product page lists it.
-struct InAppPrice: Hashable {
+struct InAppPrice: Hashable, Sendable {
     var name: String
     /// The page's text, e.g. "$4.99" or "199,99 TL".
     var text: String
@@ -195,13 +195,21 @@ enum InAppPriceService {
         if case .failure(let reason) = outcome, !reason.isRedirect {
             // One retry: a busy storefront page often answers the second time.
             try? await compatSleep(seconds: Double(1))
+            guard !Task.isCancelled else { return nil }
             outcome = await page(appID: appID, country: country)
         }
         let redirected: Bool
         if case .failure(let reason) = outcome { redirected = reason.isRedirect } else { redirected = false }
         await MainActor.run {
             let key = appID + "|" + country.uppercased()
-            if redirected { self.redirected.insert(key) } else { self.redirected.remove(key) }
+            if redirected {
+                self.redirected.insert(key)
+                if self.redirected.count > 256 {
+                    self.redirected.removeFirst()
+                }
+            } else {
+                self.redirected.remove(key)
+            }
         }
         if case .success(let items) = outcome { return items }
         return nil
@@ -223,7 +231,8 @@ enum InAppPriceService {
         switch await fetchPage(appID: appID, country: country, language: language) {
         case .failure(let reason): return .failure(reason)
         case .success(let html):
-            guard let items = items(fromPage: html) else { return .failure(.notJSON) }
+            let currency = Locale(identifier: "en_\(country.uppercased())").currency?.identifier
+            guard let items = items(fromPage: html, currency: currency) else { return .failure(.notJSON) }
             return .success(items)
         }
     }
@@ -274,12 +283,22 @@ enum InAppPriceService {
             }
             while let result = await group.next() {
                 let (country, items) = result
-                if let items { results[country] = items; cache[appID + "|" + country] = (Date(), items) }
+                if let items {
+                    results[country] = items
+                    cache[appID + "|" + country] = (Date(), items)
+                    if cache.count > maxCacheEntries {
+                        let excess = cache.count - maxCacheEntries
+                        for oldestKey in cache.sorted(by: { $0.value.date < $1.value.date }).prefix(excess).map(\.key) {
+                            cache.removeValue(forKey: oldestKey)
+                        }
+                    }
+                }
                 if let country = pending.next() { group.addTask { (country, await fetch(appID: appID, country: country)) } }
             }
         }
         return results
     }
+    private static let maxCacheEntries = 128
     @MainActor private static var cache: [String: (date: Date, items: [InAppPrice])] = [:]
 
     /// Names in the system language for the English names in `english`, read
@@ -304,6 +323,12 @@ enum InAppPriceService {
             let names = nameMap(english: reference, localized: localized)
             if !names.isEmpty {
                 nameCache[key] = (Date(), names)
+                if nameCache.count > maxCacheEntries {
+                    let excess = nameCache.count - maxCacheEntries
+                    for oldestKey in nameCache.sorted(by: { $0.value.date < $1.value.date }).prefix(excess).map(\.key) {
+                        nameCache.removeValue(forKey: oldestKey)
+                    }
+                }
                 return names
             }
         }
@@ -360,7 +385,7 @@ enum InAppPriceService {
         return try? JSONSerialization.jsonObject(with: Data(html[html.index(after: open)..<close.lowerBound].utf8))
     }
 
-    static func items(fromPage html: String) -> [InAppPrice]? {
+    static func items(fromPage html: String, currency: String? = nil) -> [InAppPrice]? {
         guard let json = serializedData(html) else { return nil }
         // The information section is a list of annotations; the in-app
         // purchase one pairs item names with prices. Its title depends on the
@@ -374,7 +399,7 @@ enum InAppPriceService {
                     let found = pairs.compactMap { pair -> InAppPrice? in
                         guard let name = pair["leadingText"] as? String, let text = pair["trailingText"] as? String,
                               looksLikePrice(text) else { return nil }
-                        return InAppPrice(name: name, text: text, price: price(text))
+                        return InAppPrice(name: name, text: text, price: price(text, currency: currency))
                     }
                     if !pairs.isEmpty, found.count == pairs.count, found.count > best.count { best = found }
                 }
@@ -397,18 +422,65 @@ enum InAppPriceService {
         return rest.count <= 4
     }
 
+    private static let threeDecimalCurrencies: Set<String> = ["KWD", "BHD", "OMR", "JOD", "TND", "IQD", "LYD"]
+
+    private static func normalizeDigits(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 48 && scalar.value <= 57 {
+                out.unicodeScalars.append(scalar)
+            } else if scalar.properties.numericType == .decimal,
+                      let val = scalar.properties.numericValue,
+                      val >= 0, val <= 9 {
+                out.append(String(Int(val)))
+            } else if scalar == "\u{066B}" {
+                out.append(".")
+            } else if scalar == "\u{066C}" {
+                out.append(",")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
     /// The number in a formatted price, whatever the separators:
-    /// "$1,099" → 1099, "1.299,99 €" → 1299.99, "Rp 15.000" → 15000.
-    static func price(_ text: String) -> Double? {
-        let digits = text.filter { $0.isNumber || $0 == "." || $0 == "," }
+    /// "$1,099" → 1099, "1.299,99 €" → 1299.99, "Rp 15.000" → 15000, "Rs. 199.00" → 199.
+    static func price(_ text: String, currency: String? = nil) -> Double? {
+        let asciiText = normalizeDigits(text)
+        let characters = Array(asciiText)
+        guard let start = characters.firstIndex(where: { $0.isASCII && $0.isNumber }) else { return nil }
+        let numericAllowed: Set<Character> = [".", ",", "'", " ", "\u{00A0}", "\u{202F}"]
+        var end = start
+        var lastDigit = start
+        while end < characters.count {
+            let ch = characters[end]
+            if ch.isASCII && ch.isNumber {
+                lastDigit = end
+                end += 1
+            } else if numericAllowed.contains(ch) {
+                end += 1
+            } else {
+                break
+            }
+        }
+        let digits = String(characters[start...lastDigit]).filter { ($0.isASCII && $0.isNumber) || $0 == "." || $0 == "," }
         guard !digits.isEmpty else { return nil }
         let separators = digits.enumerated().filter { $0.element == "." || $0.element == "," }
         var normalized = digits
         if let last = separators.last {
             let decimals = digits.count - last.offset - 1
+            let upperText = text.uppercased()
+            let isThreeDecimalCurrency: Bool = {
+                if let code = currency?.uppercased(), threeDecimalCurrencies.contains(code) { return true }
+                return upperText.contains("KD") || upperText.contains("KWD") || upperText.contains("BHD")
+                    || upperText.contains("OMR") || upperText.contains("JOD")
+                    || upperText.contains("TND") || upperText.contains("IQD") || upperText.contains("LYD")
+            }()
             let lastIsDecimal: Bool
             if Set(separators.map(\.element)).count > 1 { lastIsDecimal = true }
-            else { lastIsDecimal = separators.count == 1 && decimals != 3 }
+            else { lastIsDecimal = separators.count == 1 && (decimals != 3 || isThreeDecimalCurrency) }
             var chars = Array(digits)
             for (offset, _) in separators { chars[offset] = offset == last.offset && lastIsDecimal ? "." : "_" }
             normalized = String(chars.filter { $0 != "_" })
@@ -465,30 +537,69 @@ enum ReleaseNotesService {
     /// The version history a product page carries, by version number, in
     /// the system language where the storefront offers it. Tries the
     /// storefronts in order; empty when none could be read.
+    struct PageSummary: Sendable {
+        var notes: [String: ReleaseNote]
+        var inAppPrices: [InAppPrice]
+    }
+
     @MainActor
     static func notes(appID: String, countries: [String],
                       language: String = Locale.preferredLanguages.first ?? "en-US",
                       force: Bool = false) async -> [String: ReleaseNote] {
+        await pageSummary(appID: appID, countries: countries, language: language, force: force).notes
+    }
+
+    /// Reads both version history release notes and localized In-App Purchases from the same
+    /// App Store product page HTML so `AppDetailView` never makes a redundant second request.
+    @MainActor
+    static func pageSummary(appID: String, countries: [String],
+                            language: String = Locale.preferredLanguages.first ?? "en-US",
+                            force: Bool = false) async -> PageSummary {
+        var bestInApps: [InAppPrice] = []
         for country in countries {
             let key = appID + "|" + country + "|" + language
-            if !force, let cached = cache[key] {
+            if !force, let cached = summaryCache[key] {
                 let age = Date().timeIntervalSince(cached.date)
-                if !cached.notes.isEmpty && age < 6 * 3600 { return cached.notes }
-                // A page that couldn't be read (or was redirected) isn't retried immediately.
-                if cached.notes.isEmpty && age < 60 { continue }
+                let hasUsefulData = !cached.summary.notes.isEmpty || !cached.summary.inAppPrices.isEmpty
+                if hasUsefulData && age < 6 * 3600 {
+                    if !cached.summary.notes.isEmpty { return cached.summary }
+                    if bestInApps.isEmpty { bestInApps = cached.summary.inAppPrices }
+                    continue
+                }
+                if !hasUsefulData && age < 60 { continue }
             }
-            var notes: [String: ReleaseNote] = [:]
+            var summary = PageSummary(notes: [:], inAppPrices: [])
             if case .success(let html) = await InAppPriceService.fetchPage(appID: appID, country: country, language: language) {
-                // The page's data runs to megabytes: read it off the main thread.
-                notes = await Task.detached(priority: .utility) { parse(html) }.value
+                let currency = Locale(identifier: "en_\(country.uppercased())").currency?.identifier
+                // The page's data runs to megabytes: parse both release notes and IAP off the main thread.
+                summary = await Task.detached(priority: .utility) {
+                    let parsedNotes = parse(html)
+                    let parsedInApps = InAppPriceService.items(fromPage: html, currency: currency) ?? []
+                    return PageSummary(notes: parsedNotes, inAppPrices: parsedInApps)
+                }.value
             }
-            guard !Task.isCancelled else { return [:] }
-            cache[key] = (Date(), notes)
-            if !notes.isEmpty { return notes }
+            guard !Task.isCancelled else { return PageSummary(notes: [:], inAppPrices: []) }
+            summaryCache[key] = (Date(), summary)
+            if summaryCache.count > maxCacheEntries {
+                let excess = summaryCache.count - maxCacheEntries
+                for oldestKey in summaryCache.sorted(by: { $0.value.date < $1.value.date }).prefix(excess).map(\.key) {
+                    summaryCache.removeValue(forKey: oldestKey)
+                }
+            }
+            if !summary.notes.isEmpty {
+                if summary.inAppPrices.isEmpty && !bestInApps.isEmpty {
+                    summary.inAppPrices = bestInApps
+                }
+                return summary
+            }
+            if bestInApps.isEmpty && !summary.inAppPrices.isEmpty {
+                bestInApps = summary.inAppPrices
+            }
         }
-        return [:]
+        return PageSummary(notes: [:], inAppPrices: bestInApps)
     }
-    @MainActor private static var cache: [String: (date: Date, notes: [String: ReleaseNote])] = [:]
+    private static let maxCacheEntries = 128
+    @MainActor private static var summaryCache: [String: (date: Date, summary: PageSummary)] = [:]
 
     /// Version history entries: TitledParagraph items whose subtitles hold
     /// "Version 1.2.3" (localized) and the release date.

@@ -56,6 +56,7 @@ enum FairPlayEnvironment {
     static var mremapSymbolResolved: Bool {
         #if canImport(Darwin)
         guard let handle = dlopen(nil, RTLD_NOW) else { return false }
+        defer { dlclose(handle) }
         return dlsym(handle, "mremap_encrypted") != nil
         #else
         return false
@@ -103,6 +104,9 @@ enum FairPlayEnvironment {
         } else {
             lines.append(FairPlayLine(kind: .fail,
                 text: "没有可用的 App Group 容器：当前签名未授予共享容器能力"))
+            for detail in SigningCapability.diagnostic.summaryLines {
+                lines.append(FairPlayLine(kind: .info, text: "App Group 诊断: \(detail)"))
+            }
         }
         lines.append(FairPlayLine(kind: .info, text: "data container: \(NSHomeDirectory())"))
         lines.append(FairPlayLine(kind: .info,
@@ -206,7 +210,9 @@ enum MachOScan {
             let cmd = pair.0
             let cmdsize = pair.1
             guard cmdsize >= 8, position + Int(cmdsize) <= commands.count else { break }
-            if cmd == lcEncryptionInfo || cmd == lcEncryptionInfo64, position + 20 <= commands.count {
+            if cmd == lcEncryptionInfo || cmd == lcEncryptionInfo64 {
+                let minSize: UInt32 = (cmd == lcEncryptionInfo64) ? 24 : 20
+                guard cmdsize >= minSize, position + Int(minSize) <= commands.count else { break }
                 let values = commands.withUnsafeBytes { raw -> (UInt32, UInt32, UInt32) in
                     (raw.loadUnaligned(fromByteOffset: position + 8, as: UInt32.self),
                      raw.loadUnaligned(fromByteOffset: position + 12, as: UInt32.self),

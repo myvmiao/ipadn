@@ -121,6 +121,9 @@
         try { return await operation(); }
         finally { logger(JSON.stringify({ event: "stageEnd", stage, durationMs: performance.now() - at })); }
       };
+      if (typeof WebAssembly !== "object" || !WebAssembly || typeof WebAssembly.instantiate !== "function") {
+        throw new Error("WebAssembly is disabled in WebKit (Lockdown Mode)");
+      }
       if (typeof root.MUnicorn !== "function") await timed("runtime.unicorn.script", () => loadScript(unicornURL));
       if (typeof root.MUnicorn !== "function") throw new Error("Unicorn.js factory is unavailable");
       root.unicornModule = await timed("runtime.unicorn.instantiate", () => root.MUnicorn());
@@ -130,13 +133,27 @@
       if (typeof root.Go !== "function") await timed("runtime.go.script", () => loadScript(wasmExecURL));
       if (typeof root.Go !== "function") throw new Error("Go WASM runtime is unavailable");
 
-      const bytes = await timed("runtime.sap.fetch", async () => {
+      const go = new root.Go();
+      const compiled = await timed("runtime.sap.instantiate", async () => {
         const response = await fetch(wasmURL, { cache: "no-store" });
         if (!response.ok) throw new Error("load SAP WASM failed: " + response.status);
-        return response.arrayBuffer();
+        const contentType = response.headers && typeof response.headers.get === "function"
+          ? (response.headers.get("content-type") || "").toLowerCase()
+          : "";
+        if (typeof WebAssembly.instantiateStreaming === "function" && response.body && contentType.includes("application/wasm")) {
+          try {
+            return await WebAssembly.instantiateStreaming(response, go.importObject);
+          } catch (_) {
+            if (response.bodyUsed) {
+              const fallback = await fetch(wasmURL, { cache: "no-store" });
+              if (!fallback.ok) throw new Error("load SAP WASM failed: " + fallback.status);
+              return await WebAssembly.instantiate(await fallback.arrayBuffer(), go.importObject);
+            }
+          }
+        }
+        const bytes = await response.arrayBuffer();
+        return await WebAssembly.instantiate(bytes, go.importObject);
       });
-      const go = new root.Go();
-      const compiled = await timed("runtime.sap.instantiate", () => WebAssembly.instantiate(bytes, go.importObject));
       go.run(compiled.instance);
 
       const deadline = Date.now() + 30000;
@@ -470,6 +487,7 @@
   let storeProofQueue = Promise.resolve();
   let storeLibraryCache = null;
   let storeRuntimeInstance = null;
+  let storeUnicornModPromise = null;
 
   function strictBase64ToBytes(value, stripSpace) {
     if (typeof value !== "string") throw new TypeError("Expected base64 string");
@@ -549,7 +567,9 @@
       throw new Error("Unterminated tag: " + closeTag);
     }
 
-    function parseValue() {
+    const MAX_PLIST_DEPTH = 32;
+    function parseValue(depth) {
+      if (depth > MAX_PLIST_DEPTH) throw new Error("Plist nesting depth exceeded");
       while (pos < tokens.length && tokens[pos].kind === "text" && tokens[pos].value.trim() === "") pos++;
       if (pos >= tokens.length) throw new Error("Unexpected end of plist");
       const tok = tokens[pos++];
@@ -557,7 +577,7 @@
         if (tok.tag === "true") return true;
         if (tok.tag === "false") return false;
         if (tok.tag === "string" || tok.tag === "data") return "";
-        if (tok.tag === "dict") return {};
+        if (tok.tag === "dict") return Object.create(null);
         if (tok.tag === "array") return [];
         return null;
       }
@@ -565,7 +585,7 @@
       if (tok.tag === "string" || tok.tag === "data") return readTextUntil(tok.tag);
       if (tok.tag === "integer" || tok.tag === "real" || tok.tag === "date") return readTextUntil(tok.tag).trim();
       if (tok.tag === "dict") {
-        const out = {};
+        const out = Object.create(null);
         while (pos < tokens.length) {
           while (pos < tokens.length && tokens[pos].kind === "text" && tokens[pos].value.trim() === "") pos++;
           if (pos >= tokens.length) throw new Error("Unterminated dict");
@@ -573,7 +593,7 @@
           const keyTok = tokens[pos++];
           if (keyTok.tag !== "key") throw new Error("Expected plist key");
           const key = keyTok.kind === "empty" ? "" : readTextUntil("key");
-          out[key] = parseValue();
+          out[key] = parseValue(depth + 1);
         }
         throw new Error("Unterminated dict");
       }
@@ -583,7 +603,7 @@
           while (pos < tokens.length && tokens[pos].kind === "text" && tokens[pos].value.trim() === "") pos++;
           if (pos >= tokens.length) throw new Error("Unterminated array");
           if (tokens[pos].kind === "close" && tokens[pos].tag === "array") { pos++; return arr; }
-          arr.push(parseValue());
+          arr.push(parseValue(depth + 1));
         }
         throw new Error("Unterminated array");
       }
@@ -594,7 +614,7 @@
     for (let i = 0; i < tokens.length; i++) {
       if ((tokens[i].kind === "open" || tokens[i].kind === "empty") && tokens[i].tag === "dict") {
         pos = i;
-        const parsed = parseValue();
+        const parsed = parseValue(0);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
       }
     }
@@ -728,8 +748,22 @@
     if (typeof root.MUnicorn !== "function") throw new Error("Unicorn runtime factory is unavailable");
 
     const { coreBytes, sscBytes } = await fetchStoreLibraries(options);
-    const mod = await root.MUnicorn();
+    if (!storeUnicornModPromise) {
+      storeUnicornModPromise = Promise.resolve().then(() => root.MUnicorn()).catch(err => {
+        storeUnicornModPromise = null;
+        throw err;
+      });
+    }
+    const mod = await storeUnicornModPromise;
     const engine = new mod.Unicorn(mod.ARCH_X86, mod.MODE_64);
+    let frameBuf = 0;
+    let codeHook = null;
+    function cleanupPartial() {
+      if (codeHook !== null) { try { engine.hook_del(codeHook); } catch (_) {} codeHook = null; }
+      if (frameBuf) { try { mod._free(frameBuf); } catch (_) {} frameBuf = 0; }
+      try { engine.close(); } catch (_) {}
+    }
+    try {
     engine.ctl_set_tcg_buffer_size(16 * 1024 * 1024);
 
     const pageSize = 0x1000;
@@ -754,7 +788,7 @@
     const envVal = mod.getValue(cpuVal + 33028, "*");
     const tempBase = mod.getValue(ctxVal + 76, "*");
     const frameCap = 65536;
-    const frameBuf = mod._malloc(frameCap);
+    frameBuf = mod._malloc(frameCap);
     if (!frameBuf) throw new Error("Failed to allocate guest temp frame");
     const frameRel = (frameBuf - envVal) | 0;
     mod.setValue(ctxVal + 64, frameRel, "i32");
@@ -1110,7 +1144,7 @@
     const serviceModule = mapSharedObject(sscBytes, 0x10000000);
 
     let pendingHookError = null;
-    const codeHook = engine.hook_add(mod.HOOK_CODE, (_, addrLo) => {
+    codeHook = engine.hook_add(mod.HOOK_CODE, (_, addrLo) => {
       const addr = Number(BigInt.asUintN(64, BigInt(addrLo)));
       if (addr === trapStub) {
         pendingHookError = new Error("Store library invoked an unimplemented import");
@@ -1288,11 +1322,13 @@
         return { identifier, files: exportFilesObject() };
       },
       close() {
-        try { engine.hook_del(codeHook); } catch (_) {}
-        try { mod._free(frameBuf); } catch (_) {}
-        try { engine.close(); } catch (_) {}
+        cleanupPartial();
       }
     };
+    } catch (err) {
+      cleanupPartial();
+      throw err;
+    }
   }
 
   async function ensureStoreRuntime(identifier, files, options) {

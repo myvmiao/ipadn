@@ -113,6 +113,8 @@ struct TranslationSettingsSections: View {
             if #available(iOS 18.0, *) {
                 Toggle("直接替换翻译", isOn: $store.settings.directTranslation)
                     .accessibilityIdentifier("settings.translation.direct")
+            } else {
+                LabeledContent("翻译方式", value: AppText.text("系统翻译面板"))
             }
         } header: { Text("翻译") } footer: {
             Text("默认使用系统翻译面板。开启后，点击翻译会直接替换正文，并可显示原文。")

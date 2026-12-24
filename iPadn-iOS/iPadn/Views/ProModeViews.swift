@@ -10,13 +10,24 @@ struct CredentialsView: View {
     @State private var editing = false
     @State private var draft = ""
     @State private var revealed = Set<String>()
+    @State private var copiedKey: String?
     var body: some View {
         Form {
             Section {
                 LabeledContent("设备标识") {
-                    Text(apple.guid).font(.body.monospaced()).textSelection(.enabled)
+                    Text(PrivacyMask.identifier(apple.guid, enabled: store.settings.privacyMode))
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
                 }
-                Button("拷贝设备标识", systemImage: "doc.on.doc") { copy(apple.guid, secret: false) }
+                Button {
+                    copy(apple.guid, key: "guid", secret: false)
+                } label: {
+                    HStack(spacing: 10) {
+                        CopyFeedbackIcon(copied: copiedKey == "guid", font: .body, idleColor: .accentColor)
+                            .frame(width: 24)
+                        Text("复制设备标识")
+                    }
+                }
                 Button("修改设备标识", systemImage: "pencil") { draft = apple.guid; editing = true }
                     .accessibilityIdentifier("pro.edit-device")
             } header: { Text("这台设备") } footer: {
@@ -28,9 +39,17 @@ struct CredentialsView: View {
             ForEach(apple.accounts) { account in
                 Section {
                     if !account.dsid.isEmpty {
-                        LabeledContent("DSID") { Text(account.dsid).font(.body.monospaced()).textSelection(.enabled) }
+                        LabeledContent("DSID") {
+                            Text(PrivacyMask.identifier(account.dsid, enabled: store.settings.privacyMode))
+                                .font(.body.monospaced())
+                                .textSelection(.enabled)
+                        }
                     }
-                    if !account.storeFront.isEmpty { LabeledContent("商店代码", value: account.storeFront) }
+                    if !account.storeFront.isEmpty {
+                        LabeledContent("商店代码") {
+                            Text(verbatim: account.storeFront).monospacedDigit()
+                        }
+                    }
                     LabeledContent("令牌") {
                         Text(revealed.contains(account.id) ? account.passwordToken : String(repeating: "•", count: 12))
                             .font(.footnote.monospaced()).lineLimit(revealed.contains(account.id) ? nil : 1)
@@ -38,15 +57,25 @@ struct CredentialsView: View {
                     }
                     Button(revealed.contains(account.id) ? "隐藏令牌" : "显示令牌",
                            systemImage: revealed.contains(account.id) ? "eye.slash" : "eye") {
+                        UX.feedback()
                         if revealed.contains(account.id) { revealed.remove(account.id) } else { revealed.insert(account.id) }
                     }
-                    Button("拷贝令牌", systemImage: "doc.on.doc") { copy(account.passwordToken, secret: true) }
-                        .disabled(account.passwordToken.isEmpty)
-                } header: { Text(account.id).textCase(nil) }
-            }
-            if !apple.accounts.isEmpty {
-                Section {} footer: {
-                    Text("令牌可以直接访问你的 Apple 账号，请勿分享给任何人。拷贝的令牌两分钟后会从剪贴板清除。")
+                    Button {
+                        copy(account.passwordToken, key: "token:\(account.id)", secret: true)
+                    } label: {
+                        HStack(spacing: 10) {
+                            CopyFeedbackIcon(copied: copiedKey == "token:\(account.id)", font: .body, idleColor: .accentColor)
+                                .frame(width: 24)
+                            Text("复制令牌")
+                        }
+                    }
+                    .disabled(account.passwordToken.isEmpty)
+                } header: {
+                    Text(PrivacyMask.email(account.id, enabled: store.settings.privacyMode)).textCase(nil)
+                } footer: {
+                    if account.id == apple.accounts.last?.id {
+                        Text("令牌可以直接访问你的 Apple 账号，请勿分享给任何人。复制的令牌两分钟后会从剪贴板清除。")
+                    }
                 }
             }
         }
@@ -62,14 +91,19 @@ struct CredentialsView: View {
         }
     }
     private func save(_ value: String) {
-        do { try apple.setGUID(value); store.infoMessage = AppText.text("已修改设备标识") }
+        do { try apple.setGUID(value); UX.success(); store.infoMessage = AppText.text("已修改设备标识") }
         catch { store.errorMessage = error.localizedDescription }
     }
-    private func copy(_ value: String, secret: Bool) {
+    private func copy(_ value: String, key: String, secret: Bool) {
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         if secret { options[.expirationDate] = Date().addingTimeInterval(120) }
         UIPasteboard.general.setItems([[UTType.plainText.identifier: value]], options: options)
-        store.infoMessage = AppText.text("已拷贝")
+        copiedKey = key
+        UX.feedback()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            if copiedKey == key { copiedKey = nil }
+        }
     }
 }
 
@@ -127,7 +161,13 @@ enum PackageContents {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let destination = folder.appendingPathComponent(PackageService.safeName((path as NSString).lastPathComponent))
-        let checksum = try archive.extract(entry, to: destination)
+        let checksum: CRC32
+        do {
+            checksum = try archive.extract(entry, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
         guard checksum == entry.checksum else {
             try? FileManager.default.removeItem(at: folder)
             throw ToolError.message(AppText.text("安装包已损坏，请重新下载"))
@@ -145,6 +185,7 @@ struct PackageContentsView: View {
     @State private var items: [PackageItem]?
     @State private var failure: String?
     @State private var query = ""
+    @State private var sortBySize = false
     private var title: String { folder.isEmpty ? AppText.text("安装包内容") : (folder as NSString).lastPathComponent }
     var body: some View {
         let all = items ?? preloaded
@@ -152,9 +193,20 @@ struct PackageContentsView: View {
             if let failure {
                 Section { InlineIssue(message: failure) }
             } else if let all {
-                let shown = query.isEmpty ? PackageContents.children(of: folder, in: all)
-                    : all.filter { !$0.isFolder && $0.path.hasPrefix(folder) && $0.name.localizedCaseInsensitiveContains(query) }
-                        .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                let shown: [PackageItem] = {
+                    if !query.isEmpty {
+                        let matches = all.filter { !$0.isFolder && $0.path.hasPrefix(folder) && $0.name.localizedCaseInsensitiveContains(query) }
+                        return sortBySize
+                            ? matches.sorted { $0.size != $1.size ? $0.size > $1.size : $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                            : matches.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                    }
+                    let direct = PackageContents.children(of: folder, in: all)
+                    guard sortBySize else { return direct }
+                    return direct.sorted { lhs, rhs in
+                        if lhs.isFolder != rhs.isFolder { return !lhs.isFolder }
+                        return lhs.size != rhs.size ? lhs.size > rhs.size : lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                    }
+                }()
                 Section {
                     ForEach(shown) { item in
                         if item.isFolder {
@@ -173,6 +225,7 @@ struct PackageContentsView: View {
                     }
                 } header: {
                     Text(query.isEmpty ? "\(shown.count) 项" : "找到 \(shown.count) 个文件")
+                        .monospacedDigit()
                 }
             } else {
                 Section { HStack { ProgressView(); Text("正在读取…").foregroundStyle(.secondary) } }
@@ -180,6 +233,17 @@ struct PackageContentsView: View {
         }
         .toolPage().navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "搜索文件名")
+        .toolbar {
+            ToolbarItem(placement: .compatibleTopBarTrailing) {
+                Button {
+                    UX.feedback()
+                    sortBySize.toggle()
+                } label: {
+                    Image(systemName: sortBySize ? "arrow.down.circle.fill" : "arrow.up.arrow.down")
+                }
+                .accessibilityLabel(sortBySize ? "按名称排序" : "按大小排序")
+            }
+        }
         .task {
             guard items == nil, preloaded == nil else { return }
             let url = file
@@ -216,12 +280,31 @@ private struct PackageFileView: View {
         Form {
             Section {
                 LabeledContent("路径") { Text(item.path).font(.footnote.monospaced()).textSelection(.enabled) }
-                LabeledContent("大小", value: Int64(clamping: item.size).byteLabel)
-                LabeledContent("压缩后", value: Int64(clamping: item.compressedSize).byteLabel)
-                if let modified = item.modified { LabeledContent("修改时间", value: modified.formatted(date: .abbreviated, time: .shortened)) }
+                LabeledContent("大小") { Text(verbatim: Int64(clamping: item.size).byteLabel).monospacedDigit() }
+                LabeledContent("压缩后") { Text(verbatim: Int64(clamping: item.compressedSize).byteLabel).monospacedDigit() }
+                if let modified = item.modified {
+                    LabeledContent("修改时间") {
+                        Text(modified.formatted(date: .abbreviated, time: .shortened)).monospacedDigit()
+                    }
+                }
             }
             if let image {
-                Section("预览") { Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 280).frame(maxWidth: .infinity) }
+                Section("预览") {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 280)
+                        .frame(maxWidth: .infinity)
+                        .padding(12)
+                        .background(
+                            Color(.tertiarySystemFill),
+                            in: RoundedRectangle(cornerRadius: UX.Radius.inset, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: UX.Radius.inset, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                        )
+                }
             } else if let text {
                 Section("预览") { Text(text).font(.caption.monospaced()).textSelection(.enabled) }
             }

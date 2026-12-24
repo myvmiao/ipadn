@@ -145,4 +145,27 @@ final class FairPlayTests: XCTestCase {
         )
         XCTAssertFalse(halfDecrypted.ok)
     }
+
+    func testShouldOmitOnPackStripsStoreAndAccountArtifactsWhenEnabled() {
+        let storePaths = [
+            "iTunesMetadata.plist",
+            "META-INF/com.apple.ZipMetadata.plist",
+            "Payload/Demo.app/_MASReceipt/receipt",
+        ]
+        for path in storePaths {
+            XCTAssertFalse(FairPlayDecryptor.shouldOmitOnPack(relativePath: path, stripStoreMetadata: false, omitSCInfo: true))
+            XCTAssertTrue(FairPlayDecryptor.shouldOmitOnPack(relativePath: path, stripStoreMetadata: true, omitSCInfo: false))
+            XCTAssertTrue(FairPlayDecryptor.shouldOmitOnPack(relativePath: path, stripStoreMetadata: true, omitSCInfo: true))
+        }
+
+        let scInfoPath = "Payload/Demo.app/SC_Info/Demo.sinf"
+        XCTAssertFalse(FairPlayDecryptor.shouldOmitOnPack(relativePath: scInfoPath, stripStoreMetadata: false, omitSCInfo: true))
+        XCTAssertFalse(FairPlayDecryptor.shouldOmitOnPack(relativePath: scInfoPath, stripStoreMetadata: true, omitSCInfo: false))
+        XCTAssertTrue(FairPlayDecryptor.shouldOmitOnPack(relativePath: scInfoPath, stripStoreMetadata: true, omitSCInfo: true))
+
+        // App payloads and unrelated files must never be omitted.
+        XCTAssertFalse(FairPlayDecryptor.shouldOmitOnPack(relativePath: "Payload/Demo.app/Demo", stripStoreMetadata: true, omitSCInfo: true))
+        XCTAssertFalse(FairPlayDecryptor.shouldOmitOnPack(relativePath: "Payload/Demo.app/Info.plist", stripStoreMetadata: true, omitSCInfo: true))
+        XCTAssertFalse(FairPlayDecryptor.shouldOmitOnPack(relativePath: "Payload/Demo.app/iTunesMetadata.plist", stripStoreMetadata: true, omitSCInfo: true))
+    }
 }

@@ -7,27 +7,31 @@
 **Search, download and install the apps you own, on iPhone and iPad.**
 Works with iPhone, iPad, Apple TV and Mac apps, including older versions and apps removed from sale.
 
-✨ **New in v2.3.5: iOS 16/27 & iPadOS fixes · TestFlight Apple TV support & validation fixes · Customizable 177 Storefront regions · FairPlay/license/batch import fixes** · 📢 **Prefer [Official Telegram Channel](https://t.me/ipadn_official) for first releases & feedback**
+✨ **New in v2.5.0: TestFlight Detail Update Sync & Mixed-Orientation Preview Fix · App-Wide 120Hz Continuous Rounded Swipes & Watchlist “Clear Joined” · Search Non-iOS Pill Highlight & Smooth Bounce · Full-Bleed macOS App Icons · Proxy Self-Update Warning, `Code 46`/2FA Diagnostics & Micro-Hint Cooldown** · 📢 **Starting v2.3.6, sponsor via [Afdian](https://afdian.com/a/mengangs) & verify with `@ipadn_bot` to access the official unsigned IPA and matching GPL-2.0 source archive in the sponsor group**
 
-[![Latest release](https://img.shields.io/github/v/release/mengangs/ipadn?label=latest&logo=github&logoColor=white&labelColor=2E3136&color=3A6EA5)](https://github.com/mengangs/ipadn/releases/latest)
+[![Afdian](https://img.shields.io/badge/Afdian-v2.5.0%20IPA%20%26%20Source-6759A8?logo=buymeacoffee&logoColor=white&labelColor=2E3136)](https://afdian.com/a/mengangs)
 [![Telegram Channel](https://img.shields.io/badge/Telegram-%40ipadn__official-2C82A9?logo=telegram&logoColor=white&labelColor=2E3136)](https://t.me/ipadn_official)
-[![Downloads](https://img.shields.io/github/downloads/mengangs/ipadn/total?label=downloads&logo=icloud&logoColor=white&labelColor=2E3136&color=2D8A68)](https://github.com/mengangs/ipadn/releases)
 ![Requires](https://img.shields.io/badge/iOS%20%2F%20iPadOS-16%2B-525D73?logo=apple&logoColor=white&labelColor=2E3136)
-[![License](https://img.shields.io/github/license/mengangs/ipadn?label=license&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAzYTEgMSAwIDAgMC0xIDF2MUg1LjVhMSAxIDAgMSAwIDAgMmguMzhsLTIuNiA1LjJBMy41IDMuNSAwIDAgMCA2LjUgMTZhMy41IDMuNSAwIDAgMCAzLjIyLTMuOEw3LjEyIDdIMTF2MTJIN2ExIDEgMCAxIDAgMCAyaDEwYTEgMSAwIDEgMCAwLTJoLTRWN2gzLjg4bC0yLjYgNS4yQTMuNSAzLjUgMCAwIDAgMTcuNSAxNmEzLjUgMy41IDAgMCAwIDMuMjItMy44TDE4LjEyIDdoLjM4YTEgMSAwIDEgMCAwLTJIMTNWNGExIDEgMCAwIDAtMS0xeiIvPjwvc3ZnPg%3D%3D&labelColor=2E3136&color=525D73)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--2.0-525D73?labelColor=2E3136)](LICENSE)
 
 <p>
-  <a href="#support-ipadn"><img src="https://img.shields.io/badge/Support%20iPadn-Free%20%26%20Open%20Source%20%C2%B7%20Buy%20a%20Coffee-B0436E?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=2E3136" alt="Support iPadn"></a>
-  <a href="https://afdian.com/a/mengangs"><img src="https://img.shields.io/badge/Afdian-Sponsor-6759A8?style=for-the-badge&logo=buymeacoffee&logoColor=white&labelColor=2E3136" alt="Afdian"></a>
+  <a href="https://afdian.com/a/mengangs"><img src="https://img.shields.io/badge/Afdian-Builds%20%26%20Source-6759A8?style=for-the-badge&logo=buymeacoffee&logoColor=white&labelColor=2E3136" alt="Afdian"></a>
 </p>
 
 [简体中文](README.md) · **English**
 
-[Download](https://github.com/mengangs/ipadn/releases/latest) · [Official Telegram](https://t.me/ipadn_official) · ❤️ [**Support iPadn**](#support-ipadn) · [TestFlight Guide](#testflight-experimental) · [Install a download](#installing-a-downloaded-app) · [FAQ](#frequently-asked-questions)
+[Get Builds on Afdian](https://afdian.com/a/mengangs) · [Official Telegram Announcements](https://t.me/ipadn_official) · [Release Notes](RELEASE_NOTES.md) · [TestFlight Guide](#testflight-experimental) · [Install a download](#installing-a-downloaded-app) · [FAQ](#frequently-asked-questions)
 
 </div>
 
+> [!CAUTION]
+> **Security Warning — Impersonation Site (`ipadn.cn`):** iPadn has **NO standalone official website**.
+> - The domain `ipadn.cn` is **NOT** registered, owned, or operated by the author and has **no affiliation whatsoever** with iPadn.
+> - Because iPadn handles Apple Account sign-in and 2FA, **never download IPAs or subscribe to signing sources from `ipadn.cn` or any unofficial site, and never enter your Apple Account credentials into unverified packages** (high risk of tampered builds, credential phishing, or fraud).
+> - **Only Official Channels:** Archived GitHub repo [github.com/mengangs/ipadn](https://github.com/mengangs/ipadn) (`v2.3.5`), Afdian [afdian.com/a/mengangs](https://afdian.com/a/mengangs), Official Telegram Channel [`@ipadn_official`](https://t.me/ipadn_official), [`@ipadn_bot`](https://t.me/ipadn_bot) (for sponsor group access), and [`@ipadnbug_bot`](https://t.me/ipadnbug_bot) (dedicated bug feedback). Any site, package, or paid offer outside these channels is completely unaffiliated with the author.
+
 > [!IMPORTANT]
-> **Join Telegram & GitHub Issues Archive**: To focus limited maintainer bandwidth on core engineering and faster user support, **new builds and source archives are now released first in our [Official Telegram Channel (`@ipadn_official`)](https://t.me/ipadn_official)** (with GitHub synced slightly later). **GitHub Issues are now closed to new reports** while existing issues remain as a read-only searchable archive — please post questions and bug reports **under the matching version post** in Telegram.
+> **Distribution Notice (v2.3.6+)**: The public GitHub repository remains archived at `v2.3.5`. Starting with **`v2.3.6`**, iPadn remains open source under **GPL-2.0-or-later**; the official unsigned IPA and matching main-repository source archive are available via a one-time sponsorship on [**Afdian**](https://afdian.com/a/mengangs) (not a required monthly subscription — platform UI only displays "/month"; selecting multiple months for extra support is warmly welcome, and future new projects will open first to higher-tier sponsors) and order verification with `@ipadn_bot` to join the sponsor group. Our [Official Telegram Channel (`@ipadn_official`)](https://t.me/ipadn_official) posts release announcements only. Starting with **`v2.4.4`**, only the full unsigned IPA is published (Lite builds are retired; free personal-team signers can remove extensions in their signing tool).
 
 <p align="center">
   <img src="docs/images/en/01-search.jpg" width="24%" alt="Search">
@@ -44,6 +48,93 @@ Works with iPhone, iPad, Apple TV and Mac apps, including older versions and app
 </p>
 
 ---
+
+## What’s new in 2.5.0
+
+- **TestFlight Detail Update Sync, Mixed-Orientation Previews & Watchlist Cleanup**: Syncs detail “Update” button with list status; fixes mixed portrait/landscape preview framing; adds one-tap “Clear Joined” in watchlist and direct left-swipe “Stop Testing”.
+- **App-Wide 120Hz Continuous Rounded Swipe Unification**: Migrates the remaining four lists (TestFlight apps, watchlist, Public Sources, FairPlay models) onto `RevealInteraction`, eliminating iOS 26/27 square-corner swipe flicker.
+- **Search Platform Chip Polish & Full-Bleed macOS Icons**: Highlights non-iOS platforms (`iPad / tvOS / Mac`) with a clean monochrome inverted pill and background-anchored micro-hints for unclipped menu bounce; trims ~10% transparent padding from macOS Big Sur+ icon PNGs automatically across the app.
+- **Proxy Self-Update Warning, `Code 46` / 2FA Guidance & Micro-Hint Cooldown**: Warns before updating proxy/VPN apps over an external loopback, guards concurrent auto-installs, expands `Code 46` & 2FA password checks, and adds an 8-second anti-cascade micro-hint cooldown synced across 11 languages. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.4.9
+
+- **Bidirectional Wi-Fi Transfer, Offline IPA Repackager & Deep Package Inspector**: Upload IPA/ZIP files from a LAN browser straight into Downloads; edit IPA metadata or strip extensions offline; inspect Mach-O slices, encryption status, permissions, extensions, and provisioning profiles, with a cleaner `+` / `...` Downloads toolbar.
+- **Optional Ultra-Low-Power Background Location Keep-Alive**: Opt-in 3 km reduced-accuracy keep-alive (no indicator, zero coordinate access) auto-enabled for the Numeric Percentage Dynamic Island style, lifting the 30s background limit for downloads and on-device pairing.
+- **Airplane-Mode-Free Cellular Native Install & “Set Built-in Loopback” Shortcuts Action**: Persists the local service port per boot, detects cellular-only states with clear “turn on loopback, then temporarily disable Cellular Data” guidance (keeping calls & Bluetooth), and adds a Shortcuts action for one-tap automation.
+- **Quick Account Switcher Polish, Dual-Page Auto-Install Sync & Icon Fix**: Shows account notes, domain-preserving emails, and region badges in switcher menus; syncs auto-install progress between Search and Downloads and fixes gray placeholder icons. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.4.8
+
+- **iOS 26+ Unlimited Background Dynamic Island & Background Auto-Install Fix**: Adopts system `BGContinuedProcessingTask` to eliminate the ~30-second background freeze across download → preparing → transferring → system installing → completion checkmark, with a new Dynamic Island Style picker in Settings › Downloads; fixes the completion persistence race so background silent auto-install runs end-to-end reliably.
+- **Three-Mode Post-Install Cleanup Policy**: Upgraded Settings › Downloads to **Keep Package / Ask Every Time / Delete Automatically** (auto-migrating legacy settings); “Ask Every Time” shows a centered confirmation alert after manual and batch native installs while keeping silent background auto-installs uninterrupted.
+- **Faster On-Device Pairing, Account Notes & “Privacy & Security” Privacy Mode**: Eliminates wait delays on iOS 27 pairing PIN and completion prompts; adds customizable per-account notes (included in backups); renames App Lock to **Privacy & Security** with a one-tap **Privacy Mode** to mask emails, balances, and sensitive IDs.
+- **Historical Version Icon Fix, 120Hz Scroll & TestFlight Region-Lock Rescue**: Permanently fixes mismatched icons on older versions with automatic cache self-healing; eliminates 120Hz scroll jank and badge alignment bugs; adds one-tap cross-account rescue for region-locked TestFlight betas and redacted FairPlay diagnostics in Send Feedback. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.4.7
+
+- **Major TestFlight Upgrade**: Adds installed beta update detection with “Update All”, redeem codes and private email invites, one-tap Terms auto-acceptance, preview screenshot gallery, App Store link, 3-way concurrent version history loading, and cross-account search.
+- **App Store Search, Purchased, Installed Updates & Batch Actions**: Adds official search hints, direct Bundle ID lookup, cross-account purchased search, App Detail IAP/installed/account badges, multi-region installed-app update fallback with skip-version, batch native install/share in Packages, and 320pt Slide Over / iPhone Duo layout hardening.
+
+## What’s new in 2.4.6
+
+- **Fixed False Update Alerts in Installed Apps (e.g., ICBC) & Compact Version Subtitles**: Batch-verifies authoritative App Store `externalVersionID`s so apps whose internal `CFBundleShortVersionString` differs from their App Store version are no longer falsely flagged as updatable, and compacts `Installed X → Y` subtitles to prevent truncation.
+- **Optional “Delete Package After Native Install”**: Available in Settings › Downloads (off by default); cleans up downloaded Store and TestFlight IPAs automatically only after native installation succeeds.
+- **Storefront Region Default Avatars (`CN` / `US` / `HK` / `JP`)**: Switch between Name Initial and Storefront Region in the account menu or Appearance & Icon settings with instant app-wide sync.
+- **TestFlight Stop Testing & One-Tap “Leave All” Removed Tests**: Batch-withdraw from removed builds in the Previously Tested section header or stop testing individual apps from the context menu and detail page; adds “Re-verify Sign-In” to the account menu and foreground Keychain recovery. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.4.5
+
+- **Direct In-App “Send Feedback” & Dedicated `@ipadnbug_bot`**: Report bugs or suggestions directly from Settings › Send Feedback (or Support iPadn) with full pre-submission preview of optional redacted environment summaries and recent logs (zero Apple credentials/cookies), or send screenshots/recordings to [`@ipadnbug_bot`](https://t.me/ipadnbug_bot).
+- **120 Hz Smoothness, Memory, Stability & Security Overhaul (53 Fixes)**: Moves loading and undo rings to GPU-driven Core Animation, offloads audio keep-alive/Live Activities/persistence/export/log redaction off the main thread, splits high-frequency state stores, switches FairPlay/XAR/TFZip/SINF to streaming I/O with disk-space prechecks, and fixes 53 bugs & security issues (including App Lock on all 10 Siri App Intents and TestFlight cookie isolation).
+- **Refined Native UI/UX (Default Flat Dark Icon, 4-Step Setup Wizard & Popover Micro-Hints)**: Adopts the flat dark icon by default (classic 3D icons remain optional in Settings), redesigns TestFlight detail pages natively without the legacy web-style banner, adds a 4-step full-screen setup wizard and 13 unobtrusive popover micro-hints, plus tiered haptics, tap-blank-area keyboard dismissal, and one-tap built-in loopback activation.
+- **TestFlight US Fallback, iPhone Duo/iPad & iOS 16–27 Full Matrix**: Auto-retries non-US TestFlight `404`/`403`/`451` blocks with the US storefront header alongside a 1-tap system App Store region switcher; preserves persistent adaptable navigation across iPad/Duo fold & split transitions with ~820pt centered reading width, 320pt Slide Over support, hardware keyboard shortcuts (`⌘1`–`⌘5`, `⌘F`, `⌘R`, `⌘,`, `Esc`, `←`/`→`), trackpad hover effects, and clearer loopback-vs-pairing diagnostics. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.4.4
+
+- **Fixed Apple Arcade HTTP 403 Downloads, Version History & Auto-Claim**: Adds a multi-endpoint fallback chain (`ent/download` → `volumeStoreDownloadProduct` → `redownload` → `updateProduct` → `backgroundUpdateProduct`) with per-session endpoint caching and normalized error codes so unclaimed Arcade titles can be claimed or added to Purchased directly.
+- **Fixed FairPlay Decryption on Free Apps Such as Google (Universal UUID SINF)**: Aligns download ticket parameters (derived serial number, `kbsync`, and updated desktop headers) so Apple mints a classic account-bound `sinf` that decrypts cleanly on-device; delete older IPAs downloaded on earlier versions and re-download in 2.4.4 to decrypt (with updated 11-language failure guidance).
+- **Silent Background 2FA First, Dismiss Bounce Fix & iPad Keyboard Recovery**: Verification triggered by downloads, license claims, or version lookups now tries silent sign-in in the background first and only opens the 6-digit code sheet when Apple truly requires a code (preventing duplicate prompts and keyboard bounce on dismiss), and restores the iPadOS software keyboard cleanly when tapping the code boxes after Apple's system 2FA popup dismisses it.
+- **Preserved Pre-Delisting History for Re-listed Apps & Dropped `.zip` Association**: Merges deduplicated third-party historical version IDs into Apple's official version list so re-listed apps (such as `sing-box MT`) keep older versions on owned accounts; removes `public.zip-archive` from `CFBundleDocumentTypes` while keeping `com.apple.itunes.ipa`. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.4.3
+
+- **Optional Built-in `10.7.0.1` Loopback for Native Install**: When signed with Network Extension entitlement, enable built-in loopback with live status and one-tap retest (replaces active VPN; keep off when using an external loopback tool); unifies automatic and manual port detection with clearer diagnostics.
+- **Add Free Apps to Purchased Without Downloading, Cross-Region Filter & Concurrent Balance Checks**: Claim free licenses without downloading, filter Purchased apps sold only in other regions, and check store balances across all saved accounts concurrently.
+- **TestFlight Foreground Slot Monitor & Auto-Join**: Set custom foreground intervals with optional keep-screen-awake, auto-stop once joined, and stop flagging normal 404 responses as network failures.
+- **2FA Keyboard & File Picker Polish**: Keeps the 6-digit code visible during TestFlight verification and fixes reopening document pickers after cancellation in Downloads and Packages.
+
+<details>
+<summary><b>Expand earlier release history (v2.3.0 – v2.4.0)</b></summary>
+
+## What’s new in 2.4.0
+
+- **Native iPad Top Capsule/Sidebar Morph, Unified Headers & 2FA Keyboard Fix**: Adopts native iPadOS 18/26 `.tabViewStyle(.sidebarAdaptable)` floating Liquid Glass top capsule ↔ sidebar morphing (with centered navigation-bar capsule fallback on iPadOS 16/17), unifies `PageHeader` alignment across all 5 root tabs, and switches the 2FA code field to UIKit `UITextField` to fix missing keyboards under iPadOS 26.5 Stage Manager.
+- **TestFlight Sorting & Native Transition Polish**: Adds persistent TestFlight sorting (Default / Recently Updated / Expiring Soon / Name) with a lighter icon; fixes detail push stutter and swipe-back top bar/avatar black flashes; converts **Account & Settings** and **Network & Diagnostics** to native pushes to eliminate flattened capsules and dark outlines under iOS 26/27, and removes the undo-delete restoration dark line.
+- **Default FairPlay Metadata Stripping & `[REDACTED]` Advice Fix**: Enables Store/Account metadata stripping after decryption by default, and stops redacting static localized FairPlay troubleshooting advice.
+- **Auto Delisted Icons in Purchased List, Account Regions & Avatar Backup**: Automatically backfills and caches icons for visible delisted apps right inside the Purchased list (silent read-only ticket lookup, zero 2FA), shows storefront regions on all account rows, includes custom avatars in encrypted `.ipadnbackup` files, shows paid app prices in the detail strip, and adds offline Airplane Mode loopback install tips.
+
+### What’s new in 2.3.9
+
+- **Custom Avatars with Circular Crop Editor & Name Order Toggle**: Pick a custom avatar per Apple Account from Photos or Files with a full-screen 120 Hz circular pan/zoom crop editor (pinch, double-tap, logarithmic slider, rule-of-thirds overlay, async PNG/JPEG `NSCache` storage), plus `Given Name First` / `Family Name First` switching.
+- **Paginated Purchases & Delisted Artwork Backfill**: Progressive 80-item pagination, cancellable background filtering for 1,000+ apps, and in-place icon patching; automatically backfills cached icons for delisted apps from authenticated Apple tickets or version history without downloading full IPAs.
+- **Pro Mode Gating & Clearer Guidance**: Hides TestFlight decrypt entries when Pro Mode is off, surfaces the metadata-strip toggle directly in original IPA details with per-record snapshots, clarifies `Privacy & Security › Developer Mode` pairing path, and adds a collapsible SINF transfer guide.
+- **Swipe Avatar Mask Fix & Security/Stability Hardening**: Eliminates the grey dimming mask over avatars during account swipe-to-delete, fixes cold-launch App Lock bypass, tightens ZIP/file/local-server/backup bounds, and completes 11-language translations across 12 missing strings. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.3.8
+
+- **Lossless SINF License Account Transfer**: Adds **SINF Transfer** on Pro-mode raw IPA details to extract a target account's FairPlay enrollment model from an unencrypted/encrypted target IPA and losslessly repackage the source IPA for the target account without decrypting or re-signing (thanks to `@tageniu` / `unfairplay#32`).
+- **Optional Store & Account Metadata Strip on Decrypt**: Adds an opt-in switch (off by default) in Decryption Options to strip `META-INF/`, `iTunesMetadata.plist`, `_MASReceipt/`, and `SC_Info/` on full decryption.
+- **TestFlight Previous Builds & Multi-Build Isolation**: Browse and download available previous TestFlight builds right from app details, and fixes multi-build swipe-to-delete linkage plus filename/matching collisions across Downloads, Packages, Wi‑Fi Transfer, and FairPlay decryption.
+- **FairPlay & TestFlight Install Guidance**: Accurately diagnoses missing TestFlight Beta provisioning profiles (`0xe8008015`) / Home Screen cloud icons and clarifies `fairplayd` account authorization for encrypted App Store IPAs. See the [release notes](RELEASE_NOTES.md).
+
+## What’s new in 2.3.7
+
+- **Native Copy Document Pickers Across the App**: Replaces all SwiftUI `.fileImporter` sheets with UIKit `asCopy` pickers to fix unresponsive pairing/certificate/backup imports under self-signing and LiveContainer, and supports opening `.rppairing` / `.plist` pairing files directly from the Files app.
+- **iPad-Compatible IPA Validation Fix**: Stops falsely rejecting iPhone-compatible apps downloaded under iPad mode while still blocking non-iOS (e.g. Apple TV) packages.
+
+## What’s new in 2.3.6
+
+- **iOS 27.2 / iOS 16 Crash Fix & Core Refinements**: Eliminates weak-linked `Date` crashes, enables TestFlight updates alongside older builds, improves LiveContainer background downloads, reviews caching, backup import, Apple Arcade/SAP diagnostics, and adds dedicated Notification settings & folded accounts.
 
 ## What’s new in 2.3.5
 
@@ -89,7 +180,9 @@ Works with iPhone, iPad, Apple TV and Mac apps, including older versions and app
 - **🌏 Localized Names & Polish**: Prefer localized app names across TestFlight, Store, Downloads, and Pro mode Packages, plus quick Bundle ID copy and responsive UI refinements.
 - **📢 Official Telegram Channel (All 11 Languages)**: Adds direct links to [https://t.me/ipadn_official](https://t.me/ipadn_official) in Account › Settings › Support iPadn and SupportView. iPadn stays free and open source, publishes new releases to Telegram first, and archives GitHub Issues as read-only.
 - ⚠️ **Experimental Notice & Disclaimer**: TestFlight is newly developed and subject to Apple server behavior, active invite eligibility, and network rules—treat it as experimental and test with a secondary account first. See the [TestFlight Experimental](#testflight-experimental) guide.
-- Standard and lite packages remain available for iOS / iPadOS 16 and later.
+- Official unsigned builds continue supporting iOS / iPadOS 16 and later.
+
+</details>
 
 > For earlier releases, see [GitHub Releases](https://github.com/mengangs/ipadn/releases) and [release notes](RELEASE_NOTES.md).
 
@@ -97,7 +190,7 @@ Works with iPhone, iPad, Apple TV and Mac apps, including older versions and app
 
 | | |
 | --- | --- |
-| ✈️ **TestFlight (🆕 Experimental)** | Browse and download your account's TestFlight apps under Account › TestFlight: grouped by Testing / Incompatible / Previously Tested with search, multi-account switching, SINF-injected zero-decrypt Native Install, projection into Downloads & Pro Packages, plus `TFNet` proxy bypass and redacted diagnostics. |
+| ✈️ **TestFlight (🆕 Experimental)** | Browse and download your account's TestFlight apps under Account › TestFlight: grouped by Testing / Incompatible / Previously Tested with search, multi-account switching, foreground slot monitoring & auto-join, SINF-injected zero-decrypt Native Install, projection into Downloads & Pro Packages, plus `TFNet` proxy bypass and redacted diagnostics. |
 | 🔍 **Search & discover** | Search by app name, App ID or App Store link, and switch storefront region and platform (iPhone / iPad / Apple TV / Mac). Recent searches appear as chips. Discover, App Screenshots and Customer Reviews can each be turned off in Settings; when enabled, Discover shows Top Free, Top Paid and Top Grossing for any region by category alongside other apps by the same developer. |
 | 🌐 **Translation** | Descriptions and release notes use the system translation sheet by default. On iOS 18+, opt into in-place translation under Settings › Appearance & icon › Translation and prepare languages there. The target follows the app language, with Show original. |
 | 🕘 **Older versions** | See each version's number, date, IPA package size, version-specific icon and release notes and download older versions, or enter a version ID directly. Long-press a row to copy its version number or ID; accessibility text sizes use a vertical layout. Unavailable sizes show “—”, never the latest version's size. Primary icon PNGs are read on demand from each version's IPA and cached separately (or disable loading in Appearance & icon settings to save bandwidth). Unavailable icons use a placeholder, never current store artwork; asset-catalog-only icons are not yet supported. Downloaded apps can “Keep this version” to stop update reminders. |
@@ -107,20 +200,21 @@ Works with iPhone, iPad, Apple TV and Mac apps, including older versions and app
 | 👀 **Follow apps** | Get notified about new versions, price drops, free promotions or removals, with a price history. |
 | 🌏 **Regional prices** | Compare app and in-app purchase prices (including subscriptions) across regions, converted to your chosen currency and sorted from lowest. You pick the regions. |
 | 📲 **One-tap install** | Tap “Install” when a download finishes. No profile or certificate needed, with live progress. |
-| 🧩 **Native install** | Installs through the system's own installation service, with the same result as installing from a computer: the App Store recognizes and updates the app, and an App Store copy can be replaced in place with its data kept. You can also block App Store updates for the app. From iOS 27, pairing is done on the device without a computer. |
+| 🧩 **Native install** | Installs through the system's own installation service, with the same result as installing from a computer: the App Store recognizes and updates the app, and an App Store copy can be replaced in place with its data kept. Supports optional built-in `10.7.0.1` loopback (when signed with Network Extension entitlement) or external loopback, and can block App Store updates for the app. From iOS 27, pairing is done on the device without a computer. |
 | 📱 **Apps on this device** | Lists the apps installed on your phone and updates every app with a newer App Store version in one go. Apps without a store listing still open their on-device version, bundle ID and other available information. Missing regional listings and failed requests are distinguished, with a separate store-query retry. |
 | 💻 **Wi‑Fi transfer** | Download finished packages in a browser on a computer on the same Wi‑Fi, only while the page is open. |
 | 💻 **Mac apps** | Download PKG installers of Mac App Store apps and install them on a Mac. |
-| 🛍️ **Purchases** | Sync every app you've acquired, find them by name or date, and download several at once. Find removed apps that can still be downloaded and back them all up; export the list as a spreadsheet. |
+| 🛍️ **Purchases** | Sync every app you've acquired, find them by name or date, filter apps sold only in other regions, add free apps to Purchased without downloading, and download several at once. Find removed apps that can still be downloaded and back them all up; export the list as a spreadsheet. |
 | 📦 **Removed apps** | If you acquired an app once, you can find and download it by App ID or keyword/alias search even after removal from sale, with an option in Settings to prioritize matching delisted apps at the top of search results. |
-| 👥 **Multiple accounts** | Save several Apple Accounts (email or phone number) and switch with one tap. |
-| 🎮 **Apple Arcade** | Accounts subscribed to Apple Arcade can download Arcade games. |
+| 👥 **Multiple accounts** | Save several Apple Accounts (email or phone number), switch with one tap, and check balances across all accounts concurrently. |
+| 🎮 **Apple Arcade** | Accounts with an active Apple Arcade subscription can claim licenses, view version history, and download Arcade games. |
 | 🔒 **App lock** | Lock iPadn with Face ID, Touch ID or your passcode; its content is hidden in the app switcher too. |
 | 🧭 **Widgets & Shortcuts** | Home Screen and Lock Screen widgets open Search, Downloads, Purchased or the update check; Shortcuts actions download apps, check for updates, report download progress, follow apps and more. |
 | 🧰 **Pro mode & decryption** | Enabling Pro mode unlocks the Packages tab, package file browsing/extraction, two-version comparison, account token/device ID inspection, and on-device FairPlay SINF IPA decryption with slice-by-slice verification (off by default). |
 | 🛡️ **Backup & maintenance** | Export or selectively restore plaintext and AES-256-GCM password-encrypted backups (settings, followed apps, version sources, Apple session credentials and StoreProof), plus storage cleanup and redacted diagnostics export. |
+| 📮 **In-app feedback** | Submit bug reports or suggestions directly from Settings › Send Feedback with full pre-submission preview of optional redacted environment summaries and recent logs, or send screenshots/recordings via [`@ipadnbug_bot`](https://t.me/ipadnbug_bot). |
 
-The interface follows the App Store's design. Appearance follows the system and the icon is dark by default (both can be changed in Settings), with Dynamic Type, the iPad sidebar and alternate app icons.
+The interface follows the App Store's design. Appearance follows the system and uses the flat dark icon by default (both can be changed in Settings), with Dynamic Type, adaptive iPad top capsule/sidebar navigation, hardware keyboard shortcuts, and trackpad hover support.
 
 **Languages:** English, Simplified Chinese, Traditional Chinese, Japanese, Korean, Russian, Spanish, French, German, Portuguese (Brazil) and Arabic, with a right-to-left layout for Arabic. iPadn follows the system language; to choose a different one for iPadn only, use Settings › iPadn › Language. English was refined by a community contributor and the other languages are machine-assisted translations; corrections are welcome in our [Official Telegram Channel](https://t.me/ipadn_official) or a pull request.
 
@@ -128,21 +222,21 @@ The interface follows the App Store's design. Appearance follows the system and 
 
 > Requires **iOS / iPadOS 16** or later.
 
-1. Download the latest `iPadn-<version>-unsigned.ipa` from [Releases](https://github.com/mengangs/ipadn/releases/latest). If your signing tool or free account has few App IDs left, use the lite package `iPadn-<version>-lite-unsigned.ipa` instead: it needs one App ID but has no Dynamic Island progress or widgets.
+1. Make a one-time sponsorship on [Afdian](https://afdian.com/a/mengangs) and verify your order ID via `@ipadn_bot` to join the sponsor group (overseas users can also submit a USDT BEP20 proof via `@ipadn_bot`), then download the latest official unsigned full IPA `iPadn-<version>-unsigned.ipa` in the sponsor group or via `/latest` (includes Dynamic Island, widgets, and optional built-in loopback; certificate signing, TrollStore, and LiveContainer users can install directly; free personal-team signers who need to save weekly App ID slots can simply remove extensions in their signing tool to use 1 slot—Lite builds are retired starting `v2.4.4`). Archived releases (`v2.3.5` and earlier) remain available on [GitHub Releases](https://github.com/mengangs/ipadn/releases).
 2. Sign it with your usual signing tool and install it on your device.
 3. Open iPadn and sign in to your Apple Account under Account. If two-factor authentication is on, enter the 6-digit code shown on your trusted device.
 
 > iPadn isn't on the App Store. Releases are unsigned, so you need to sign them yourself.
 
-### Add the source to your signing tool
+### Archived AltStore source (v2.3.5 archive only)
 
-SideStore, AltStore, Feather and other tools that support AltStore sources can add the address below. You can then install iPadn from the tool and update it there when a new version is out, without downloading the package by hand.
+SideStore, AltStore, Feather and other tools that support AltStore sources can still subscribe to the archived source below (frozen at `v2.3.5`; `v2.3.6+` updates are not pushed here):
 
 ```
 https://raw.githubusercontent.com/mengangs/ipadn/main/altstore-source.json
 ```
 
-The source is updated automatically after every release and only lists packages from this repository's Releases.
+For `v2.3.6+`, iPadn notifies you of new versions in **Settings › Check for Updates**, and sponsors can fetch the latest builds & matching source archive directly from the sponsor group or `@ipadn_bot` (`/latest`).
 
 ## Downloading an app
 
@@ -164,14 +258,14 @@ The source is updated automatically after every release and only lists packages 
 
 For a manual install, tap “Install” on the download card and follow the selected method. Web installation methods require confirmation in the system prompt; keep iPadn open until they finish.
 
-With “Install When Downloaded” enabled and Native install selected, completed downloads install sequentially without another confirmation. Pair beforehand and keep LocalDevVPN connected. Silent audio keeps the app running from downloading through installation; Lock Screen and Dynamic Island activities can show downloading, processing and installation states (standard package, with Live Activities enabled). iOS still controls background execution, so work cannot be guaranteed after the system terminates the app; reopening iPadn resumes pending work. Other methods still need iPadn in the foreground and their installation page and system prompts.
+With “Install When Downloaded” enabled and Native install selected, completed downloads install sequentially without another confirmation. Pair beforehand and keep your loopback tunnel connected (LocalDevVPN, or a daily proxy app with `10.7.0.1` loopback enabled). Silent audio keeps the app running from downloading through installation; Lock Screen and Dynamic Island activities can show downloading, processing and installation states (standard package, with Live Activities enabled). iOS still controls background execution, so work cannot be guaranteed after the system terminates the app; reopening iPadn resumes pending work. Other methods still need iPadn in the foreground and their installation page and system prompts.
 
 Choose the install method under Account › Settings › Installation settings:
 
 | Method | For | What you need |
 | --- | --- | --- |
 | **One-tap install** (recommended) | Everyone | Nothing to set up; a network connection while installing |
-| **Native install** | Getting App Store recognition and updates, or replacing an App Store copy | LocalDevVPN and a one-time pairing, see below |
+| **Native install** | Getting App Store recognition and updates, or replacing an App Store copy | One-time pairing + LocalDevVPN (or a proxy app with `10.7.0.1` loopback), see below |
 | **Local certificate** | When one-tap install shows no prompt (for example inside LiveContainer) | Create a certificate in Installation settings, install its profile, and enable trust under Settings › General › About › Certificate Trust Settings |
 | **Proxy service** | People already using Surge, Loon and similar tools | Your own manifest service address and proxy rules |
 
@@ -185,9 +279,76 @@ One-tap install, local certificate and proxy service use the system's web instal
 
 One-tap install, local certificate and proxy service all go through the system's web installation channel. Apps installed that way aren't shown as installed in the App Store and can't be updated there; desktop tools such as 3uTools list them as “shared”; and they can't replace an App Store copy of the same app. Native install uses the installation service desktop tools use instead, with the same result as installing from a computer: the App Store recognizes and updates the app, and an App Store copy is replaced in place with its data kept. Packages never leave your device.
 
-**1. Install LocalDevVPN**
+**1. Set up the on-device `10.7.0.1` loopback (pick one)**
 
-Get [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044) from the App Store. It only forwards connections inside your device and doesn't go through any outside server. Tap Connect in it before each native install.
+Native install connects to iOS installation services through a local `10.7.0.1` loopback. Pick the option that matches your setup:
+
+- **Option A (Built-in loopback — easiest when you don't run a proxy):** Starting in `v2.4.3`, when signed with the Network Extension entitlement, enable the built-in loopback directly under Installation settings › Native install (handles `10.7.0.1` locally only; replaces any active VPN, so leave it off if you use an external loopback tool).
+- **Option B (LocalDevVPN — works for free personal-team installs without extensions):** Install the free [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044) from the App Store. It only routes connections inside your device and never uses an external server; tap Connect before each native install.
+- **Option C (Already using a proxy app — seamless without switching):** Because iOS allows only one active VPN at a time, if your proxy app version supports `10.7.0.1` loopback (note: some proxy apps removed loopback in recent updates, so keep a loopback-capable build if you rely on this), enable it once and reconnect:
+
+| Proxy App | Minimum Version | Setup / Path |
+| --- | --- | --- |
+| **Shadowrocket** | Latest | `Settings › Other › Include Route 10.7.0.1/32` (toggle ON) and reconnect |
+| **Egern** | Recent | `Settings › Virtual Interface (VIF) › Hairpin Addresses` → add `10.7.0.1` and reconnect (YAML: `vif_hairpin_addresses: [10.7.0.1]`) |
+| **Karing** | `1.2.4.862+` | `Settings › TUN › Loopback Address` → set to `10.7.0.1` and reconnect |
+| **Loon** | `3.5.3 (Build 1007)+` | Import plugin [`dev-loopback.lpx`](https://raw.githubusercontent.com/ios151/Rewrite/refs/heads/main/dev-loopback/modules/dev-loopback.lpx) (or create the `.lpx` plugin below), enable, and reconnect |
+| **Surge** | iOS `5.23.0+` | Enable Enhanced Mode (VIF), add the `[General]` + `[IP Rewrite]` lines below (or create a `.sgmodule`), and reconnect |
+| **Quantumult X** | Recent | `Profile › Edit` → add `reflected_routes = 10.7.0.1/32` under `[general]` and reconnect |
+| **Stash / Clash Mi** | mihomo core | Add `tun.loopback-address: [10.7.0.1]` via Override (`Settings › Overrides` / `Core Settings › Override`) and reconnect |
+| **sing-box** | `1.12.0+` | Add `"loopback_address": ["10.7.0.1"]` to your existing `tun` inbound (IPv4 address only) and reload |
+
+<details>
+<summary><b>Expand copyable snippets for Loon, Surge, Egern, Quantumult X, Stash / Clash Mi, and sing-box</b></summary>
+
+**Loon (`3.5.3 / Build 1007+`, must be enabled as a `.lpx` plugin):**
+```ini
+#!name=On-Device Dev Loopback
+#!loon_version=3.5.3(1007)
+
+[General]
+ipv6-vif = off
+include-tun = 10.7.0.1/32
+
+[IP Rewrite]
+10.7.0.1 = reflect
+```
+
+**Surge (`iOS 5.23.0+` with Enhanced Mode / VIF enabled; `5.22.x` lacks `reflect`):**
+```ini
+[General]
+ipv6-vif = disabled
+tun-included-routes = %INSERT% 10.7.0.1/32
+
+[IP Rewrite]
+10.7.0.1 = reflect
+```
+
+**Egern (top-level YAML; disable `ipv6` if IPv6 interferes):**
+```yaml
+vif_hairpin_addresses:
+  - 10.7.0.1
+```
+
+**Quantumult X (`[general]` section):**
+```ini
+[general]
+reflected_routes = 10.7.0.1/32
+```
+
+**Stash / Clash Mi (Override YAML):**
+```yaml
+tun:
+  loopback-address:
+    - 10.7.0.1
+```
+
+**sing-box (`1.12.0+`, merge into existing `type: "tun"` inbound):**
+```json
+"loopback_address": ["10.7.0.1"]
+```
+
+</details>
 
 **2. Pair (once)**
 
@@ -196,7 +357,9 @@ Get [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044) from the 
 
 **3. Check the connection**
 
-Connect in LocalDevVPN, return to iPadn and tap “Check Connection”. Once it says connected, you can install.
+Keep LocalDevVPN or your `10.7.0.1`-loopback-enabled proxy connected, return to iPadn and tap “Check Connection”. Once it says connected, you can install seamlessly.
+
+> 💡 **No Wi‑Fi tip:** If you are on cellular data without Wi‑Fi and native install cannot reach the local installation service, finish downloading the IPA first, turn on **✈️ Airplane Mode**, connect LocalDevVPN (or your `10.7.0.1`-loopback-enabled proxy), and run Native Install offline — then turn Airplane Mode back off when done.
 
 Pairing stops working after changing the passcode, restoring the device or untrusting the computer; pair again then. The pairing file is a connection credential for your device, so never share it.
 
@@ -255,7 +418,7 @@ Make sure the device is online, and tap “Install” in the system prompt. If n
 <details>
 <summary><b>In LiveContainer, files can't be imported or exported, or one-tap install does nothing?</b></summary>
 
-In LiveContainer, long-press iPadn and turn on “Fix File Picker” in its settings. Importing and exporting packages and diagnostics then works, and one-tap install can show the system install prompt.
+In LiveContainer, long-press iPadn and turn on “Fix File Picker” in its settings. If one-tap install or the system install sheet still does not appear, also enable LiveContainer's “Don't Inject / Don't Load” options and retry, or switch to “Local certificate” in Installation settings.
 </details>
 
 <details>
@@ -281,8 +444,9 @@ You only need the computer once. After the pairing file is imported, it keeps wo
 <details>
 <summary><b>Native install says it can't reach the installation service?</b></summary>
 
-- Tap Connect in LocalDevVPN first, and keep Wi-Fi on.
-- LocalDevVPN can't run together with another proxy or VPN. Surge, Shadowrocket, Egern and similar tools would need `10.7.0.1/32` added to their routes to stand in for LocalDevVPN; this hasn't been tested.
+- Make sure LocalDevVPN is connected, **or** enable `10.7.0.1` loopback and reconnect in Shadowrocket, Egern, Karing, Loon, Surge, Quantumult X, Stash / Clash Mi, or sing-box as shown under [Native install](#native-install), with Wi-Fi enabled.
+- **No Wi‑Fi available:** After downloading the IPA, turn on **✈️ Airplane Mode** and connect LocalDevVPN or your loopback-enabled proxy to native-install offline, then turn Airplane Mode off afterwards.
+- If a proxy app's loopback still fails to connect, turn off `include-all-networks` (if enabled) and IPv6 VIF.
 - If it says the pairing file is invalid, pair again (on iOS 27 or later, just tap “Pair on This Device”).
 </details>
 
@@ -297,7 +461,7 @@ You only need the computer once. After the pairing file is imported, it keeps wo
 <details>
 <summary><b>Downloading or getting an app asks for a verification code, but none arrives?</b></summary>
 
-- iPadn asks Apple to send the code for you. Codes only go to an iPhone, iPad or Mac signed in to the same Apple Account, never by text message. When “Apple Account Sign-In Requested” appears on that device, tap Allow.
+- iPadn tries silent verification in the background first and only opens the verification sheet when Apple genuinely requires a 6-digit code. Codes only go to an iPhone, iPad or Mac signed in to the same Apple Account, never by text message. When “Apple Account Sign-In Requested” appears on that device, tap Allow.
 - If it doesn't appear, get a code on that device under Settings › [your name] › Sign-In & Security › Get Verification Code; it works the same.
 - You can tap “Resend Code”. Apple may stop sending for a while after many requests.
 - If getting free apps also asks for verification, the Apple Account usually requires a password for free downloads. On a device signed in to the account, open Settings › Media & Purchases › Password Settings and turn it off; the option isn't there when Face ID is used for purchases.
@@ -375,7 +539,7 @@ Your support keeps the updates coming.
 
 | Afdian (Alipay, WeChat Pay) | USDT (BNB Smart Chain / BEP20) |
 | :---: | :---: |
-| [**afdian.com/a/mengangs**](https://afdian.com/a/mengangs)<br><sub>Monthly or one-time</sub> | <img src="docs/images/usdt-bep20.png" width="180" alt="USDT QR code"><br><code>0x5f0cff7587b9fc305f9fa626135789bd5100818e</code> |
+| [**afdian.com/a/mengangs**](https://afdian.com/a/mengangs)<br><sub>One-time sponsorship (not required monthly; UI shows "/month")<br>Selecting multiple months for extra support keeps updates going strong — future new projects open first to top sponsors</sub> | <img src="docs/images/usdt-bep20.png" width="180" alt="USDT QR code"><br><code>0x5f0cff7587b9fc305f9fa626135789bd5100818e</code> |
 
 <sub>Before sending USDT, check that the network is BEP20 and the address matches exactly; funds sent on another network or in another token may be lost.<br>You can also scan or copy the address in iPadn under Account › Settings › Support iPadn.<br>Starring the repo, joining our official Telegram channel and improving translations help just as much.</sub>
 
@@ -383,14 +547,15 @@ Your support keeps the updates coming.
 
 ## Official Channel & Feedback
 
-- **Official Telegram Channel**: 👉 [**https://t.me/ipadn_official**](https://t.me/ipadn_official)
-- **Open-Source & Release Cadence**: iPadn remains **free and open source**, and GitHub continues to publish source code and releases. New builds and source archives are posted first in our official Telegram channel, with GitHub updates following slightly behind.
-- **Why GitHub Issues Are Archived (Read-Only)**: Because maintainer time is limited and troubleshooting network/pairing/account behavior works much faster in one thread per release, **GitHub Issues are closed to new submissions while existing historical issues (#1–#106) stay preserved as a read-only archive**. Please post questions, TestFlight feedback, and bug reports **under the matching version post** in Telegram, including your device, OS version, steps, and optionally the redacted diagnostic file from Account › Settings › Backup & Maintenance › Export diagnostics.
-- **Translations & Building**: Every interface string lives in [`Localizable.xcstrings`](iPadn-iOS/iPadn/Resources/Localizable.xcstrings); pull requests improving translations are welcome. For building from source, see [BUILDING.md](iPadn-iOS/BUILDING.md).
+- **Official Telegram Announcements Channel**: 👉 [**https://t.me/ipadn_official**](https://t.me/ipadn_official) (text-only release announcements and guides; no IPA attachments).
+- **Open-Source License & Distribution**: iPadn remains open source under **GPL-2.0-or-later**. The public GitHub repository stays archived at `v2.3.5`; starting with `v2.3.6`, official unsigned IPAs and the matching main-repository GPL-2.0 source archive are delivered to sponsors in the sponsor group and via `@ipadn_bot`.
+- **Support & Feedback**: GitHub Issues are archived as read-only (#1–#106 preserved for reference). Sponsors can discuss and report issues in the sponsor group or message the maintainer via `@ipadn_bot` (`/support`). Please include your device model, OS version, steps to reproduce, and optionally the redacted diagnostic file from Account › Settings › Backup & Maintenance › Export diagnostics (contains no passwords or tokens).
+- **Translations & Building**: Every interface string lives in [`Localizable.xcstrings`](iPadn-iOS/iPadn/Resources/Localizable.xcstrings). For building from source, see [BUILDING.md](iPadn-iOS/BUILDING.md).
 
 ## Acknowledgements
 
 - [kylefmohr](https://github.com/kylefmohr) contributed the English translation ([#35](https://github.com/mengangs/ipadn/pull/35)).
+- `@tageniu` / `unfairplay#32` for the lossless SINF license transfer approach.
 - Thanks to everyone who reported problems and suggested ideas, and to the open-source projects iPadn uses, listed in [Third-party components and licenses](iPadn-iOS/THIRD_PARTY_NOTICES.md).
 
 ## More

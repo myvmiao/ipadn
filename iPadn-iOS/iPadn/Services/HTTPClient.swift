@@ -68,6 +68,9 @@ enum RequestFailureLog {
 }
 
 final class HTTPClient: Sendable {
+    private struct DownloadProofChallenge: Error {
+        let response: HTTPURLResponse
+    }
     static let shared = HTTPClient()
     static let userAgent = "Configurator/2.21 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6"
     private let session: URLSession
@@ -292,7 +295,13 @@ final class HTTPClient: Sendable {
             request.httpMethod = activeMethod; request.httpBody = activeBody
             request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
             activeHeaders.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-            let (data, response) = try await session.data(for: request)
+            let (data, response): (Data, URLResponse)
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                if Task.isCancelled || isCancellation(error) { throw CancellationError() }
+                throw error
+            }
             guard let response = response as? HTTPURLResponse else { throw ToolError.message(AppText.text("服务器响应异常，请稍后重试")) }
             if [301, 302, 303, 307, 308].contains(response.statusCode) {
                 guard allowRedirects else { throw HTTPStatusError(code: response.statusCode) }
@@ -339,7 +348,32 @@ final class HTTPClient: Sendable {
                 continue
             }
             guard (200..<300).contains(response.statusCode) else {
-                RequestFailureLog.record(current, status: response.statusCode)
+                if response.statusCode == 403, current.host == "downloaddispatch.itunes.apple.com" {
+                    if data.isEmpty, refreshHeaders != nil, !authentication,
+                       AppleAuthentication.isDownloadProofChallenge(response, method: activeMethod) {
+                        RequestFailureLog.record(current, status: 403, stage: "download-device-proof")
+                        throw DownloadProofChallenge(response: response)
+                    }
+                    // Preserve only the response format and allowlisted error codes.
+                    let format: String
+                    if data.isEmpty {
+                        if response.value(forHTTPHeaderField: "Retry-After") != nil {
+                            format = "retry-after"
+                        } else if response.value(forHTTPHeaderField: "WWW-Authenticate") != nil {
+                            format = "authentication"
+                        } else {
+                            format = "empty"
+                        }
+                    } else if data.count <= 65536, let raw = try? ApplePropertyList.dictionary(data) {
+                        format = "plist"
+                        RequestFailureLog.recordAppleFailure(current, response: raw, stage: "download")
+                    } else {
+                        format = response.mimeType == "text/html" ? "html" : "other"
+                    }
+                    RequestFailureLog.record(current, status: 403, stage: "download-" + format)
+                } else {
+                    RequestFailureLog.record(current, status: response.statusCode)
+                }
                 throw HTTPStatusError(code: response.statusCode)
             }
             return (data, response)
@@ -351,6 +385,7 @@ final class HTTPClient: Sendable {
     /// throwing, so callers that need `Location`, `pod`, or `Set-Cookie` on 302 hops
     /// (such as Apple's commerce purchase history endpoint) can drive redirects directly.
     func rawRequest(_ url: URL, method: String = "GET",
+                    body: Data? = nil,
                     headers: [String: String] = [:],
                     timeoutInterval: TimeInterval? = nil) async throws -> (Data, HTTPURLResponse) {
         guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
@@ -359,9 +394,16 @@ final class HTTPClient: Sendable {
         var request = URLRequest(url: url)
         if let timeoutInterval { request.timeoutInterval = timeoutInterval }
         request.httpMethod = method
+        request.httpBody = body
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if Task.isCancelled || isCancellation(error) { throw CancellationError() }
+            throw error
+        }
         guard let http = response as? HTTPURLResponse else {
             throw ToolError.message(AppText.text("服务器响应异常，请稍后重试"))
         }
@@ -402,7 +444,10 @@ final class HTTPClient: Sendable {
                 current = next
                 continue
             }
-            if let failure { throw failure }
+            if let failure {
+                if Task.isCancelled || isCancellation(failure) { throw CancellationError() }
+                throw failure
+            }
             guard let response, response.statusCode == 206, let contentRange = response.value(forHTTPHeaderField: "Content-Range") else {
                 throw ToolError.message(AppText.text("服务器响应异常，请稍后重试"))
             }
@@ -419,9 +464,18 @@ final class HTTPClient: Sendable {
     func plist(_ url: URL, body: Data, headers: [String: String], allowRedirects: Bool = true,
                retryTransient: Bool = false,
                refreshHeaders: ((URL) async throws -> [String: String])? = nil) async throws -> ([String: Any], HTTPURLResponse) {
-        let (data, response) = try await request(url, method: "POST", body: body, headers: headers,
-                                                 appleRedirects: allowRedirects, allowRedirects: allowRedirects,
-                                                 retryTransient: retryTransient, refreshHeaders: refreshHeaders)
+        let data: Data, response: HTTPURLResponse
+        do {
+            (data, response) = try await request(url, method: "POST", body: body, headers: headers,
+                                                appleRedirects: allowRedirects, allowRedirects: allowRedirects,
+                                                retryTransient: retryTransient, refreshHeaders: refreshHeaders)
+        } catch let challenge as DownloadProofChallenge {
+            // Only withStoreProof may consume this response. It handles the
+            // challenge and bounds replay. It never uses a 403 as a ticket.
+            guard refreshHeaders != nil, AppleAuthentication.needsStoreProof(url),
+                  url.host == challenge.response.url?.host else { throw HTTPStatusError(code: 403) }
+            return ([:], challenge.response)
+        }
         do {
             let dictionary = try ApplePropertyList.dictionary(data)
             return (dictionary, response)
@@ -459,6 +513,7 @@ final class HTTPClient: Sendable {
             "2034": AppText.text("Apple 登录已过期，请重新登录。"),
             "2042": AppText.text("Apple 登录已过期，请重新登录。"),
             "2019": AppText.text("付费应用请先通过 App Store 正常购买。"),
+            "2021": AppText.text("此 Apple 账号存在未结清的账单或付款问题（代码 2021），Apple 暂时限制了应用获取。请先前往系统「设置 › Apple 账户 › 付款与配送」或系统 App Store 完成付款验证后再试。"),
             "9610": AppText.text("当前账号没有此应用的下载许可。请先在 App Store 获取应用。")
         ]
         if let mapped = messages[code] {

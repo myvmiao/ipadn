@@ -466,3 +466,141 @@ struct AdaptiveStack<Content: View>: View {
         }
     }
 }
+
+// MARK: - Navigation destinations with value routes
+
+extension View {
+    /// `navigationDestination(for:destination:)` for iOS 15+. On iOS 15 the
+    /// values are resolved by `CompatNavigationLink` through the environment.
+    @ViewBuilder
+    func compatNavigationDestination<Route: Hashable, Destination: View>(
+        for route: Route.Type,
+        @ViewBuilder destination: @escaping (Route) -> Destination
+    ) -> some View {
+        if #available(iOS 16.0, *) {
+            navigationDestination(for: route) { destination($0) }
+        } else {
+            environment(\.compatRouteResolver, { any in
+                guard let value = any.base as? Route else { return AnyView(EmptyView()) }
+                return AnyView(destination(value))
+            })
+        }
+    }
+}
+
+// MARK: - Multiline text fields
+
+/// `TextField(..., axis: .vertical)` for iOS 15+.
+struct CompatMultilineTextField: View {
+    let title: String
+    @Binding var text: String
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            TextField(LocalizedStringKey(title), text: $text, axis: .vertical)
+        } else {
+            ZStack(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(title)
+                        .foregroundStyle(Color(.placeholderText))
+                        .padding(.top, 8)
+                        .padding(.leading, 5)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: $text)
+                    .frame(minHeight: 110)
+            }
+        }
+    }
+}
+
+extension View {
+    /// `lineLimit(_ range:)` is iOS 16-only.
+    @ViewBuilder
+    func compatMultilineLineLimit(_ range: ClosedRange<Int>) -> some View {
+        if #available(iOS 16.0, *) {
+            lineLimit(range)
+        } else {
+            self
+        }
+    }
+}
+
+// MARK: - Layout backports
+
+/// `ChipFlow` (a `Layout`) for iOS 15+. On iOS 15 chips scroll horizontally.
+struct CompatChipFlow<Content: View>: View {
+    let spacing: CGFloat
+    private let content: Content
+
+    init(spacing: CGFloat = 8, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            ChipFlow(spacing: spacing) { content }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: spacing) { content }
+            }
+        }
+    }
+}
+
+/// `DetailHeaderLayout` (a `Layout`) for iOS 15+. Falls back to a vertical
+/// stack with the same content order.
+struct CompatDetailHeaderLayout<Content: View>: View {
+    let spacing: CGFloat
+    let minVerticalGap: CGFloat
+    private let content: Content
+
+    init(
+        spacing: CGFloat = 16,
+        minVerticalGap: CGFloat = 8,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.spacing = spacing
+        self.minVerticalGap = minVerticalGap
+        self.content = content()
+    }
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            DetailHeaderLayout(spacing: spacing, minVerticalGap: minVerticalGap) { content }
+        } else {
+            VStack(alignment: .leading, spacing: minVerticalGap) { content }
+        }
+    }
+}
+
+/// `MenuChip` sizes itself through `UIViewRepresentable.sizeThatFits`, which is
+/// iOS 16-only; without it the representable measures as zero on iOS 15 and the
+/// recent-search chips disappear. Use a plain SwiftUI capsule there.
+struct CompatMenuChip: View {
+    let title: String
+    let symbol: String
+    let identifier: String
+    let deleteTitle: String
+    let onTap: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            MenuChip(title: title, symbol: symbol, identifier: identifier,
+                     deleteTitle: deleteTitle, onTap: onTap, onDelete: onDelete)
+        } else {
+            Button(action: onTap) {
+                MenuChip.Label(title: title, symbol: symbol)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button(role: .destructive, action: onDelete) {
+                    Label(deleteTitle, systemImage: "trash")
+                }
+            }
+            .accessibilityIdentifier(identifier)
+        }
+    }
+}

@@ -120,30 +120,45 @@ public enum TFIcon {
         return URL(string: text)
     }
 
+    private static func safeAppID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128,
+              trimmed != ".", trimmed != "..", !trimmed.contains(".."),
+              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }) else {
+            return nil
+        }
+        return trimmed
+    }
+
     public static func directory() -> URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let root = documents.appendingPathComponent("TestFlight/icons", isDirectory: true)
+        var root = documents.appendingPathComponent("TestFlight/icons", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? root.setResourceValues(values)
         return root
     }
 
     public static func cached(appID: String) -> URL? {
-        let url = directory().appendingPathComponent(appID + ".png")
+        guard let safe = safeAppID(appID) else { return nil }
+        let url = directory().appendingPathComponent(safe + ".png")
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    private static func metaURL(appID: String) -> URL {
-        directory().appendingPathComponent(appID + ".meta.json")
+    private static func metaURL(appID: String) -> URL? {
+        guard let safe = safeAppID(appID) else { return nil }
+        return directory().appendingPathComponent(safe + ".meta.json")
     }
 
     public static func cachedAsset(appID: String) -> TFIconAsset? {
-        guard let data = try? Data(contentsOf: metaURL(appID: appID)) else { return nil }
+        guard let url = metaURL(appID: appID), let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(TFIconAsset.self, from: data)
     }
 
     public static func saveAsset(_ asset: TFIconAsset, appID: String) {
-        guard let data = try? JSONEncoder().encode(asset) else { return }
-        try? data.write(to: metaURL(appID: appID), options: .atomic)
+        guard let url = metaURL(appID: appID), let data = try? JSONEncoder().encode(asset) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     /// True when the local PNG exists, has not exceeded `cacheTTL`, and matches the known
@@ -202,7 +217,8 @@ public enum TFIcon {
             log("icon: " + appID + " 下载失败（host " + (url.host ?? "-") + "）")
             return existing
         }
-        let target = directory().appendingPathComponent(appID + ".png")
+        guard let safe = safeAppID(appID) else { return existing }
+        let target = directory().appendingPathComponent(safe + ".png")
         guard (try? data.write(to: target, options: .atomic)) != nil else { return existing }
         if var metadata = asset {
             metadata.cachedAt = Date()

@@ -14,7 +14,10 @@ crate-type = ["staticlib", "rlib"]
 idevice = { version = "=0.1.68", default-features = false, features = [
   "rustcrypto",
   "afc",
+  "heartbeat",
   "installation_proxy",
+  "misagent",
+  "springboardservices",
   "remote_pairing",
   "rsd",
   "tcp",

@@ -3,8 +3,10 @@ import UIKit
 
 struct AppDetailView: View {
     @EnvironmentObject private var store: ToolStore
+    @EnvironmentObject private var ownedState: OwnedState
     @EnvironmentObject private var apple: AppleService
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let app: StoreApp
     /// Start the primary download as soon as the page opens (search "获取").
     var autoStart = false
@@ -38,6 +40,11 @@ struct AppDetailView: View {
     /// Translations chosen in the system sheet, by version ID.
     @State private var translatedNotes: [String: String] = [:]
     @State private var translatedDescription: String?
+    @State private var translatedWhatsNew: String?
+    @State private var showWhatsNew = false
+    @State private var collapsedWhatsNewHeight: CGFloat = 0
+    @State private var fullWhatsNewHeight: CGFloat = 0
+    @State private var showingVersionHistoryNotes = false
     /// The rows on screen belong to the previous region, platform or source
     /// and are replaced as soon as the new list arrives.
     @State private var versionsStale = false
@@ -47,14 +54,13 @@ struct AppDetailView: View {
     @State private var versionsLoadID = UUID()
     @State private var showLogin = false
     @State private var reauthenticationID: String?
-    @State private var showVerification = false
-    @State private var retryVersionsAfterVerification = false
-    @State private var verifiedForRetry = false
     @State private var showDescription = false
     @State private var collapsedDescriptionHeight: CGFloat = 0
     @State private var fullDescriptionHeight: CGFloat = 0
     @State private var reloadID = 0
     @State private var retryOfficialAfterLicense = false
+    @State private var claimingLicense = false
+    @State private var claimedLicenseAccountID: String?
     @State private var loadedVersionsKey: String?
     @State private var loadedReloadID = 0
     private var versionsKey: String {
@@ -71,11 +77,19 @@ struct AppDetailView: View {
     /// placeholders so the page below doesn't jump.
     @State private var extrasLoaded = LocalResources.isPreview
     @State private var viewing: StoreService.Screenshot?
+    @State private var copiedAppID = false
+    @State private var narrowHeader = false
+    @State private var copyResetTask: Task<Void, Never>?
     @Namespace private var screenshotZoom
     @State private var developerApps: [StoreApp] = []
-    /// Listing artwork, else what a download of this app brought along
+    @State private var inAppPrices: [InAppPrice] = []
+    @State private var showAllInAppPrices = false
+    @State private var probingAvailableRegions = false
+    @State private var probedRegions: [(country: String, app: StoreApp)]?
+    @ObservedObject private var installedSnapshot = InstalledAppSnapshotStore.shared
+    /// Listing artwork, else what a download, shared index, on-device icon, or ticket brought along
     /// (delisted apps have no public listing to show).
-    private var iconURL: URL? { app.iconURL ?? store.localArtwork(app.id) }
+    private var iconURL: URL? { app.iconURL ?? store.localArtwork(app.id, bundleID: app.bundleID) }
     private var storeURL: URL? { URL(string: "https://apps.apple.com/\(store.settings.store.country.lowercased())/app/id\(app.id)") }
     private var filtered: [AppVersion] {
         let source = dateQuery.range == nil ? versions : dateQuery.matches
@@ -103,15 +117,29 @@ struct AppDetailView: View {
         return VersionService.preferredVersion(info.version, over: version.version, rejectingID: version.id)
     }
 
-    static func bundleVersionSubtitle(_ version: AppVersion, displayed: String, info: VersionMetadata?) -> String? {
+    static func bundleVersionSubtitle(
+        _ version: AppVersion,
+        displayed: String,
+        info: VersionMetadata?,
+        showBuildNumber: Bool = false
+    ) -> String? {
+        var parts: [String] = []
         if let info {
             let rawBundle = info.bundleShortVersion ??
                 ((info.bundleShortVersion == nil && (info.metadataSchema ?? 0) < VersionMetadata.currentSchema && info.version != displayed)
                     ? info.version : nil)
             if let rawBundle = rawBundle?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rawBundle.isEmpty, rawBundle != AppVersion.unknown, rawBundle != displayed {
-                return AppText.text("包内版本 \(rawBundle)")
+                parts.append(AppText.text("包内版本 \(rawBundle)"))
             }
+            if showBuildNumber,
+               let build = info.buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !build.isEmpty, build != AppVersion.unknown, build != displayed {
+                parts.append(AppText.text("构建号 \(build)"))
+            }
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: " · ")
         }
         if displayed != AppVersion.unknown && VersionService.versionPreference(displayed, rejectingID: version.id) < 2 {
             return AppText.text("仅包内版本号")
@@ -283,10 +311,18 @@ struct AppDetailView: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 CardSection {
                     header.onScrolledUnderBar { headerObserver.scrolledAway = $0 }
-                        .cardRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20))
+                        .cardRowInsets(EdgeInsets(top: 14, leading: 20, bottom: 14, trailing: 20))
+                    if showsHeaderAccountRow {
+                        headerAccountRow
+                            .cardRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
+                    }
                     infoStrip.cardRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 10, trailing: 0))
                 }
                 .padding(.bottom, 24)
+                if let primaryNote = primaryReleaseNote {
+                    whatsNewSection(primaryNote)
+                        .padding(.bottom, 24)
+                }
                 if store.settings.showAppScreenshots,
                    let shots = extrasLoaded ? extras?.screenshots : [],
                    !extrasLoaded || !shots.isEmpty {
@@ -352,27 +388,98 @@ struct AppDetailView: View {
                         else {
                             Text("关注后会记录价格变化，降价或限免时提醒你。").font(.subheadline).foregroundStyle(.secondary)
                         }
+                        if !inAppPrices.isEmpty {
+                            inAppPurchasesContent
+                        }
                         NavigationLink { RegionPriceView(app: app) } label: {
                             HStack {
                                 Label("多地区价格对比", systemImage: "globe")
                                 Spacer()
-                                Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                DisclosureChevron()
                             }
+                            .padding(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .cardRowInsets(EdgeInsets())
+                        .buttonStyle(CardRowButtonStyle())
                         .accessibilityIdentifier("detail.regionPrices")
                     } header: { sectionTitle("价格") }
                     .padding(.bottom, 24)
                 }
                 CardSection {
-                    if app.isDelisted { LabeledContent("商店状态", value: AppText.text("已下架")) }
-                    if !app.displayCategory.isEmpty { LabeledContent("类别", value: app.displayCategory) }
-                    if app.size > 0 { LabeledContent("大小", value: app.size.byteLabel) }
-                    if !app.minimumOS.isEmpty {
-                        LabeledContent("兼容性", value: AppText.text("\(store.settings.store.platform.title) \(app.minimumOS) 或更高版本"))
+                    if app.isDelisted {
+                        LabeledContent("商店状态", value: AppText.text("已下架"))
+                        if probingAvailableRegions {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在探测其他地区上架情况…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let found = probedRegions {
+                            if found.isEmpty {
+                                Text("其余主要商店地区均未上架")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(found, id: \.country) { item in
+                                    Button {
+                                        UX.feedback()
+                                        store.settings.store.country = item.country
+                                        store.infoMessage = AppText.text("已切换商店地区至 \(StoreRegions.flag(item.country)) \(StoreRegions.name(item.country))")
+                                        reloadID += 1
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Text(StoreRegions.flag(item.country))
+                                            Text(StoreRegions.name(item.country))
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            Text("切换此区")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(UX.tint)
+                                        }
+                                        .padding(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(CardRowButtonStyle())
+                                    .cardRowInsets(EdgeInsets())
+                                }
+                            }
+                        } else {
+                            Button {
+                                probeAvailableRegions()
+                            } label: {
+                                HStack {
+                                    Label("探测其他地区上架情况", systemImage: "globe")
+                                    Spacer()
+                                    DisclosureChevron()
+                                }
+                                .padding(EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(CardRowButtonStyle())
+                            .cardRowInsets(EdgeInsets())
+                            .accessibilityIdentifier("detail.probe-regions")
+                        }
                     }
-                    LabeledContent("价格", value: app.priceLabel)
+                    if let installedVersionText {
+                        LabeledContent("本机已装") {
+                            Text(verbatim: installedVersionText).monospacedDigit()
+                        }
+                    }
+                    if !app.displayCategory.isEmpty { LabeledContent("类别", value: app.displayCategory) }
+                    if app.size > 0 { LabeledContent("大小") { Text(app.size.byteLabel).monospacedDigit() } }
+                    if !app.minimumOS.isEmpty {
+                        LabeledContent("兼容性") {
+                            Text("\(store.settings.store.platform.title) \(app.minimumOS) 或更高版本")
+                                .monospacedDigit()
+                                .foregroundStyle(requiresNewerSystem ? UX.Semantic.warningText : .secondary)
+                        }
+                    }
+                    LabeledContent("价格") { Text(app.priceLabel).monospacedDigit() }
                     LabeledContent("商店地区", value: store.settings.store.country)
                     if !app.bundleID.isEmpty {
                         LabeledContent("Bundle ID") {
@@ -394,11 +501,12 @@ struct AppDetailView: View {
                     } header: { sectionTitle(extras?.developer.isEmpty == false ? "更多来自 \(extras!.developer)" : "同一开发者的其他应用") }
                 }
             }
+            .readablePageWidth(720)
             .padding(.top, 8).padding(.bottom, 24)
         }
         .compatibleScrollPhaseTracking(scrollGate)
         .toolPage()
-        .onChange(of: versionSearch) { _ in versionPageLimit = 60 }
+        .compatibleOnChange(of: versionSearch) { _ in versionPageLimit = 60 }
         .compatibleOnChange(of: versionsKey) { _ in scrollGate.reset() }
         .onDisappear { scrollGate.reset() }
         .navigationTitle("")
@@ -416,7 +524,7 @@ struct AppDetailView: View {
                 } label: {
                     Image(systemName: store.isFavorite(app) ? "bell.fill" : "bell")
                         .compatibleSymbolReplacement()
-                        .frame(minWidth: 44, minHeight: 44)
+                        .compatibleSymbolBounce(value: store.isFavorite(app))
                 }
                 .accessibilityLabel(store.isFavorite(app) ? AppText.text("取消关注") : AppText.text("关注应用"))
             }
@@ -443,29 +551,8 @@ struct AppDetailView: View {
                 reauthenticationID = nil
             })
         }
-        .sheet(isPresented: $showVerification, onDismiss: {
-            guard verifiedForRetry else {
-                retryVersionsAfterVerification = false
-                return
-            }
-            verifiedForRetry = false
-            if retryVersionsAfterVerification {
-                retryVersionsAfterVerification = false
-                reloadID += 1
-            }
-        }) {
-            if let accountID = apple.activeID {
-                ExistingAccountVerificationView(accountID: accountID, onVerified: {
-                    verifiedForRetry = true
-                })
-                .environmentObject(store)
-                .environmentObject(apple)
-            }
-        }
         .onDisappear { dateQuery.cancel() }
         .task {
-            // Getting the app needs the signing runtime; load it while the page is read.
-            if apple.active != nil, store.settings.useSignerCache { store.signer.prewarm() }
             guard autoStart, !autoStarted else { return }
             autoStarted = true
             if apple.active == nil { showLogin = true }
@@ -477,6 +564,14 @@ struct AppDetailView: View {
                     onEnqueued: reloadIfLicenseWasMissing
                 )
             }
+        }
+        .task {
+            // Wait until the push transition finishes before warming the WKWebView runtime
+            // so cold WebContent process creation never hitches the 120Hz push animation.
+            guard apple.active != nil, store.settings.useSignerCache, !autoStart else { return }
+            try? await compatSleep(milliseconds: Double(450))
+            guard !Task.isCancelled, apple.active != nil, store.settings.useSignerCache else { return }
+            store.signer.prewarm()
         }
         .task(id: versionsKey) {
             // Coming back to the page (e.g. from the Downloads tab) keeps the
@@ -505,13 +600,22 @@ struct AppDetailView: View {
             var countries = [store.settings.store.country.uppercased()]
             if !countries.contains(store.watchCountry) { countries.append(store.watchCountry) }
             if !countries.contains("CN") { countries.append("CN") }
-            let notes = await ReleaseNotesService.notes(appID: app.id, countries: countries, force: reloadID > 0)
+            let summary = await ReleaseNotesService.pageSummary(appID: app.id, countries: countries, force: reloadID > 0)
             guard !Task.isCancelled else { return }
             try? await scrollGate.waitUntilSettled()
             guard !Task.isCancelled else { return }
-            releaseNotes = notes
-            metadataBox.releaseNotesSnapshot = notes
+            releaseNotes = summary.notes
+            inAppPrices = summary.inAppPrices
+            metadataBox.releaseNotesSnapshot = summary.notes
             reconcileWithReleaseNotes()
+        }
+        .task(id: "installed-\(app.id)") {
+            guard !LocalResources.isPreview else { return }
+            installedSnapshot.refreshSilentlyIfNeeded()
+        }
+        .task(id: "detail-artwork-\(app.id)-\(apple.activeID ?? "")") {
+            guard !LocalResources.isPreview, iconURL == nil else { return }
+            await store.fetchDelistedDetailArtwork(for: app.id)
         }
         .task(id: "extras-\(app.id)-\(store.settings.store.platform.rawValue)-\(store.settings.store.country)") {
             // Demo data stays offline.
@@ -520,14 +624,28 @@ struct AppDetailView: View {
                                                             platform: store.settings.store.platform)
             guard !Task.isCancelled else { return }
             extras = found; extrasLoaded = true
+            if iconURL == nil, let art = found?.iconURL {
+                store.backfillRemoteArtwork(art, for: app.id)
+            }
             guard let developerID = found?.developerID else { developerApps = []; return }
             let apps = (try? await StoreService.developerApps(developerID, excluding: app.id, country: store.settings.store.country,
                                                              platform: store.settings.store.platform)) ?? []
             guard !Task.isCancelled else { return }
             developerApps = apps
+            let devIcons = Dictionary(apps.compactMap { item in item.iconURL.map { (item.id, $0) } }, uniquingKeysWith: { first, _ in first })
+            store.registerSharedArtwork(devIcons)
+            IconCache.prefetch(apps.prefix(8).compactMap(\.iconURL), size: 76, scope: "dev-\(app.id)")
         }
         .compatibleOnChange(of: store.settings.showAppScreenshots) { on in
             if !on { viewing = nil }
+        }
+        .sheet(isPresented: $showingVersionHistoryNotes) {
+            AppReleaseHistorySheet(
+                appName: app.name,
+                currentVersion: app.version,
+                entries: sortedReleaseHistory
+            )
+            .compatibleFormSheetSizing()
         }
         .fullScreenCover(item: $viewing) { shot in
             ScreenshotViewer(screenshots: extras?.screenshots ?? [shot], selection: shot)
@@ -542,64 +660,557 @@ struct AppDetailView: View {
         Text(text).font(.title3.weight(.bold)).foregroundStyle(.primary).textCase(nil)
     }
 
-    /// App Store product header: big icon, name, subtitle and the primary capsule.
-    private var header: some View {
-        HStack(alignment: .top, spacing: 16) {
-            AppIcon(url: iconURL, size: 112)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(app.name.isEmpty ? app.bundleID : app.name).font(.title3.weight(.bold))
-                    .lineLimit(2).minimumScaleFactor(0.85).fixedSize(horizontal: false, vertical: true)
-                if app.isDelisted {
-                    TagBadge(text: "已下架", tint: .orange)
-                } else if !app.displayCategory.isEmpty {
-                    Text(app.displayCategory).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+    /// Resolves the current version's release note from product page history, search listing, or lookup extras.
+    private var primaryReleaseNote: ReleaseNote? {
+        let currentVersion = app.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentVersion.isEmpty, let matched = releaseNotes[currentVersion], !matched.text.isEmpty {
+            return ReleaseNote(
+                version: matched.version,
+                date: matched.date ?? extras?.currentVersionReleaseDate,
+                text: matched.text
+            )
+        }
+        let fallbackText = [app.releaseNotes, extras?.releaseNotes]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        if let fallbackText {
+            return ReleaseNote(
+                version: currentVersion,
+                date: releaseNotes[currentVersion]?.date ?? extras?.currentVersionReleaseDate,
+                text: fallbackText
+            )
+        }
+        return sortedReleaseHistory.first
+    }
+
+    /// All known version release notes sorted newest-first without using `Date <= / >=`.
+    private var sortedReleaseHistory: [ReleaseNote] {
+        var byVersion: [String: ReleaseNote] = releaseNotes
+        let currentVersion = app.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentText = [app.releaseNotes, extras?.releaseNotes]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        if !currentVersion.isEmpty, let currentText {
+            if var existing = byVersion[currentVersion] {
+                if existing.text.isEmpty { existing.text = currentText }
+                if existing.date == nil { existing.date = extras?.currentVersionReleaseDate }
+                byVersion[currentVersion] = existing
+            } else {
+                byVersion[currentVersion] = ReleaseNote(
+                    version: currentVersion,
+                    date: extras?.currentVersionReleaseDate,
+                    text: currentText
+                )
+            }
+        }
+        return byVersion.values
+            .filter { !$0.text.isEmpty }
+            .sorted { lhs, rhs in
+                let lt = lhs.date?.timeIntervalSinceReferenceDate
+                let rt = rhs.date?.timeIntervalSinceReferenceDate
+                if let lt, let rt, abs(lt - rt) > 1 {
+                    return lt > rt
                 }
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(app.version.isEmpty ? "版本待查询" : "v\(app.version)")
-                        .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                        .layoutPriority(1)
-                        .accessibilityIdentifier("app.version")
-                    Spacer(minLength: 4)
-                    Button { copy(app.id) } label: {
-                        HStack(spacing: 4) {
-                            Text("ID \(app.id)").monospacedDigit().lineLimit(1)
-                            Image(systemName: "doc.on.doc")
-                        }.font(.caption).foregroundStyle(.secondary).contentShape(Rectangle())
+                if (lt != nil) != (rt != nil) {
+                    return lt != nil
+                }
+                return lhs.version.compare(rhs.version, options: .numeric) == .orderedDescending
+            }
+    }
+
+    @ViewBuilder
+    private func whatsNewSection(_ note: ReleaseNote) -> some View {
+        let displayed = translatedWhatsNew ?? note.text
+        let truncated = fullWhatsNewHeight - collapsedWhatsNewHeight > 2
+        let historyCount = sortedReleaseHistory.count
+        CardSection {
+            VStack(alignment: .leading, spacing: 8) {
+                if !note.version.isEmpty || note.date != nil {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        if !note.version.isEmpty {
+                            Text("版本 \(note.version)")
+                                .font(.subheadline.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if let date = note.date {
+                            Text(date.formatted(Self.releaseDateFormat))
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                }
+                Text(verbatim: displayed)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(showWhatsNew ? nil : 4)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .compatibleOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        if abs(collapsedWhatsNewHeight - height) > 0.5 {
+                            collapsedWhatsNewHeight = height
+                        }
+                    }
+                    .background {
+                        Text(verbatim: displayed)
+                            .font(.subheadline)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .hidden()
+                            .accessibilityHidden(true)
+                            .compatibleOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                if abs(fullWhatsNewHeight - height) > 0.5 {
+                                    fullWhatsNewHeight = height
+                                }
+                            }
+                    }
+                let translates = TranslateButton.offered(for: note.text, translation: translatedWhatsNew)
+                let showMore = !showWhatsNew && truncated
+                if showMore || showWhatsNew || translates {
+                    HStack {
+                        if showMore {
+                            Button("更多") {
+                                withAnimation(UX.Motion.layout(reduceMotion)) { showWhatsNew = true }
+                            }
+                        } else if showWhatsNew && truncated {
+                            Button("收起") {
+                                withAnimation(UX.Motion.layout(reduceMotion)) { showWhatsNew = false }
+                            }
+                        }
+                        Spacer()
+                        if translates {
+                            TranslateButton(text: note.text, translation: $translatedWhatsNew)
+                                .accessibilityIdentifier("detail.whatsnew.translate")
+                        }
+                    }
+                    .font(.subheadline)
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("App ID \(app.id)，点按复制")
-                    .accessibilityIdentifier("app.copy-id")
-                }
-                Spacer(minLength: 10)
-                HStack(spacing: 12) {
-                    primaryButton
-                    Spacer(minLength: 0)
-                    if let storeURL {
-                        CompatShareLink(item: storeURL) { Image(systemName: "square.and.arrow.up").font(.title3) }
-                            .buttonStyle(.borderless).accessibilityLabel("分享商店链接")
-                    }
-                }
-                if let account = apple.active, store.settings.store.platform.supportsIPA || store.settings.store.platform == .macOS {
-                    Text("使用 \(account.id)").font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        } header: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                sectionTitle("新功能")
+                Spacer(minLength: 8)
+                if historyCount > 1 {
+                    Button {
+                        UX.tapLight()
+                        showingVersionHistoryNotes = true
+                    } label: {
+                        Text("版本记录")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(UX.tint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("detail.whatsnew.history")
+                }
+            }
         }
+        .compatibleOnChange(of: translatedWhatsNew) { value in
+            if value != nil, truncated {
+                withAnimation(UX.Motion.layout(reduceMotion)) { showWhatsNew = true }
+            }
+        }
+        .accessibilityIdentifier("detail.whatsnew")
+    }
+
+    private var canClaimLicenseOnly: Bool {
+        guard let activeID = apple.active?.id else { return false }
+        return app.isFree
+            && !app.isDelisted
+            && claimedLicenseAccountID != activeID
+            && !store.isOwned(app.id)
+    }
+
+    private func probeAvailableRegions() {
+        guard !probingAvailableRegions else { return }
+        probingAvailableRegions = true
+        UX.tapLight()
+        let current = store.settings.store.country.uppercased()
+        let appID = app.id
+        Task {
+            let found = await StoreService.probeAvailableRegions(appID: appID, excluding: [current])
+            await MainActor.run {
+                probedRegions = found
+                probingAvailableRegions = false
+            }
+        }
+    }
+
+    private func claimFreeLicenseOnly() {
+        guard !claimingLicense, let activeID = apple.active?.id else { return }
+        claimingLicense = true
+        UX.feedback()
+        Task {
+            var retryClaimAfterCleanup = false
+            defer {
+                claimingLicense = false
+                if retryClaimAfterCleanup {
+                    Task { @MainActor in claimFreeLicenseOnly() }
+                }
+            }
+            do {
+                let newlyClaimed = try await store.claimFreeAppLicense(app)
+                claimedLicenseAccountID = activeID
+                UX.success()
+                store.infoMessage = newlyClaimed
+                    ? AppText.text("已添加到已购项目")
+                    : AppText.text("此账号已拥有该应用")
+                reloadIfLicenseWasMissing()
+            } catch AppleAuthError.reauthenticationRequired {
+                reauthenticationID = apple.activeID
+                showLogin = true
+            } catch AppleLoginError.verificationRequired {
+                retryClaimAfterCleanup = await store.performVerification(
+                    retry: { claimFreeLicenseOnly() },
+                    invokeRetryInline: false
+                )
+            } catch is CancellationError {
+            } catch {
+                store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// App Store product header: 118pt icon on the left, 2-line tail-truncated title +
+    /// single deduplicated metadata line at top, and primary action row strictly flush
+    /// with the icon's bottom edge.
+    private var header: some View {
+        let iconSize: CGFloat = narrowHeader ? 88 : 118
+        return CompatDetailHeaderLayout(spacing: narrowHeader ? 12 : 16, minVerticalGap: 8) {
+            AppIcon(url: iconURL, size: iconSize)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(app.name.isEmpty ? app.bundleID : app.name)
+                    .font(.title3.weight(.bold))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if app.isDelisted {
+                    HStack(alignment: .center, spacing: 6) {
+                        TagBadge(text: "已下架", tint: .orange)
+                        copyAppIDButton
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(app.version.isEmpty ? "版本待查询" : "v\(app.version)")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                            .accessibilityIdentifier("app.version")
+                        Text("·")
+                            .font(.footnote)
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                        copyAppIDButton
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+
+            HStack(alignment: .center, spacing: narrowHeader ? 6 : 8) {
+                primaryButton
+                Spacer(minLength: 0)
+                if canClaimLicenseOnly || claimingLicense {
+                    Button(action: claimFreeLicenseOnly) {
+                        Group {
+                            if claimingLicense {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "bag.badge.plus")
+                                    .font(.title3)
+                            }
+                        }
+                        .frame(width: 30, height: 30, alignment: .center)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(claimingLicense)
+                    .accessibilityLabel("仅添加到已购")
+                    .accessibilityIdentifier("detail.claim-license")
+                }
+                if let storeURL {
+                    CompatShareLink(item: storeURL) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.title3)
+                            .offset(y: -3.5)
+                            .frame(width: 30, height: 30, alignment: .center)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("分享商店链接")
+                }
+            }
+        }
+        .compatibleOnGeometryChange(for: Bool.self) { $0.size.width > 1 && $0.size.width < 320 } action: { isNarrow in
+            if narrowHeader != isNarrow { narrowHeader = isNarrow }
+        }
+    }
+
+    private var copyAppIDButton: some View {
+        Button { copyAppID() } label: {
+            HStack(spacing: 3) {
+                Text("ID \(app.id)")
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .truncationMode(.tail)
+                CopyFeedbackIcon(copied: copiedAppID, font: .caption, idleColor: .secondary)
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("App ID \(app.id)，点按复制")
+        .accessibilityIdentifier("app.copy-id")
+    }
+
+    private var activeAccountForHeader: AppleAccount? {
+        guard store.settings.store.platform.supportsIPA || store.settings.store.platform == .macOS else {
+            return nil
+        }
+        return apple.active
+    }
+
+    private var showsHeaderAccountRow: Bool {
+        activeAccountForHeader != nil || otherAccountOwner != nil
+    }
+
+    private func formattedHeaderAccountLabel(_ account: AppleAccount) -> String {
+        let shownActiveID = PrivacyMask.email(account.id, enabled: store.settings.privacyMode)
+        return account.trimmedNote.map { "\($0) · \(shownActiveID)" } ?? shownActiveID
+    }
+
+    @ViewBuilder
+    private var accountSwitcherMenuItems: some View {
+        ForEach(apple.accounts) { item in
+            Button {
+                if item.needsReauthentication {
+                    UX.feedback()
+                    reauthenticationID = item.id
+                    showLogin = true
+                } else {
+                    UX.feedback()
+                    apple.select(item.id)
+                }
+            } label: {
+                let entry = item.switcherMenuDisplay(
+                    nameOrder: store.settings.accountNameOrder,
+                    privacyMode: store.settings.privacyMode
+                )
+                let isCurrent = !item.needsReauthentication && item.id == apple.activeID
+                let useRegionBadge = store.settings.accountAvatarStyle == .regionCode
+                Label {
+                    Text(verbatim: entry.title)
+                } icon: {
+                    if item.needsReauthentication {
+                        Image(systemName: "person.crop.circle.badge.exclamationmark")
+                    } else if useRegionBadge, let code = entry.regionCode, !code.isEmpty {
+                        Image(uiImage: MenuRegionBadge.image(for: code, filled: isCurrent))
+                    } else {
+                        Image(systemName: isCurrent ? "checkmark" : "person.crop.circle")
+                    }
+                }
+                if let subtitle = entry.subtitle {
+                    Text(verbatim: subtitle)
+                }
+            }
+        }
+    }
+
+    /// Unified full-width account & other-account ownership row between header and info strip.
+    @ViewBuilder
+    private var headerAccountRow: some View {
+        if let otherOwner = otherAccountOwner {
+            mergedOtherOwnerRow(otherOwner, activeAccount: activeAccountForHeader)
+        } else if let account = activeAccountForHeader {
+            let activeLabel = formattedHeaderAccountLabel(account)
+            if apple.accounts.count > 1 {
+                Menu {
+                    accountSwitcherMenuItems
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.crop.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text("使用 \(activeLabel)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel(AppText.text("当前账号 \(PrivacyMask.email(account.id, enabled: store.settings.privacyMode))，点按切换账号"))
+                .accessibilityIdentifier("detail.switch-account")
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("使用 \(activeLabel)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var installedApp: NativeInstaller.InstalledApp? {
+        installedSnapshot.installedApp(storeID: app.id, bundleID: app.bundleID)
+    }
+
+    private var installedVersionText: String? {
+        guard let installed = installedApp,
+              let ver = installed.version?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !ver.isEmpty else { return nil }
+        return "v\(ver)"
+    }
+
+    private var hasInstalledUpdate: Bool {
+        guard store.settings.store.platform.supportsIPA,
+              let installed = installedApp else { return false }
+        return installedSnapshot.isAppStoreUpdateAvailable(for: app, installed: installed)
+    }
+
+    private var otherAccountOwner: AppleAccount? {
+        guard !store.isOwned(app.id) else { return nil }
+        return store.otherAccountOwners(of: app.id).first
+    }
+
+    @ViewBuilder
+    private func mergedOtherOwnerRow(_ owner: AppleAccount, activeAccount: AppleAccount?) -> some View {
+        let countryCode = StoreService.country(forStorefront: owner.storeFront)
+        let regionText = countryCode.map { "\(StoreRegions.flag($0)) \(StoreRegions.name($0))" }
+        let ownerName = owner.displayName(order: store.settings.accountNameOrder)
+        let label = regionText.map { AppText.text("已购于 \(ownerName)（\($0)）") }
+            ?? AppText.text("已购于 \(ownerName)")
+        HStack(spacing: 10) {
+            Image(systemName: "person.crop.circle.badge.checkmark")
+                .font(.subheadline)
+                .foregroundStyle(UX.tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: label)
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let activeAccount {
+                    let activeLabel = formattedHeaderAccountLabel(activeAccount)
+                    if apple.accounts.count > 1 {
+                        Menu {
+                            accountSwitcherMenuItems
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("使用 \(activeLabel)")
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(AppText.text("当前账号 \(PrivacyMask.email(activeAccount.id, enabled: store.settings.privacyMode))，点按切换账号"))
+                        .accessibilityIdentifier("detail.switch-account")
+                    } else {
+                        Text("使用 \(activeLabel)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            Button("切换账号") {
+                UX.feedback()
+                apple.select(owner.id)
+                if let code = countryCode?.uppercased(), !code.isEmpty,
+                   store.settings.store.country.uppercased() != code {
+                    store.settings.store.country = code
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderless)
+            .fixedSize()
+        }
+        .accessibilityIdentifier("detail.other-owner-banner")
+    }
+
+    @ViewBuilder
+    private var inAppPurchasesContent: some View {
+        let visibleItems = showAllInAppPrices ? inAppPrices : Array(inAppPrices.prefix(4))
+        VStack(alignment: .leading, spacing: 8) {
+            Text("App 内购买项目")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(Array(visibleItems.enumerated()), id: \.offset) { _, item in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(verbatim: item.name)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Text(verbatim: item.text)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+            }
+            if inAppPrices.count > 4 {
+                Button(showAllInAppPrices ? LocalizedStringKey("收起内购项目") : LocalizedStringKey("查看全部 \(inAppPrices.count) 项")) {
+                    UX.tapLight()
+                    withAnimation(UX.Motion.interactive(reduceMotion)) {
+                        showAllInAppPrices.toggle()
+                    }
+                }
+                .font(.footnote.weight(.medium))
+                .buttonStyle(.borderless)
+            }
+        }
+        .accessibilityIdentifier("detail.iap-list")
     }
 
     @ViewBuilder private var primaryButton: some View {
         if apple.active == nil {
             RowCapsule(title: "登录", filled: true) { showLogin = true }
         } else {
+            let idleLabel: String = !store.settings.store.platform.supportsIPA
+                ? "获取 PKG"
+                : hasInstalledUpdate ? "更新" : (app.isFree ? "获取" : "下载")
             StoreDownloadActionButton(
                 app: app,
                 versionID: app.externalVersionID,
                 marketingVersion: app.version,
-                idleTitle: store.settings.store.platform.supportsIPA ? (app.isFree ? "获取" : "下载") : "获取 PKG",
+                idleTitle: idleLabel,
                 filled: true,
                 alignment: .center,
+                minSlotHeight: 30,
                 onEnqueued: reloadIfLicenseWasMissing
             )
+            .contentShape(.contextMenuPreview, Capsule())
+            .contextMenu {
+                if canClaimLicenseOnly {
+                    Button(action: claimFreeLicenseOnly) {
+                        Label("仅添加到已购（不下载）", systemImage: "bag.badge.plus")
+                    }
+                }
+            }
             .accessibilityIdentifier(store.settings.store.platform.supportsIPA ? "detail.get" : "mac.official-pkg")
         }
     }
@@ -617,9 +1228,22 @@ struct AppDetailView: View {
         .padding(.horizontal, 8)
     }
 
+    /// True when the latest Store listing targets iOS/iPadOS and requires a newer OS
+    /// than the current device, signaling the user to pick an older build from Version History.
+    private var requiresNewerSystem: Bool {
+        let platform = store.settings.store.platform
+        guard platform == .iOS || platform == .iPadOS else { return false }
+        let minOS = app.minimumOS.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !minOS.isEmpty else { return false }
+        return VersionOrder.isNewer(minOS, than: UIDevice.current.systemVersion)
+    }
+
     private var stripItems: [InfoStripItem] {
         let platform = store.settings.store.platform
         var items: [InfoStripItem] = []
+        if !app.isFree && !app.isDelisted && !app.price.isEmpty {
+            items.append(InfoStripItem(caption: "价格", value: app.price, detail: store.settings.store.country))
+        }
         if app.rating > 0 {
             items.append(InfoStripItem(caption: "评分", value: String(format: "%.1f", app.rating),
                                        detail: String(repeating: "★", count: max(0, min(5, Int(app.rating.rounded()))))))
@@ -629,7 +1253,12 @@ struct AppDetailView: View {
             items.append(InfoStripItem(caption: "大小", value: parts.first ?? app.size.byteLabel, detail: parts.count > 1 ? parts.last : nil))
         }
         if !app.minimumOS.isEmpty {
-            items.append(InfoStripItem(caption: "兼容性", value: app.minimumOS + "+", detail: platform.title))
+            items.append(InfoStripItem(
+                caption: "兼容性",
+                value: app.minimumOS + "+",
+                detail: platform.title,
+                valueColor: requiresNewerSystem ? UX.Semantic.warningText : .primary
+            ))
         } else {
             items.append(InfoStripItem(caption: "平台", value: platform.title, symbol: platform.symbol))
         }
@@ -673,8 +1302,32 @@ struct AppDetailView: View {
         let showIcons = store.settings.showHistoryIcons
         let allowMetadata = readsMetadata
 
+        if requiresNewerSystem {
+            let osLabel = UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS" : "iOS"
+            CardSection {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(UX.Semantic.warningText)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text("当前最新版需 \(osLabel) \(app.minimumOS) 或更高版本（本机为 \(osLabel) \(UIDevice.current.systemVersion)），建议从下方历史版本选择兼容旧版下载。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.bottom, 16)
+        }
         HStack(alignment: .firstTextBaseline) {
             sectionTitle("版本历史")
+                .microHintPopover(
+                    id: .appDetailVersionHistory,
+                    message: "点按任意历史版本即可下载旧版；多账号时点上方账号名可就地切换地区",
+                    symbol: "clock.arrow.circlepath",
+                    arrowEdge: .top,
+                    when: !versions.isEmpty
+                )
             Spacer()
             RefreshButton(busy: versionsLoading) { reloadID += 1 }
                 .accessibilityIdentifier("detail.versions.refresh")
@@ -683,8 +1336,24 @@ struct AppDetailView: View {
         .padding(.bottom, 10)
 
         versionCardRow(first: true) {
-            Toggle("从 Apple 获取完整版本列表", isOn: $official).font(.subheadline)
-                .disabled(apple.active == nil)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("从 Apple 获取完整版本列表", isOn: $official).font(.subheadline)
+                    .disabled(apple.active == nil)
+                if apple.active == nil {
+                    Button {
+                        UX.tapLight()
+                        showLogin = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("登录以查看完整历史")
+                            Image(systemName: "chevron.forward").font(.caption2.weight(.semibold))
+                        }
+                        .font(.footnote.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("detail.versions.login")
+                }
+            }
         }
         if let versionError {
             versionCardRow { InlineIssue(message: versionError) { reloadID += 1 } }
@@ -703,12 +1372,31 @@ struct AppDetailView: View {
             // that appears and disappears.
             ForEach(0..<3, id: \.self) { _ in
                 versionCardRow { VersionRowSkeleton() }
+                    .transition(.opacity)
             }
         }
-        ForEach(matches.prefix(limit)) { version in
+        let visibleMatches = Array(matches.prefix(limit))
+        let displayCounts: [String: Int] = visibleMatches.reduce(into: [:]) { counts, entry in
+            let effectiveInfo = metadataBox.metadata[entry.id] ?? dateQuery.values[entry.id]
+            let resolved = Self.displayVersion(entry, info: effectiveInfo)
+            if resolved != AppVersion.unknown {
+                counts[resolved, default: 0] += 1
+            }
+        }
+        let installedStoreVersionID = installedApp?.storeVersionID
+        let downloadedVersionIDs: Set<String> = Set(
+            store.downloads.jobs.compactMap { job -> String? in
+                guard job.status == .completed, job.app.id == app.id else { return nil }
+                return job.app.externalVersionID
+            }
+        )
+        ForEach(visibleMatches) { version in
             let effectiveInfo = metadataBox.metadata[version.id] ?? dateQuery.values[version.id]
             let initialName = Self.displayVersion(version, info: effectiveInfo)
             let note = initialName != AppVersion.unknown ? releaseNotes[initialName] : nil
+            let hasDuplicateDisplayVersion = initialName != AppVersion.unknown && (displayCounts[initialName] ?? 0) > 1
+            let isInstalledRow = installedStoreVersionID == version.id
+            let isDownloadedRow = downloadedVersionIDs.contains(version.id)
             versionCardRow {
                 VersionRowView(
                     store: store,
@@ -716,6 +1404,9 @@ struct AppDetailView: View {
                     version: version,
                     initialMetadata: effectiveInfo,
                     resolvedNote: note,
+                    hasDuplicateDisplayVersion: hasDuplicateDisplayVersion,
+                    isInstalledVersion: isInstalledRow,
+                    isDownloadedVersion: isDownloadedRow,
                     cacheKey: VersionMetadataStore.key(platform: platform, appID: appID, versionID: version.id),
                     isVisualPreview: isVisualPreview,
                     isExpanded: expandedNotes.contains(version.id),
@@ -728,7 +1419,8 @@ struct AppDetailView: View {
                     scrollGate: scrollGate,
                     metadataBox: metadataBox,
                     onToggleNote: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        UX.feedback()
+                        withAnimation(UX.Motion.interactive(reduceMotion)) {
                             if expandedNotes.contains(version.id) { expandedNotes.remove(version.id) }
                             else { expandedNotes.insert(version.id) }
                         }
@@ -773,7 +1465,8 @@ struct AppDetailView: View {
         if showsExpandToggle {
             versionCardRow {
                 Button {
-                    withAnimation(.compatibleSnappy) { showAllVersions.toggle(); versionPageLimit = 60 }
+                    UX.feedback()
+                    withAnimation(UX.Motion.layout(reduceMotion)) { showAllVersions.toggle(); versionPageLimit = 60 }
                 } label: {
                     HStack {
                         Text(showAllVersions ? LocalizedStringKey("收起") : LocalizedStringKey("展开版本列表（\(matches.count) 个版本）"))
@@ -864,17 +1557,11 @@ struct AppDetailView: View {
     }
 
     private var dateActionRow: some View {
-        let search = Button { startDateQuery() } label: {
+        let search = Button { UX.tapLight(); startDateQuery() } label: {
             Text("查询")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(UX.onAccent)
-                .padding(.horizontal, 18)
-                .frame(minHeight: 32)
-                .background(UX.tint, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CapsuleButtonStyle(filled: true))
         .disabled(!canStartDateQuery)
-        .opacity(canStartDateQuery ? 1 : 0.4)
         .accessibilityIdentifier("detail.versions.date.search")
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
@@ -999,6 +1686,18 @@ struct AppDetailView: View {
     }
 
     private func copy(_ text: String) { UIPasteboard.general.string = text; store.infoMessage = AppText.text("已复制到剪贴板"); UX.feedback() }
+
+    private func copyAppID() {
+        UIPasteboard.general.string = app.id
+        UX.feedback()
+        copyResetTask?.cancel()
+        withAnimation(UX.Motion.interactive(reduceMotion)) { copiedAppID = true }
+        copyResetTask = Task { @MainActor in
+            try? await compatSleep(milliseconds: Double(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(UX.Motion.interactive(reduceMotion)) { copiedAppID = false }
+        }
+    }
     /// Returns whether the list was loaded. The previous list stays visible
     /// until the new one arrives.
     @discardableResult
@@ -1022,10 +1721,17 @@ struct AppDetailView: View {
                     result = try await store.loadVersions(for: app, force: true, official: usesApple)
                 }
                 versionNote = nil
-            } catch is AppleLicenseError {
-                // Not got by this account yet: show what is public, and say why.
-                result = try await store.loadVersions(for: app, force: force, official: false)
-                versionNote = AppText.text("此账号还没有获取这个应用，下面是公开的版本资料。获取后可查看完整列表。")
+            } catch let licenseError as AppleLicenseError {
+                // Not got by this account yet: show public versions if available,
+                // otherwise surface the real license error instead of a misleading
+                // third-party "turn on Apple version list" message.
+                if let publicVersions = try? await store.loadVersions(for: app, force: force, official: false),
+                   !publicVersions.isEmpty {
+                    result = publicVersions
+                    versionNote = AppText.text("此账号还没有获取这个应用，下面是公开的版本资料。获取后可查看完整列表。")
+                } else {
+                    throw licenseError
+                }
             } catch {
                 if usesApple, let publicVersions = try? await store.loadVersions(for: app, force: force, official: false), !publicVersions.isEmpty {
                     result = publicVersions
@@ -1041,6 +1747,12 @@ struct AppDetailView: View {
             let cached = await store.cachedVersionMetadata(app: app, versionIDs: sanitizedResult.map(\.id))
             try Task.checkCancellation()
             let platform = store.settings.store.platform
+            if iconURL == nil {
+                let iconReadyIDs = sanitizedResult.map(\.id).filter { cached[$0]?.iconAvailable == true }
+                if !iconReadyIDs.isEmpty {
+                    store.promoteCachedVersionIconIfNeeded(appID: app.id, platform: platform, versionIDs: iconReadyIDs)
+                }
+            }
             let currentApp = self.app
             for index in sanitizedResult.indices {
                 let rowID = sanitizedResult[index].id
@@ -1059,42 +1771,95 @@ struct AppDetailView: View {
                     }
                 }
             }
-            versions = sanitizedResult; versionError = nil
-            metadataBox.replaceAll([:])
-            metadataBox.versionsSnapshot = sanitizedResult
-            metadataBox.releaseNotesSnapshot = releaseNotes
-            let rowVersions = Dictionary(sanitizedResult.map { ($0.id, $0.version) }, uniquingKeysWith: { first, _ in first })
-            let rowIndices = Dictionary(sanitizedResult.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var updatedVersions = sanitizedResult
+            var nextMetadata: [String: VersionMetadata] = [:]
+            nextMetadata.reserveCapacity(cached.count)
+            let rowVersions = Dictionary(updatedVersions.map { ($0.id, $0.version) }, uniquingKeysWith: { first, _ in first })
+            let rowIndices = Dictionary(updatedVersions.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var pendingReconciliations: [(String, String, Bool)] = []
             for (id, entry) in cached {
                 let rowIndex = rowIndices[id]
                 if Self.isLegacyStaleFallback(entry.version, versionID: id, schema: entry.metadataSchema,
                                               released: entry.released, appVersion: currentApp.version,
-                                              in: sanitizedResult, cachedMetadata: cached,
+                                              in: updatedVersions, cachedMetadata: cached,
                                               rowIndex: rowIndex) {
                     continue
                 }
-                reconcileVersionDisplay(entry, for: id)
+                let row = rowIndex.map { updatedVersions[$0] } ?? AppVersion(id: id, version: AppVersion.unknown, source: "")
+                let outcome = Self.reconciledMetadataEntry(
+                    incoming: entry,
+                    version: row,
+                    rowIndex: rowIndex,
+                    currentMeta: nextMetadata[id],
+                    appVersion: currentApp.version,
+                    versions: updatedVersions,
+                    cachedMetadata: cached,
+                    releaseNotes: releaseNotes
+                ) { upgraded in
+                    pendingReconciliations.append((id, upgraded, true))
+                }
+                nextMetadata[id] = outcome.metadata
+                if let rowIndex, let nextRowVersion = outcome.resolvedVersion, updatedVersions[rowIndex].version != nextRowVersion {
+                    updatedVersions[rowIndex].version = nextRowVersion
+                }
                 if let rowVersion = rowVersions[id],
                    VersionService.versionPreference(rowVersion, rejectingID: id) >
                    VersionService.versionPreference(entry.version, rejectingID: id) {
-                    Task { await store.reconcileVersionNumber(platform: platform, appID: currentApp.id, versionID: id, version: rowVersion) }
+                    pendingReconciliations.append((id, rowVersion, false))
                 }
             }
-            reconcileWithReleaseNotes()
-            metadataBox.versionsSnapshot = versions
+            if !updatedVersions.isEmpty, !releaseNotes.isEmpty {
+                let noteUpdates = VersionService.reconcileWithReleaseNotes(
+                    versions: updatedVersions,
+                    metadata: nextMetadata,
+                    notes: Array(releaseNotes.values),
+                    appVersion: currentApp.version
+                )
+                for (id, number) in noteUpdates {
+                    if let idx = rowIndices[id], updatedVersions[idx].version != number {
+                        updatedVersions[idx].version = number
+                    }
+                    if var meta = nextMetadata[id], meta.version != number {
+                        meta.version = number
+                        nextMetadata[id] = meta
+                    }
+                    pendingReconciliations.append((id, number, true))
+                }
+            }
+            versions = updatedVersions
+            versionError = nil
+            metadataBox.replaceAll(nextMetadata)
+            metadataBox.versionsSnapshot = updatedVersions
+            metadataBox.releaseNotesSnapshot = releaseNotes
+            if !pendingReconciliations.isEmpty {
+                let appID = currentApp.id
+                let updates = pendingReconciliations
+                Task {
+                    for (versionID, versionNumber, replaceStale) in updates {
+                        await store.reconcileVersionNumber(
+                            platform: platform, appID: appID, versionID: versionID,
+                            version: versionNumber, replaceStaleDotless: replaceStale
+                        )
+                    }
+                }
+            }
             return true
         } catch is CancellationError { }
         catch AppleAuthError.reauthenticationRequired {
             if !Task.isCancelled {
                 reauthenticationID = apple.activeID
-                retryVersionsAfterVerification = false
                 showLogin = true
             }
         }
         catch AppleLoginError.verificationRequired {
             if !Task.isCancelled {
-                retryVersionsAfterVerification = true
-                showVerification = true
+                let silentlyVerified = await store.performVerification(
+                    retry: { reloadID += 1 },
+                    invokeRetryInline: false
+                )
+                if silentlyVerified, !Task.isCancelled {
+                    reloadID += 1
+                }
             }
         }
         catch {
@@ -1151,7 +1916,7 @@ struct AppDetailView: View {
 
 /// App Store style preview strip: screenshots side by side on the page
 /// background, snapping to the leading margin, with the next one peeking in.
-private struct ScreenshotStrip: View {
+struct ScreenshotStrip: View {
     /// Empty while the listing is still loading: placeholders only.
     let screenshots: [StoreService.Screenshot]
     let platform: AppPlatform
@@ -1162,19 +1927,54 @@ private struct ScreenshotStrip: View {
     /// portrait-looking link: once all are in, lay each one out by the real image.
     @State private var images: [URL: UIImage] = [:]
     @State private var failed = Set<URL>()
-    @State private var legacyWidth: CGFloat = 1
+    @State private var legacyWidth: CGFloat = ScreenshotStrip.initialLegacyWidth
+
+    private static var initialLegacyWidth: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let width = scenes.first(where: { $0.activationState == .foregroundActive })?.coordinateSpace.bounds.width
+            ?? scenes.first?.coordinateSpace.bounds.width
+            ?? 375
+        return max(320, min(width, 720))
+    }
     private var ready: Bool { !screenshots.isEmpty && screenshots.allSatisfy { images[$0.url] != nil || failed.contains($0.url) } }
-    private func aspect(_ shot: StoreService.Screenshot) -> Double {
+    private func rawAspect(_ shot: StoreService.Screenshot) -> Double {
         let fallback = (shot.aspect.isFinite && shot.aspect > 0) ? max(0.1, shot.aspect) : 0.5625
         guard ready, let image = images[shot.url], image.size.width > 0, image.size.height > 0 else { return fallback }
         let ratio = Double(image.size.width / image.size.height)
         return (ratio.isFinite && ratio > 0) ? max(0.1, ratio) : fallback
+    }
+    /// When a horizontal carousel mixes portrait and landscape screenshots (e.g. a widescreen
+    /// player screenshot inside a portrait iPhone TestFlight gallery), normalize outlier-orientation
+    /// cards to the dominant orientation's median aspect so every card shares a uniform frame height
+    /// with centered `.scaledToFill()` cropping—matching official Apple TestFlight / App Store.
+    nonisolated static func normalizedMixedOrientationAspect(rawAspects: [Double], platform: AppPlatform) -> Double? {
+        let valid = rawAspects.filter { $0.isFinite && $0 > 0 }
+        let portrait = valid.filter { $0 < 1 }.sorted()
+        let landscape = valid.filter { $0 >= 1 }.sorted()
+        guard !portrait.isEmpty, !landscape.isEmpty else { return nil }
+        let preferPortrait: Bool
+        if portrait.count != landscape.count {
+            preferPortrait = portrait.count > landscape.count
+        } else {
+            preferPortrait = (platform == .iOS)
+        }
+        let dominant = preferPortrait ? portrait : landscape
+        return dominant[dominant.count / 2]
+    }
+    private func displayAspect(_ shot: StoreService.Screenshot, normalized: Double?) -> Double {
+        let raw = rawAspect(shot)
+        guard let normalized else { return raw }
+        return (raw < 1) == (normalized < 1) ? raw : normalized
     }
     var body: some View {
         let margin = CardSection<EmptyView, EmptyView>.pageMargin
         let placeholders = screenshots.isEmpty
         // iPhone shots are portrait; iPad, Apple TV and Mac shots are mostly wide.
         let placeholderAspect = platform == .iOS ? 0.462 : platform == .iPadOS ? 1.33 : 1.6
+        let mixedNormalizedAspect = Self.normalizedMixedOrientationAspect(
+            rawAspects: screenshots.map { rawAspect($0) },
+            platform: platform
+        )
         VStack(alignment: .leading, spacing: 10) {
             // Full page width: screenshots scroll from screen edge to screen
             // edge and rest lined up with the cards.
@@ -1187,7 +1987,7 @@ private struct ScreenshotStrip: View {
                         }
                     }
                     ForEach(screenshots) { shot in
-                        let ratio = aspect(shot)
+                        let ratio = displayAspect(shot, normalized: mixedNormalizedAspect)
                         let portrait = ratio < 1
                         Button { open(shot) } label: {
                             screenshotWidth(of: ScreenshotTile(image: ready ? images[shot.url] : nil, failed: failed.contains(shot.url),
@@ -1257,8 +2057,8 @@ private struct VersionRowSkeleton: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 7) {
-                RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(width: 110, height: 15)
-                RoundedRectangle(cornerRadius: 4).fill(Color(.quaternarySystemFill)).frame(width: 170, height: 11)
+                RoundedRectangle(cornerRadius: UX.Radius.skeleton, style: .continuous).fill(Color(.tertiarySystemFill)).frame(width: 110, height: 15)
+                RoundedRectangle(cornerRadius: UX.Radius.skeleton, style: .continuous).fill(Color(.quaternarySystemFill)).frame(width: 170, height: 11)
             }
             Spacer(minLength: 8)
             Capsule().fill(Color(.tertiarySystemFill)).frame(width: 74, height: 30)
@@ -1284,84 +2084,17 @@ private struct DeviceGlyph: View {
     }
 }
 
-/// A titled group of rows on a rounded card, like an inset grouped list
-/// section, or (plain) content straight on the page.
-struct CardSection<Content: View, Header: View>: View {
-    static var pageMargin: CGFloat { 16 }
-    static var cornerRadius: CGFloat {
-        if #available(iOS 26, *) { return 26 }
-        return 10
-    }
-    var plain = false
-    @ViewBuilder var content: Content
-    @ViewBuilder var header: Header
-    init(plain: Bool = false, @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Header) {
-        self.plain = plain; self.content = content(); self.header = header()
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header.padding(.horizontal, Self.pageMargin + 20)
-            if plain { content } else {
-                _VariadicView.Tree(CardRows()) { content }
-                    .background(Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
-                    .padding(.horizontal, Self.pageMargin)
-            }
-        }
-    }
-}
-extension CardSection where Header == EmptyView {
-    init(plain: Bool = false, @ViewBuilder content: () -> Content) {
-        self.init(plain: plain, content: content) { EmptyView() }
-    }
-}
-
-private struct CardRowInsetsKey: _ViewTraitKey {
-    static var defaultValue: EdgeInsets? { nil }
-}
-extension View {
-    /// Padding of this row inside a card (default: as in a list row).
-    func cardRowInsets(_ insets: EdgeInsets) -> some View { _trait(CardRowInsetsKey.self, insets) }
-}
-
-/// Rows of a card with hairlines between them.
-private struct CardRows: _VariadicView_UnaryViewRoot {
-    func body(children: _VariadicView.Children) -> some View {
-        let last = children.last?.id
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(children) { child in
-                child
-                    .padding(child[CardRowInsetsKey.self] ?? EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                if child.id != last { Divider().padding(.leading, 20) }
-            }
-        }
-    }
-}
-
-/// Label on the left, value on the right, as in a list. The shared
-/// `LabeledContent` backport renders rows this way on all OS versions.
-
 /// Screenshots already loaded by the strip, so the full-screen view opens
 /// on them at once.
-private enum ScreenshotCache {
+enum ScreenshotCache {
     private actor Requests {
         var pending: [URL: Task<UIImage?, Never>] = [:]
         func image(_ url: URL) async -> UIImage? {
             if let image = cached(url) { return image }
             if let task = pending[url] { return await task.value }
             let task = Task.detached(priority: .utility) { () -> UIImage? in
-                guard let (data, _) = try? await URLSession.shared.data(from: url), let image = UIImage(data: data) else { return nil }
-                let pixelW = image.size.width * image.scale
-                let pixelH = image.size.height * image.scale
-                let maxDim: CGFloat = 1400
-                if max(pixelW, pixelH) > maxDim {
-                    let factor = maxDim / max(pixelW, pixelH)
-                    let target = CGSize(width: max(1, (pixelW * factor).rounded()),
-                                        height: max(1, (pixelH * factor).rounded()))
-                    return await image.byPreparingThumbnail(ofSize: target) ?? image
-                }
-                return await image.byPreparingForDisplay() ?? image
+                guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+                return ImageDownsampler.decode(data: data, maxPixelSize: 1600)
             }
             pending[url] = task
             let image = await task.value
@@ -1371,11 +2104,12 @@ private enum ScreenshotCache {
         }
     }
     private static let requests = Requests()
-    /// Decoded screenshots are large (up to 2000 px); keep a bounded amount.
+    /// Decoded screenshots are large; keep a bounded 48 MiB budget and evict in background.
     private static let cache: NSCache<NSURL, UIImage> = {
-        let cache = NSCache<NSURL, UIImage>(); cache.totalCostLimit = 96 * 1024 * 1024; return cache
+        let cache = NSCache<NSURL, UIImage>(); cache.totalCostLimit = 48 * 1024 * 1024; return cache
     }()
     static func cached(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
+    static func removeAll() { cache.removeAllObjects() }
     static func image(_ url: URL) async -> UIImage? {
         if let image = cached(url) { return image }
         return await requests.image(url)
@@ -1396,13 +2130,14 @@ private struct ScreenshotTile: View {
             }
             .animation(.easeOut(duration: 0.25), value: image != nil)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
     }
 }
 
 /// Full-screen screenshots as in the App Store: one large screenshot in the
 /// middle with its neighbours peeking in, swiped one at a time.
-private struct ScreenshotViewer: View {
+struct ScreenshotViewer: View {
     let screenshots: [StoreService.Screenshot]
     let selection: StoreService.Screenshot
     @State private var current: StoreService.Screenshot.ID?
@@ -1451,15 +2186,18 @@ private struct ScreenshotViewer: View {
                 TabView(selection: $current) {
                     ForEach(screenshots) { shot in
                         let ratio = aspect(shot)
-                        let width = max(1, min(widest, height * ratio))
+                        let availableHeight = max(1, height - 32)
+                        let width = max(1, min(widest, availableHeight * ratio))
                         ScreenshotTile(image: images[shot.url] ?? ScreenshotCache.cached(shot.url), failed: false,
                                        cornerRadius: ratio < 1 ? 28 : 18)
                             .frame(width: width, height: width / ratio)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.bottom, 28)
                             .tag(Optional(shot.id))
                     }
                 }
                 .tabViewStyle(.page(indexDisplayMode: .automatic))
+                .indexViewStyle(.page(backgroundDisplayMode: .always))
                 .padding(.top, 72).padding(.bottom, 24)
             }
         }
@@ -1469,8 +2207,19 @@ private struct ScreenshotViewer: View {
                     .frame(width: 48, height: 48).background(.regularMaterial, in: Circle())
                     .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
             }
+            .hoverEffect(.lift)
+            .keyboardShortcut(.escape, modifiers: [])
             .padding(.trailing, 16).padding(.top, 8)
             .accessibilityLabel("关闭")
+        }
+        .background {
+            HStack {
+                Button("") { stepScreenshot(-1) }.keyboardShortcut(.leftArrow, modifiers: [])
+                Button("") { stepScreenshot(1) }.keyboardShortcut(.rightArrow, modifiers: [])
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
         }
         .background(Color(.systemBackground).ignoresSafeArea())
         .task(id: screenshots.map(\.url)) {
@@ -1479,6 +2228,17 @@ private struct ScreenshotViewer: View {
             }
         }
         .onDisappear { images.removeAll() }
+    }
+
+    private func stepScreenshot(_ delta: Int) {
+        guard screenshots.count > 1 else { return }
+        let activeID = current ?? selection.id
+        guard let index = screenshots.firstIndex(where: { $0.id == activeID }) else { return }
+        let next = index + delta
+        guard screenshots.indices.contains(next) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            current = screenshots[next].id
+        }
     }
 }
 
@@ -1543,11 +2303,12 @@ private final class DetailHeaderScrollObserver: ObservableObject {
 private struct DetailToolbarPrincipalIcon: View {
     @ObservedObject var observer: DetailHeaderScrollObserver
     let url: URL?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         AppIcon(url: url, size: 30)
             .opacity(observer.scrolledAway ? 1 : 0)
-            .animation(.easeInOut(duration: 0.18), value: observer.scrolledAway)
+            .animation(UX.Motion.gentle(reduceMotion), value: observer.scrolledAway)
             .accessibilityHidden(true)
     }
 }
@@ -1656,6 +2417,9 @@ private struct VersionRowView: View {
     let version: AppVersion
     let initialMetadata: VersionMetadata?
     let resolvedNote: ReleaseNote?
+    let hasDuplicateDisplayVersion: Bool
+    let isInstalledVersion: Bool
+    let isDownloadedVersion: Bool
     let cacheKey: String
     let isVisualPreview: Bool
     let isExpanded: Bool
@@ -1712,7 +2476,12 @@ private struct VersionRowView: View {
                     // resolution through the action button's internal layout and trips iOS 27.2 beta.
                     HStack(alignment: .center, spacing: 12) { headerContent(name: name, known: known, reading: reading) }
                 }
-                if let bundleNote = AppDetailView.bundleVersionSubtitle(version, displayed: name, info: info) {
+                if let bundleNote = AppDetailView.bundleVersionSubtitle(
+                    version,
+                    displayed: name,
+                    info: info,
+                    showBuildNumber: hasDuplicateDisplayVersion
+                ) {
                     Text(verbatim: bundleNote)
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1741,7 +2510,6 @@ private struct VersionRowView: View {
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .transaction { $0.animation = nil }
         .contextMenu {
             if known {
                 Button("复制版本号", systemImage: "number") { onCopy(name) }
@@ -1757,12 +2525,38 @@ private struct VersionRowView: View {
 
     @ViewBuilder
     private func headerContent(name: String, known: Bool, reading: Bool) -> some View {
-        Text(known ? "版本 \(name)" : reading ? "版本 0.0.0" : "未知版本")
+        let titleView = Text(known ? "版本 \(name)" : reading ? "版本 0.0.0" : "未知版本")
             .font(.body.weight(.semibold))
             .redacted(reason: reading ? .placeholder : [])
+            .transaction { $0.animation = nil }
+            .lineLimit(2)
+            .minimumScaleFactor(0.85)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier("detail.version.number." + version.id)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    titleView
+                    if isInstalledVersion {
+                        TagBadge(text: "本机已装", tint: UX.tint, flexibleWidth: true)
+                    } else if isDownloadedVersion {
+                        TagBadge(text: "已下载", tint: .green, flexibleWidth: true)
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    titleView
+                    if isInstalledVersion {
+                        TagBadge(text: "本机已装", tint: UX.tint, flexibleWidth: true)
+                            .layoutPriority(1)
+                    } else if isDownloadedVersion {
+                        TagBadge(text: "已下载", tint: .green, flexibleWidth: true)
+                            .layoutPriority(1)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("detail.version.number." + version.id)
         StoreDownloadActionButton(
             app: app,
             versionID: version.id,
@@ -1793,7 +2587,7 @@ private struct VersionRowView: View {
     @ViewBuilder
     private func idNotesContent(note: ReleaseNote?) -> some View {
         Text("版本 ID \(version.id)")
-            .font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
             .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1.0 : 0.85)
             .fixedSize(horizontal: false, vertical: true)
@@ -1985,6 +2779,81 @@ private struct VersionHistoryIcon: View {
         .onDisappear {
             if image != nil { image = nil }
             loadedImageKey = nil
+        }
+    }
+}
+
+/// Sheet showing the App Store version history release notes (current + previous versions).
+private struct AppReleaseHistorySheet: View {
+    let appName: String
+    let currentVersion: String
+    let entries: [ReleaseNote]
+    @Environment(\.dismiss) private var dismiss
+    @State private var translations: [String: String] = [:]
+
+    var body: some View {
+        CompatStack {
+            List {
+                if entries.isEmpty {
+                    Section {
+                        Text("暂无历史更新日志。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section {
+                        ForEach(entries, id: \.version) { entry in
+                            let displayed = translations[entry.version] ?? entry.text
+                            let translates = TranslateButton.offered(for: entry.text, translation: translations[entry.version])
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("版本 \(entry.version)")
+                                        .font(.headline.monospacedDigit())
+                                    if !currentVersion.isEmpty && entry.version == currentVersion {
+                                        TagBadge(text: "当前", tint: UX.tint)
+                                    }
+                                    Spacer(minLength: 8)
+                                    if let date = entry.date {
+                                        Text(date.formatted(AppDetailView.releaseDateFormat))
+                                            .font(.footnote.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(verbatim: displayed)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if translates {
+                                    HStack {
+                                        Spacer()
+                                        TranslateButton(
+                                            text: entry.text,
+                                            translation: Binding(
+                                                get: { translations[entry.version] },
+                                                set: { translations[entry.version] = $0 }
+                                            )
+                                        )
+                                        .font(.footnote)
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    } header: {
+                        Text(verbatim: appName)
+                    }
+                }
+            }
+            .toolPage()
+            .navigationTitle("版本记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
     }
 }

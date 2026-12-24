@@ -254,6 +254,22 @@ final class CoreTests: XCTestCase {
             let expected = try XCTUnwrap(variant == .standard ? dual.package : dual.litePackage)
             XCTAssertEqual(components.queryItems, [URLQueryItem(name: "url", value: expected.absoluteString)])
         }
+
+        // Metadata-only manifest hosted on the `updates` branch (Afdian distribution, no direct IPA links).
+        let afdianJSON = ###"{"version":"2.3.6","published_at":"2026-12-03T12:00:00Z","page":"https://afdian.com/a/mengangs","notes":"## iPadn 2.3.6\n- 修复问题"}"###
+        let afdian = try XCTUnwrap(AppUpdateService.parse(Data(afdianJSON.utf8)))
+        XCTAssertEqual(afdian.version, "2.3.6")
+        XCTAssertEqual(afdian.page.absoluteString, "https://afdian.com/a/mengangs")
+        XCTAssertFalse(afdian.hasAnyPackage)
+        XCTAssertNil(afdian.package)
+        XCTAssertNil(afdian.litePackage)
+        XCTAssertNotNil(afdian.published)
+
+        // GitHub Contents API base64 wrapper fallback must also decode transparently.
+        let wrapped = #"{"encoding":"base64","content":"\#(Data(afdianJSON.utf8).base64EncodedString())"}"#
+        let unwrapped = try XCTUnwrap(AppUpdateService.parse(Data(wrapped.utf8)))
+        XCTAssertEqual(unwrapped.version, "2.3.6")
+        XCTAssertEqual(unwrapped.page.absoluteString, "https://afdian.com/a/mengangs")
     }
 
     func testReleaseNotesBecomeBlocksWithoutTheVersionTitle() {
@@ -296,9 +312,10 @@ final class CoreTests: XCTestCase {
     @MainActor
     func testPackagedIconChoicesMatchCurrentDevice() throws {
         typealias Selection = AppIconService.Selection
-        XCTAssertNil(Selection(style: .dimensional, theme: .dark).alternateName)
+        XCTAssertNil(Selection(style: .flat, theme: .dark).alternateName)
         XCTAssertEqual(AppIconService.systemSelection(for: nil), AppIconService.primary)
-        XCTAssertEqual(AppIconService.systemSelection(for: "AppIconDark"), AppIconService.primary)
+        XCTAssertEqual(AppIconService.systemSelection(for: "AppIconFlatDark"), AppIconService.primary)
+        XCTAssertEqual(AppIconService.systemSelection(for: "AppIconDark"), Selection(style: .dimensional, theme: .dark))
         XCTAssertEqual(Selection(style: .dimensional, theme: .automatic).alternateName, "AppIconAuto")
         XCTAssertEqual(Selection(style: .flat, theme: .automatic).alternateName, "AppIconFlat")
         XCTAssertEqual(Selection(style: .flat, theme: .light).alternateName, "AppIconFlatLight")
@@ -309,7 +326,7 @@ final class CoreTests: XCTestCase {
                 if let name = selection.alternateName { XCTAssertTrue(AppIconService.bundledAlternateIsAvailable(name), name) }
             }
         }
-        XCTAssertEqual(AppIconService.systemChoice(for: nil), .dimensional)
+        XCTAssertEqual(AppIconService.systemChoice(for: nil), .flat)
         // After an update the system may report no alternate while the Home
         // Screen still shows one: trust the remembered icon if it is bundled.
         XCTAssertEqual(AppIconService.effectiveSelection(reported: nil, remembered: "AppIconLight", isBundled: { _ in true }),
@@ -319,7 +336,7 @@ final class CoreTests: XCTestCase {
                        Selection(style: .flat, theme: .automatic))
         XCTAssertEqual(AppIconService.effectiveSelection(reported: nil, remembered: nil), AppIconService.primary)
         XCTAssertEqual(AppIconService.systemChoice(for: "AppIconFlat"), .flat)
-        XCTAssertEqual(AppIconService.systemChoice(for: "some-other-icon"), .dimensional)
+        XCTAssertEqual(AppIconService.systemChoice(for: "some-other-icon"), .flat)
         XCTAssertTrue(AppIconService.isTransientIconError(NSError(domain: NSPOSIXErrorDomain, code: 35)))
         XCTAssertFalse(AppIconService.isTransientIconError(NSError(domain: NSCocoaErrorDomain, code: 3072)))
         // Xcode thins simulator builds to the selected device. Both idioms are
@@ -578,7 +595,11 @@ final class CoreTests: XCTestCase {
         let iPadAsset = DownloadAsset(app: app, url: URL(string: "https://example.com/file.ipa")!,
                                      sinf: Data([1, 2]), metadata: metadata, externalVersionIDs: [],
                                      platform: "ipad", account: "example")
-        XCTAssertThrowsError(try PackageService.finish(staging: phoneIPA, id: UUID(), asset: iPadAsset))
+        // iPadOS runs iPhone-only IPAs (UIDeviceFamily = [1]) in compatibility mode;
+        // only incompatible non-iOS packages (such as AppleTVOS) should be rejected.
+        let iPadCompatOutcome = try PackageService.finish(staging: phoneIPA, id: UUID(), asset: iPadAsset)
+        try? FileManager.default.removeItem(at: LocalResources.packages.appendingPathComponent(iPadCompatOutcome.filename))
+        XCTAssertThrowsError(try PackageService.finish(staging: tvIPA, id: UUID(), asset: iPadAsset))
     }
 
     func testAppleMacPKGOfferRejectsMobileAndIncorrectVersions() throws {
@@ -2243,6 +2264,75 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(StoreService.catalogVersionID(data, id: "999", bundleID: "", family: "iphone"))
         XCTAssertNil(StoreService.catalogVersionID(data, id: "123", bundleID: "other.app", family: "iphone"))
         XCTAssertNil(StoreService.catalogVersionID(data, id: "123", bundleID: "", family: "appletv"))
+        XCTAssertNil(StoreService.catalogVersionID(data, id: "123", bundleID: "", family: "iphone", arcadeOnly: true))
+    }
+
+    func testArcadeOfferRequiresMatchingSubscriptionCatalogEntry() {
+        func offer(_ eligible: Bool, id: String = "123", version: String = "456") -> String? {
+            let data: [String: Any] = ["data": [["id": "123", "type": "apps", "attributes": [
+                "supportsArcade": eligible, "deviceFamilies": ["iphone"],
+                "platformAttributes": ["ios": ["bundleId": "example.game", "externalVersionId": version]]]]]]
+            return StoreService.catalogVersionID(data, id: id, bundleID: "", family: "iphone", arcadeOnly: true)
+        }
+        XCTAssertEqual(offer(true), "456")
+        XCTAssertNil(offer(false))
+        XCTAssertNil(offer(true, id: "999"))
+        XCTAssertNil(offer(true, version: "0"))
+        XCTAssertNil(offer(true, version: "invalid"))
+    }
+
+    func testNormalizedDownloadFailureAndFallbackHelpers() {
+        XCTAssertEqual(AppleService.normalizedDownloadFailure(["failureType": "9610"]), "9610")
+        XCTAssertEqual(AppleService.normalizedDownloadFailure(["metrics": ["messageCode": "2042"]]), "2042")
+        XCTAssertEqual(
+            AppleService.normalizedDownloadFailure(["customerMessage": "Redownload Unavailable with This Apple Account"]),
+            "9610"
+        )
+        XCTAssertEqual(
+            AppleService.normalizedDownloadFailure([
+                "dialog": [
+                    "message": "Redownload Unavailable with This Apple Account",
+                    "explanation": "This redownload is not available for this Apple Account either because it was bought by a different user or the item was refunded or cancelled."
+                ]
+            ]),
+            "9610"
+        )
+        XCTAssertEqual(AppleService.normalizedDownloadFailure(["customerMessage": "Sign in to the iTunes Store"]), "2042")
+        XCTAssertEqual(
+            AppleService.normalizedDownloadFailure([
+                "songList": [["URL": "https://example.invalid/app.ipa"]],
+                "customerMessage": "Sign in to the iTunes Store"
+            ]),
+            ""
+        )
+        XCTAssertTrue(AppleService.isUnavailableDownloadResponse(["customerMessage": "No Longer Available"], normalizedFailure: ""))
+        XCTAssertTrue(AppleService.isUnavailableDownloadResponse(["customerMessage": "Item No Longer Available"], normalizedFailure: ""))
+        XCTAssertFalse(AppleService.isUnavailableDownloadResponse(["customerMessage": "No Longer Available"], normalizedFailure: "9610"))
+        XCTAssertEqual(
+            AppleService.volumeStoreDownloadURL(pod: "25").absoluteString,
+            "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct"
+        )
+        XCTAssertEqual(
+            AppleService.volumeStoreDownloadURL(pod: "").absoluteString,
+            "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct"
+        )
+        XCTAssertEqual(
+            AppleService.volumeStoreDownloadURL(pod: "bad-pod").absoluteString,
+            "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct"
+        )
+    }
+
+    func testBuiltInAppVerificationAdviceIsSpecificToTheAppAndStage() {
+        func message(_ id: String, _ detail: String = "ApplicationVerificationFailed", stage: String = "install") -> String {
+            NativeInstaller.Failure(stage: stage, detail: detail, bundleID: id).localizedDescription
+        }
+        XCTAssertTrue(message("com.apple.Music").contains("系统更新"))
+        XCTAssertTrue(message("com.apple.music").contains("内置应用"))
+        XCTAssertFalse(message("com.apple.TestFlight").contains("内置应用"))
+        XCTAssertFalse(message("com.apple.music.other").contains("内置应用"))
+        XCTAssertFalse(message("com.apple.Music", stage: "upload").contains("内置应用"))
+        XCTAssertTrue(message("com.apple.Music", "Verification 0xe8008015").contains("描述文件"))
+        XCTAssertTrue(message("com.apple.Music", "DowngradeError").contains("降级"))
     }
 
     func testScreenshotsFollowPlatformAndAskForSharperRenditions() {
@@ -3613,6 +3703,215 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(sanitized.contains("code=-128"))
         XCTAssertTrue(sanitized.contains("dialog=MZCommerce.CountryMismatch"))
         XCTAssertFalse(sanitized.contains("[REDACTED]"))
+    }
+
+    func testAppleDelinquentBillingCode2021AndNativeInstallCode46() {
+        let delinquent: [String: Any] = [
+            "failureType": "2021",
+            "metrics": ["dialogId": "MZCommerce.DelinquentPurchase"]
+        ]
+        XCTAssertTrue(AppleService.isPurchaseDelinquentBillingAction(delinquent))
+        XCTAssertTrue(AppleService.isPurchaseDelinquentBillingAction(["metrics": ["dialogId": "MZCommerce.DelinquentPurchase"]]))
+        XCTAssertFalse(AppleService.isPurchaseDelinquentBillingAction(["failureType": "9610"]))
+        let mapped2021 = HTTPClient.appleFailure(["failureType": "2021"])?.errorDescription ?? ""
+        XCTAssertTrue(mapped2021.contains("2021"))
+
+        let code46 = NativeInstaller.message(
+            stage: "install",
+            detail: #"APIInternalError (Error Domain=IXErrorDomain Code=46 "A coordinated app install already exists for [com.example.app]")"#
+        )
+        XCTAssertFalse(code46.contains("IXErrorDomain"))
+        XCTAssertTrue(code46.contains("App Store"))
+    }
+
+    func testDownloadForegroundFallbackDetectsLiveContainerAndDaemonErrors() {
+        for code in [
+            NSURLErrorUnknown,
+            NSURLErrorCannotCreateFile,
+            NSURLErrorCannotWriteToFile,
+            NSURLErrorBackgroundSessionRequiresSharedContainer,
+            NSURLErrorBackgroundSessionInUseByAnotherProcess,
+            NSURLErrorBackgroundSessionWasDisconnected,
+        ] {
+            let err = NSError(domain: NSURLErrorDomain, code: code)
+            XCTAssertTrue(DownloadManager.shouldFallbackToForeground(for: err), "Expected fallback for NSURLError \(code)")
+        }
+        XCTAssertTrue(DownloadManager.shouldFallbackToForeground(for: NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
+        XCTAssertFalse(DownloadManager.shouldFallbackToForeground(for: NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)))
+        XCTAssertFalse(DownloadManager.shouldFallbackToForeground(for: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
+    }
+
+    func testAppBackupDecodesUTF8BOMFractionalDatesAndMissingOptionalCollections() throws {
+        let json = """
+        {
+          "format": 3,
+          "app": "2.3.5",
+          "created": "2026-12-03T01:23:45.678Z",
+          "settings": { "appUpdateNotifications": false }
+        }
+        """
+        var bomData = Data([0xEF, 0xBB, 0xBF])
+        bomData.append(Data(json.utf8))
+        let backup = try AppBackup.decode(bomData)
+        XCTAssertEqual(backup.format, 3)
+        XCTAssertEqual(backup.favorites.count, 0)
+        XCTAssertEqual(backup.watch.count, 0)
+        XCTAssertEqual(backup.keptVersions.count, 0)
+        XCTAssertEqual(backup.searchHistory.count, 0)
+        XCTAssertFalse(backup.settings.appUpdateNotifications)
+
+        // Default when omitted in legacy backups remains true.
+        let legacySettings = try JSONDecoder().decode(ToolSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacySettings.appUpdateNotifications)
+    }
+
+    func testDecryptFailureMapperPrefersPrimaryCryptid2EPERMOverFallbackEINVAL() {
+        let logLines = [
+            "slice[0] [--] READ/cryptid2 mremap=-1(Operation not permitted) mmap=ok pages=0/0 changed=0",
+            "slice[0] [--] READ/cryptid2+sigs mremap=-1(Operation not permitted) mmap=ok pages=0/0 changed=0",
+            "slice[0] [--] READ|EXEC/cryptid1 mremap=-1(Invalid argument) mmap=Operation not permitted pages=0/0 changed=0",
+            "slice[0] [--] READ|EXEC/cryptid1+sigs mremap=-1(Invalid argument) mmap=Operation not permitted pages=0/0 changed=0",
+        ]
+        let mapped = DecryptFailureMapper.map(error: FairPlayDecryptor.Failure.notDecryptable("failed"), logLines: logLines)
+        XCTAssertEqual(mapped.kind, .fairplayDenied)
+        XCTAssertEqual(mapped.errno, EPERM)
+    }
+
+    func testDecryptFailureMapperClassifiesUUIDUniversalSinfHighEntropy() {
+        let logLines = [
+            "SINF format: UUID universal (754 B)",
+            "slice[0] [--] READ/cryptid2 mremap=0(ok) mmap=ok pages=1699/1699 changed=1 code 0->0 entropy 8.00->8.00 139ms verdict new=ent_high/legacy=ent_high",
+            "slice[0] heuristic rejected: kernel ok, pages 1699/1699, entropy 8.00->8.00, code 0->0",
+        ]
+        let mapped = DecryptFailureMapper.map(error: FairPlayDecryptor.Failure.notDecryptable("12 个文件失败"), logLines: logLines)
+        XCTAssertEqual(mapped.kind, .unsupportedBinary)
+        XCTAssertTrue(mapped.isCertain)
+        XCTAssertNil(mapped.errno)
+        XCTAssertTrue(mapped.reason.contains("UUID"))
+        XCTAssertFalse(mapped.reason.contains("verdict new=ent_high"))
+        XCTAssertTrue(mapped.details?.contains("SINF format: UUID universal") == true)
+    }
+
+    func testDecryptFailureMapperClassifiesGenericKernelOKHighEntropy() {
+        let logLines = [
+            "SINF format: classic sinf (1032 B)",
+            "slice[0] [--] READ/cryptid2 mremap=0(ok) mmap=ok pages=100/100 changed=1 code 0->0 entropy 8.00->8.00 12ms verdict new=ent_high/legacy=ent_high",
+        ]
+        let mapped = DecryptFailureMapper.map(error: FairPlayDecryptor.Failure.notDecryptable("1 个文件失败"), logLines: logLines)
+        XCTAssertEqual(mapped.kind, .unsupportedBinary)
+        XCTAssertFalse(mapped.isCertain)
+        XCTAssertNil(mapped.errno)
+        XCTAssertFalse(mapped.reason.contains("verdict new=ent_high"))
+    }
+
+    func testSAPRuntimeErrorClassifiesLockdownModeAndWasmVariants() {
+        let disabled = SAPRuntimeError.classify(
+            NSError(domain: "WKErrorDomain", code: 4, userInfo: [
+                "WKJavaScriptExceptionMessage": "ReferenceError: Can't find variable: WebAssembly"
+            ]),
+            stage: 1
+        )
+        XCTAssertEqual(disabled, .webAssemblyDisabled)
+        XCTAssertFalse(disabled.shouldRetryWithoutWasmJIT)
+
+        let compile = SAPRuntimeError.classify(
+            NSError(domain: "WKErrorDomain", code: 4, userInfo: [
+                "WKJavaScriptExceptionMessage": "CompileError: WebAssembly.Module doesn't parse"
+            ]),
+            stage: 1
+        )
+        XCTAssertEqual(compile, .jsFailure(stage: 1, token: "wasm-compile"))
+        XCTAssertTrue(compile.shouldRetryWithoutWasmJIT)
+    }
+
+    #if canImport(TestFlightKit)
+    func testTFLocalBuildStatusDetectsUpdateWithoutDeletingOldBuild() {
+        let oldURL = URL(fileURLWithPath: "/tmp/com.example.app/100/com.example.app.ipa")
+        let newURL = URL(fileURLWithPath: "/tmp/com.example.app/200/com.example.app.ipa")
+        let oldProduct = TFProducts.Product(
+            buildID: "100", ipa: oldURL, directory: oldURL.deletingLastPathComponent(),
+            version: "1.0.0", platform: "ios", downloadedAt: nil
+        )
+        let newProduct = TFProducts.Product(
+            buildID: "200", ipa: newURL, directory: newURL.deletingLastPathComponent(),
+            version: "1.1.0", platform: "ios", downloadedAt: nil
+        )
+        XCTAssertEqual(
+            TFHomeModel.evaluateLocalBuildStatus(localProducts: [], remoteBuildID: "200", remoteShortVersion: "1.1.0"),
+            .none
+        )
+        XCTAssertEqual(
+            TFHomeModel.evaluateLocalBuildStatus(localProducts: [oldProduct], remoteBuildID: "200", remoteShortVersion: "1.1.0"),
+            .outdated(latestLocal: oldProduct)
+        )
+        XCTAssertEqual(
+            TFHomeModel.evaluateLocalBuildStatus(localProducts: [oldProduct], remoteBuildID: nil, remoteShortVersion: "1.1.0"),
+            .outdated(latestLocal: oldProduct)
+        )
+        XCTAssertEqual(
+            TFHomeModel.evaluateLocalBuildStatus(localProducts: [newProduct, oldProduct], remoteBuildID: "200", remoteShortVersion: "1.1.0"),
+            .current(newProduct)
+        )
+    }
+    #endif
+
+    func testMergeOfficialAndThirdPartyVersionsPreservesDelistedHistory() {
+        // When Apple truncates `softwareVersionExternalIdentifiers` after re-listing
+        // an app, older third-party version IDs must still be preserved in descending order.
+        let merged = ToolStore.mergeOfficialAndThirdPartyVersions(
+            appleIDs: ["897200000"],
+            thirdParty: [
+                AppVersion(id: "897200000", version: "1.14.12", source: "Timbrd"),
+                AppVersion(id: "896995535", version: "1.14.11", source: "Timbrd"),
+                AppVersion(id: "895000000", version: "1.14.10", source: "Bilin"),
+            ]
+        )
+        XCTAssertEqual(merged.map(\.id), ["897200000", "896995535", "895000000"])
+        XCTAssertEqual(merged.map(\.source), ["Apple", "Timbrd", "Bilin"])
+
+        // When third-party adds no unique IDs, Apple's exact order is preserved untouched.
+        let officialOnly = ToolStore.mergeOfficialAndThirdPartyVersions(
+            appleIDs: ["200", "100", "200"],
+            thirdParty: [AppVersion(id: "100", version: "1.0", source: "Timbrd")]
+        )
+        XCTAssertEqual(officialOnly.map(\.id), ["200", "100"])
+        XCTAssertEqual(officialOnly.map(\.source), ["Apple", "Apple"])
+    }
+
+    func testWave1VersionOrderSemVerAndPriceParsingAndSearchQueryAndCSV() throws {
+        // BUG-29: SemVer pre-release must be older than stable release of the same version.
+        XCTAssertFalse(VersionOrder.isNewer("2.5.0-beta.1", than: "2.5.0"))
+        XCTAssertTrue(VersionOrder.isNewer("2.5.0", than: "2.5.0-beta.1"))
+        XCTAssertTrue(VersionOrder.isNewer("v2.5.1", than: "2.5.0"))
+        XCTAssertFalse(VersionOrder.isNewer("2.5.0", than: "v2.5.0"))
+
+        // BUG-29: Dotted currency prefixes and 3-decimal currencies.
+        XCTAssertEqual(InAppPriceService.price("Rs. 99", currency: "INR") ?? -1, 99.0, accuracy: 0.001)
+        XCTAssertEqual(InAppPriceService.price("S/. 19.90", currency: "PEN") ?? -1, 19.90, accuracy: 0.001)
+        XCTAssertEqual(InAppPriceService.price("B/. 4.99", currency: "PAB") ?? -1, 4.99, accuracy: 0.001)
+        XCTAssertEqual(InAppPriceService.price("1.500 KD", currency: "KWD") ?? -1, 1.500, accuracy: 0.001)
+
+        // BUG-02: Oversized target prices are rejected and string formatting never traps.
+        XCTAssertNil(TargetPriceRow.value("10000000000000000000"))
+        XCTAssertFalse(TargetPriceRow.string(1e19).isEmpty)
+
+        // BUG-43: Non-ASCII App Store URLs parse cleanly on iOS 16+.
+        let parsed = try SearchQuery.parse("https://apps.apple.com/cn/app/微信/id414478124")
+        XCTAssertEqual(parsed, .appID("414478124", versionID: nil))
+
+        // BUG-45: AppUpdateService rejects path traversal versions and non-HTTPS URLs.
+        let maliciousVersion = #"{"version":"1.0/../../evil","page":"https://afdian.com/a/mengangs"}"#
+        XCTAssertNil(AppUpdateService.parse(Data(maliciousVersion.utf8)))
+        let httpRelease = #"{"tag_name":"v2.5.0","html_url":"http://evil.example/release"}"#
+        XCTAssertNil(AppUpdateService.parse(Data(httpRelease.utf8)))
+
+        // BUG-52: CSV formula injection neutralization and multi-region date parsing.
+        let csv = PurchaseExport.csv([
+            OwnedApp(id: "1", bundleID: "a.b", name: "=CMD()|calc", version: "1.0", purchaseDate: Date(timeIntervalSince1970: 1_700_000_000))
+        ])
+        XCTAssertTrue(csv.contains("'=CMD()|calc"))
+        XCTAssertNotNil(CommercePurchaseHistory.parseDate("19. Okt. 2026"))
+        XCTAssertNotNil(CommercePurchaseHistory.parseDate("19/11/2026"))
     }
 }
 

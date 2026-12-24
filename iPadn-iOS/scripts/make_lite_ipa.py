@@ -10,24 +10,20 @@ Usage: make_lite_ipa.py <standard.ipa> <lite.ipa>
 import sys
 import zipfile
 
-EXTENSION = 'Payload/iPadn.app/PlugIns/iPadnLiveActivity.appex/'
+PLUGINS_DIR = 'Payload/iPadn.app/PlugIns/'
 
 
 def make_lite(source_path: str, target_path: str) -> int:
     removed = 0
     with zipfile.ZipFile(source_path) as source, zipfile.ZipFile(target_path, 'w', zipfile.ZIP_DEFLATED) as target:
-        names = source.namelist()
-        plugins = EXTENSION.rsplit('/', 2)[0] + '/'
-        # PlugIns/ itself goes too when the extension was all it held.
-        empty = all(name == plugins or name.startswith(EXTENSION) for name in names if name.startswith(plugins))
         for item in source.infolist():
-            if item.filename.startswith(EXTENSION) or (empty and item.filename == plugins):
+            if item.filename == PLUGINS_DIR or item.filename.startswith(PLUGINS_DIR):
                 removed += 1
                 continue
             # The original entry keeps its compression and file permissions.
             target.writestr(item, source.read(item.filename))
     if removed == 0:
-        raise SystemExit('No app extension found in ' + source_path)
+        raise SystemExit('No app extensions found in ' + source_path)
     return removed
 
 

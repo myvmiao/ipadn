@@ -4,30 +4,44 @@ import UIKit
 struct DecryptLogView: View {
     let recordID: UUID
     @ObservedObject private var service = FairPlayHub.shared.service
+    @ObservedObject private var logBuffer = FairPlayHub.shared.service.logBuffer
     @ObservedObject private var records = DecryptRecordStore.shared
     @EnvironmentObject private var store: ToolStore
     @State private var warningsOnly = false
     @State private var follow = true
+    @State private var copiedLog = false
     @State private var presentation: PackageFilePresentation?
 
     private var record: DecryptRecord? { records.records.first { $0.id == recordID } }
     private var ownsLog: Bool { service.activeRecordID == recordID }
 
+    private func extractCookieValues(from header: String) -> [String] {
+        header.split(separator: ";").compactMap { field -> String? in
+            let parts = field.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            return value.count >= 6 ? value : nil
+        }
+    }
+
     private var secrets: [String] {
         let accountSecrets = store.apple.accounts.flatMap { account in
             let explicit = [account.id, account.password, account.passwordToken, account.dsid, account.cookie]
                 .filter { $0.count >= 4 }
-            let cookieValues = account.cookie.split(separator: ";").compactMap { field -> String? in
-                guard let raw = field.split(separator: "=", maxSplits: 1).last else { return nil }
-                let value = String(raw).trimmingCharacters(in: .whitespaces)
-                return value.count >= 6 ? value : nil
-            }
-            return explicit + cookieValues
+            return explicit + extractCookieValues(from: account.cookie)
         }
-        let sharedCookies = (HTTPCookieStorage.shared.cookies ?? [])
-            .map(\.value)
-            .filter { $0.count >= 6 }
-        return accountSecrets + sharedCookies
+        let liveSecrets = store.apple.liveCookieStringsForRedaction.flatMap { header -> [String] in
+            let whole = header.count >= 4 ? [header] : []
+            return whole + extractCookieValues(from: header)
+        }
+        return accountSecrets + liveSecrets
+    }
+
+    private var hasExportableContent: Bool {
+        if !lines.isEmpty { return true }
+        if let summary = record?.verificationSummary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let details = record?.failure?.details, !details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return false
     }
 
     private var lines: [FairPlayLine] {
@@ -36,21 +50,23 @@ struct DecryptLogView: View {
     }
 
     private var sanitizedExportText: String {
+        let currentSecrets = secrets
         // Each service line is a logical event and may itself contain multiple
         // untrusted lines. Sanitize before joining, preserving useful events.
         var parts: [String] = []
-        let lineText = lines.map { DiagnosticRedactor.sanitize($0.rendered, secrets: secrets) }.joined(separator: "\n")
+        let lineText = lines.map { DiagnosticRedactor.sanitize($0.rendered, secrets: currentSecrets) }.joined(separator: "\n")
         if !lineText.isEmpty { parts.append(lineText) }
         if !ownsLog || service.lines.isEmpty, let summary = record?.verificationSummary, !summary.isEmpty {
-            parts.append(DiagnosticRedactor.sanitize(summary, secrets: secrets))
+            parts.append(DiagnosticRedactor.sanitize(summary, secrets: currentSecrets))
         }
         if let details = record?.failure?.details, !details.isEmpty {
-            parts.append(DiagnosticRedactor.sanitize(details, secrets: secrets))
+            parts.append(DiagnosticRedactor.sanitize(details, secrets: currentSecrets))
         }
         return parts.joined(separator: "\n\n")
     }
 
     var body: some View {
+        let currentSecrets = secrets
         ScrollViewReader { proxy in
             List {
                 if ownsLog && !service.lines.isEmpty {
@@ -75,7 +91,7 @@ struct DecryptLogView: View {
                         Section {
                             LazyVStack(alignment: .leading, spacing: 6) {
                                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                                    Text(verbatim: DiagnosticRedactor.sanitize(line.rendered, secrets: secrets))
+                                    Text(verbatim: DiagnosticRedactor.sanitize(line.rendered, secrets: currentSecrets))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(color(for: line.kind))
                                         .textSelection(.enabled)
@@ -132,22 +148,32 @@ struct DecryptLogView: View {
                         .accessibilityLabel("回到最新")
                     }
                     Menu {
-                        Button("复制脱敏日志", systemImage: "doc.on.doc") {
+                        Button {
                             UIPasteboard.general.setItems(
                                 [["public.utf8-plain-text": DiagnosticRedactor.sanitize(sanitizedExportText, secrets: secrets)]],
                                 options: [.localOnly: true]
                             )
-                            store.infoMessage = AppText.text("已复制脱敏日志")
+                            copiedLog = true
+                            UX.feedback()
+                            store.infoMessage = AppText.text("已复制到剪贴板")
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                                copiedLog = false
+                            }
+                        } label: {
+                            Label(copiedLog ? "已复制脱敏日志" : "复制脱敏日志", systemImage: copiedLog ? "checkmark" : "doc.on.doc")
                         }
                         Button("保存脱敏日志", systemImage: "folder") { export(.save) }
                         Button("分享脱敏日志", systemImage: "square.and.arrow.up") { export(.share) }
                     } label: {
-                        Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
+                        Image(systemName: "square.and.arrow.up")
+                            .frame(minWidth: 44, minHeight: 44)
                     }
-                    .disabled(sanitizedExportText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!hasExportableContent)
                     .accessibilityLabel("导出脱敏日志")
                 }
             }
+            .compatibleOnChange(of: warningsOnly) { _ in UX.feedback() }
             .packageFilePresenter($presentation)
         }
     }

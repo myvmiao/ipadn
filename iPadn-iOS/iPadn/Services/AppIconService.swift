@@ -5,10 +5,10 @@ import Combine
 final class AppIconService: ObservableObject {
     /// Icon style.
     enum Choice: String, CaseIterable, Identifiable {
-        case dimensional, flat
+        case flat, dimensional
         var id: String { rawValue }
-        var title: String { self == .dimensional ? AppText.text("立体图标") : AppText.text("扁平图标") }
-        var preview: String { self == .dimensional ? "BrandMark" : "FlatBrandMark" }
+        var title: String { self == .flat ? AppText.text("扁平图标") : AppText.text("立体图标") }
+        var preview: String { self == .flat ? "FlatBrandMark" : "BrandMark" }
     }
     /// Light or dark icon: following the system appearance (iOS 18), or fixed.
     enum Theme: String, CaseIterable, Identifiable {
@@ -19,19 +19,20 @@ final class AppIconService: ObservableObject {
     struct Selection: Equatable {
         var style: Choice
         var theme: Theme
-        /// nil is the primary icon (立体, dark).
+        /// nil is the primary icon (扁平, dark).
         var alternateName: String? {
             switch (style, theme) {
-            case (.dimensional, .dark): return nil
-            case (.dimensional, .automatic): return "AppIconAuto"
+            case (.flat, .dark): return nil
             case (.flat, .automatic): return "AppIconFlat"
-            case (_, .light): return style == .flat ? "AppIconFlatLight" : "AppIconLight"
-            case (.flat, .dark): return "AppIconFlatDark"
+            case (.flat, .light): return "AppIconFlatLight"
+            case (.dimensional, .dark): return "AppIconDark"
+            case (.dimensional, .automatic): return "AppIconAuto"
+            case (.dimensional, .light): return "AppIconLight"
             }
         }
     }
 
-    static let primary = Selection(style: .dimensional, theme: .dark)
+    static let primary = Selection(style: .flat, theme: .dark)
     @Published private(set) var current = AppIconService.primary
     var selected: Choice { current.style }
     var theme: Theme { current.theme }
@@ -55,8 +56,8 @@ final class AppIconService: ObservableObject {
     var supported: Bool { simulatesChanges || UIApplication.shared.supportsAlternateIcons }
 
     static func systemSelection(for alternateIconName: String?) -> Selection {
-        // AppIconDark was the dark 立体 alternate before the primary icon became dark.
-        if alternateIconName == "AppIconDark" { return primary }
+        // AppIconFlatDark was the dark flat alternate before the primary icon became dark flat.
+        if alternateIconName == "AppIconFlatDark" { return primary }
         for style in Choice.allCases {
             for theme in Theme.allCases where Selection(style: style, theme: theme).alternateName == alternateIconName {
                 return Selection(style: style, theme: theme)
@@ -104,6 +105,8 @@ final class AppIconService: ObservableObject {
         let ns = error as NSError
         return ns.domain == NSPOSIXErrorDomain && ns.code == 35
     }
+
+    static let shared = AppIconService()
 
     init() { refresh() }
     func refresh() {
@@ -162,7 +165,7 @@ final class AppIconService: ObservableObject {
         // be on screen; asking for the primary would change nothing, so set
         // an alternate first.
         if choice.alternateName == nil, UIApplication.shared.alternateIconName == nil,
-           let restated = [Self.rememberedAlternate, "AppIconLight"].compactMap({ $0 }).first(where: { Self.bundledAlternateIsAvailable($0) }),
+           let restated = [Self.rememberedAlternate, "AppIconFlatLight"].compactMap({ $0 }).first(where: { Self.bundledAlternateIsAvailable($0) }),
            Self.rememberedAlternate != nil || (reapplyPrimary && choice == current) {
             _ = await request(Self.systemSelection(for: restated))
             try? await compatSleep(milliseconds: Double(800))

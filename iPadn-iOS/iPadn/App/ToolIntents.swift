@@ -1,5 +1,30 @@
 import AppIntents
 import Foundation
+import UIKit
+
+@MainActor
+private func requireUnlockedForIntent(allowInteractiveAuth: Bool) async throws {
+    let store = AppContainer.shared
+    guard store.settings.appLock, AppLock.method != .unavailable else { return }
+    AppLock.shared.configure(
+        enabled: store.settings.appLock,
+        delay: store.settings.appLockDelay,
+        appearance: store.settings.appearance,
+        launching: false
+    )
+    guard AppLock.shared.shouldRequireUnlock() else { return }
+    if allowInteractiveAuth {
+        if UIApplication.shared.applicationState != .active {
+            for _ in 0..<10 {
+                try? await compatSleep(milliseconds: Double(50))
+                if UIApplication.shared.applicationState == .active { break }
+            }
+        }
+        await AppLock.shared.unlock()
+        if !AppLock.shared.locked { return }
+    }
+    throw ToolError.message(AppText.text("请先解锁 iPadn 后再运行此快捷指令"))
+}
 
 @available(iOS 16.0, *)
 struct SearchAppIntent: AppIntent {
@@ -9,6 +34,7 @@ struct SearchAppIntent: AppIntent {
     @Parameter(title: "搜索内容") var query: String
     static var parameterSummary: some ParameterSummary { Summary("搜索 \(\.$query)") }
     @MainActor func perform() async throws -> some IntentResult {
+        try await requireUnlockedForIntent(allowInteractiveAuth: true)
         _ = try SearchQuery.parse(query)
         AppContainer.shared.selectTab(.search)
         AppContainer.shared.search(query)
@@ -24,6 +50,7 @@ struct ImportIPAIntent: AppIntent {
     @Parameter(title: "IPA 文件") var file: IntentFile
     static var parameterSummary: some ParameterSummary { Summary("导入 \(\.$file)") }
     @MainActor func perform() async throws -> some IntentResult {
+        try await requireUnlockedForIntent(allowInteractiveAuth: true)
         let store = AppContainer.shared
         store.selectTab(.downloads)
         if let url = file.fileURL { try await store.downloads.importFile(url) }
@@ -49,8 +76,17 @@ struct DownloadIPAURLIntent: AppIntent {
     @Parameter(title: "HTTPS 下载链接") var url: URL
     static var parameterSummary: some ParameterSummary { Summary("下载 \(\.$url)") }
     @MainActor func perform() async throws -> some IntentResult {
-        try AppContainer.shared.downloads.enqueueURL(url)
-        AppContainer.shared.selectTab(.downloads)
+        try await requireUnlockedForIntent(allowInteractiveAuth: true)
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              !DownloadManager.isLoopbackHost(host),
+              url.user == nil, url.password == nil else {
+            throw ToolError.message(AppText.text("请输入有效的下载链接"))
+        }
+        let store = AppContainer.shared
+        await store.downloads.loaded()
+        store.selectTab(.downloads)
+        store.externalDownloadPrompt = ExternalDownloadPrompt(url: url)
         return .result()
     }
 }
@@ -77,6 +113,7 @@ struct DownloadAppIntent: AppIntent {
     @Parameter(title: "App ID 或商店链接") var app: String
     static var parameterSummary: some ParameterSummary { Summary("下载 \(\.$app)") }
     @MainActor func perform() async throws -> some IntentResult {
+        try await requireUnlockedForIntent(allowInteractiveAuth: true)
         let store = AppContainer.shared
         guard store.apple.active != nil else { throw ToolError.message(AppText.text("请先在「账号」中登录 Apple 账号")) }
         let found = try await storeApp(app)
@@ -91,6 +128,7 @@ struct CheckUpdatesIntent: AppIntent {
     static var title: LocalizedStringResource = "检查已下载应用的更新"
     static var description = IntentDescription("对比已下载的应用与商店的最新版本，返回有新版本的应用。")
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<[String]> & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: false)
         let store = AppContainer.shared
         await store.downloads.loaded()
         await store.checkForUpdates(force: true)
@@ -109,6 +147,7 @@ struct DownloadAllUpdatesIntent: AppIntent {
     static var description = IntentDescription("检查已下载应用的更新，并把所有新版本加入下载队列。")
     static var openAppWhenRun = true
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: true)
         let store = AppContainer.shared
         await store.downloads.loaded()
         await store.checkForUpdates(force: true)
@@ -125,6 +164,7 @@ struct DownloadStatusIntent: AppIntent {
     static var title: LocalizedStringResource = "获取下载进度"
     static var description = IntentDescription("返回正在进行和等待中的下载任务及其进度。")
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<[String]> & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: false)
         let manager = AppContainer.shared.downloads
         await manager.loaded()
         let lines = manager.jobs.compactMap { job -> String? in
@@ -132,9 +172,9 @@ struct DownloadStatusIntent: AppIntent {
             let written = state?.written ?? job.downloaded, expected = max(state?.expected ?? 0, job.expected)
             let percent = (expected > 0 ? Double(written) / Double(expected) : 0).formatted(.percent.precision(.fractionLength(0)))
             switch job.status {
-            case .running, .pausing: return AppText.text("\(job.app.name)：正在下载 \(percent)%")
+            case .running, .pausing: return AppText.text("\(job.app.name)：正在下载 \(percent)")
             case .queued: return AppText.text("\(job.app.name)：等待中")
-            case .paused: return AppText.text("\(job.app.name)：已暂停 \(percent)%")
+            case .paused: return AppText.text("\(job.app.name)：已暂停 \(percent)")
             case .processing: return AppText.text("\(job.app.name)：正在处理")
             default: return nil
             }
@@ -149,6 +189,7 @@ struct PauseAllDownloadsIntent: AppIntent {
     static var title: LocalizedStringResource = "暂停全部下载"
     static var description = IntentDescription("暂停正在进行和等待中的下载，进度会保留。")
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: false)
         let manager = AppContainer.shared.downloads
         await manager.loaded()
         let count = manager.jobs.filter { $0.status == .running || $0.status == .queued }.count
@@ -162,6 +203,7 @@ struct ResumeAllDownloadsIntent: AppIntent {
     static var title: LocalizedStringResource = "继续全部下载"
     static var description = IntentDescription("继续所有已暂停的下载。")
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: false)
         let manager = AppContainer.shared.downloads
         await manager.loaded()
         let count = manager.jobs.filter { $0.status == .paused }.count
@@ -177,11 +219,82 @@ struct FollowAppIntent: AppIntent {
     @Parameter(title: "App ID 或商店链接") var app: String
     static var parameterSummary: some ParameterSummary { Summary("关注 \(\.$app)") }
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: false)
         let store = AppContainer.shared
         let found = try await storeApp(app).app
-        if store.isFavorite(found) { return .result(dialog: "\(AppText.text("已经在关注 \(found.name)"))") }
-        store.toggleFavorite(found)
+        let added = await store.follow(found)
+        if !added { return .result(dialog: "\(AppText.text("已经在关注 \(found.name)"))") }
         return .result(dialog: "\(AppText.text("已关注 \(found.name)"))")
+    }
+}
+
+enum BuiltInLoopbackOperation: String, AppEnum {
+    case turnOn
+    case turnOff
+    case toggle
+
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "内置回环操作")
+    static var caseDisplayRepresentations: [BuiltInLoopbackOperation: DisplayRepresentation] = [
+        .turnOn: "开启",
+        .turnOff: "关闭",
+        .toggle: "切换",
+    ]
+}
+
+struct SetBuiltInLoopbackIntent: AppIntent {
+    static var title: LocalizedStringResource = "设定内置回环"
+    static var description = IntentDescription("开启、关闭或切换 iPadn 内置 10.7.0.1 本机回环。可在快捷指令中先开启内置回环、再关闭「蜂窝数据」，实现无 Wi-Fi 一键原生安装准备与恢复。")
+    static var openAppWhenRun = false
+
+    @Parameter(title: "操作", default: .turnOn) var operation: BuiltInLoopbackOperation
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$operation)内置回环")
+    }
+
+    init() {
+        self.operation = .turnOn
+    }
+
+    init(operation: BuiltInLoopbackOperation) {
+        self.operation = operation
+    }
+
+    @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
+        try await requireUnlockedForIntent(allowInteractiveAuth: false)
+        guard NativeInstaller.isSystemVersionSupported else {
+            throw ToolError.message(AppText.text("原生安装需要 iOS 16.0 及以上系统。"))
+        }
+        guard BuiltInLoopbackManager.isSupported else {
+            throw ToolError.message(AppText.text("当前签名未包含网络扩展权限，无法控制内置回环。"))
+        }
+        let loopback = BuiltInLoopbackManager.shared
+        await loopback.refreshStatus()
+
+        let shouldEnable: Bool
+        switch operation {
+        case .turnOn: shouldEnable = true
+        case .turnOff: shouldEnable = false
+        case .toggle: shouldEnable = !(loopback.isConnected || loopback.isTransitioning)
+        }
+
+        if shouldEnable {
+            let ok = await loopback.startAndWait()
+            guard ok else {
+                throw ToolError.message(loopback.lastError ?? AppText.text("内置回环未能成功建立，请先在 iPadn 中授权系统 VPN 配置后再试。"))
+            }
+            let cellularOnly = await Task.detached(priority: .utility) { NativeInstaller.isCellularOnlyActive() }.value
+            if cellularOnly {
+                return .result(
+                    value: true,
+                    dialog: "\(AppText.text("已开启内置回环（当前正在使用蜂窝数据，请先关闭「蜂窝数据」再进行原生安装）"))"
+                )
+            }
+            return .result(value: true, dialog: "\(AppText.text("已开启内置回环"))")
+        } else {
+            loopback.stop()
+            return .result(value: false, dialog: "\(AppText.text("已关闭内置回环"))")
+        }
     }
 }
 
@@ -196,5 +309,7 @@ struct ToolShortcuts: AppShortcutsProvider {
                     shortTitle: "检查更新", systemImageName: "arrow.triangle.2.circlepath")
         AppShortcut(intent: DownloadStatusIntent(), phrases: ["\(.applicationName) 的下载进度"],
                     shortTitle: "下载进度", systemImageName: "arrow.down.circle")
+        AppShortcut(intent: SetBuiltInLoopbackIntent(operation: .turnOn), phrases: ["开启 \(.applicationName) 内置回环"],
+                    shortTitle: "开启内置回环", systemImageName: "network")
     }
 }

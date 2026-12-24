@@ -8,6 +8,7 @@ import UIKit
 /// and integer stage/status codes—never raw URLs, credentials, or arbitrary JS strings.
 enum SAPRuntimeError: Error, LocalizedError, Equatable {
     case jsFailure(stage: Int, token: String)
+    case webAssemblyDisabled
     case emptyResult
     case webProcessTerminated
     case loadTimeout
@@ -16,6 +17,7 @@ enum SAPRuntimeError: Error, LocalizedError, Equatable {
     var diagnosticCode: String {
         switch self {
         case .jsFailure(let stage, let token): return "error=sap-\(token); sap_stage=\(stage)"
+        case .webAssemblyDisabled: return "error=sap-wasm-disabled"
         case .emptyResult: return "error=sap-empty-result"
         case .webProcessTerminated: return "error=sap-web-terminated"
         case .loadTimeout: return "error=sap-load-timeout"
@@ -26,6 +28,7 @@ enum SAPRuntimeError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .jsFailure: return AppText.text("验证未完成，请检查网络后重试")
+        case .webAssemblyDisabled: return AppText.text("当前系统环境已禁用 WebAssembly（例如开启了「锁定模式」），请在系统「设置 › 隐私与安全性 › 锁定模式」中排除 iPadn 后重试。")
         case .emptyResult: return AppText.text("验证结果为空，请重试")
         case .webProcessTerminated: return AppText.text("验证意外中断，请重试")
         case .loadTimeout: return AppText.text("本地验证环境加载超时，请重试。")
@@ -40,6 +43,11 @@ enum SAPRuntimeError: Error, LocalizedError, Equatable {
             ns.userInfo["WKJavaScriptExceptionMessage"] as? String,
             ns.localizedDescription
         ].compactMap { $0 }.joined(separator: " ").lowercased()
+        if raw.contains("webassembly is disabled")
+            || raw.contains("can't find variable: webassembly")
+            || raw.contains("webassembly is not defined") {
+            return .webAssemblyDisabled
+        }
         let token: String
         if raw.contains("setup certificate") { token = "cert-fetch" }
         else if raw.contains("sap setup request failed") { token = "setup-http" }
@@ -48,8 +56,11 @@ enum SAPRuntimeError: Error, LocalizedError, Equatable {
         else if raw.contains("unicorn") { token = "unicorn" }
         else if raw.contains("go wasm runtime") { token = "go-runtime" }
         else if raw.contains("load script failed") { token = "script-load" }
-        else if raw.contains("out of memory") || raw.contains("wasm memory") || raw.contains("heap") { token = "oom" }
-        else if raw.contains("compileerror") || raw.contains("linkerror") || raw.contains("webassembly") { token = "wasm-runtime" }
+        else if raw.contains("out of memory") || raw.contains("wasm memory") || raw.contains("heap") || raw.contains("enough memory") { token = "oom" }
+        else if raw.contains("compileerror") { token = "wasm-compile" }
+        else if raw.contains("linkerror") { token = "wasm-link" }
+        else if raw.contains("runtimeerror") && raw.contains("webassembly") { token = "wasm-trap" }
+        else if raw.contains("webassembly") { token = "wasm-runtime" }
         else if raw.contains("typeerror") { token = "js-type" }
         else if raw.contains("rangeerror") { token = "js-range" }
         else if raw.contains("syntaxerror") { token = "js-syntax" }
@@ -59,6 +70,17 @@ enum SAPRuntimeError: Error, LocalizedError, Equatable {
         else if ns.domain == NSURLErrorDomain { token = "url-\(ns.code)" }
         else { token = "js-\(ns.code)" }
         return .jsFailure(stage: stage, token: token)
+    }
+
+    var shouldRetryWithoutWasmJIT: Bool {
+        switch self {
+        case .jsFailure(_, let token):
+            return ["wasm-runtime", "wasm-compile", "wasm-link", "wasm-trap", "unicorn", "oom"].contains(token)
+        case .webProcessTerminated:
+            return true
+        case .webAssemblyDisabled, .emptyResult, .loadTimeout, .executionTimeout:
+            return false
+        }
     }
 }
 
@@ -70,7 +92,7 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     @Published private(set) var stage = AppText.text("准备本地环境")
     @Published private(set) var stageIndex = 0
     @Published private(set) var startedAt = Date()
-    let server = LoopbackServer()
+    let server = LoopbackServer(enableSAPRuntime: true)
     private var operationID: UUID?
     private var navigation: CheckedContinuation<Void, Error>?
     private var evaluation: CheckedContinuation<String, Error>?
@@ -79,6 +101,7 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     private var signatureCache: [String: String] = [:]
     private var kbCache: [String: String] = [:]
     private var storeProofRecords: [String: StoreProofRecord]?
+    private var storeProofLoadFailed = false
     private var cacheRevision = UUID()
     private var reusableWebView: WKWebView?
     private var reusableBase: URL?
@@ -182,9 +205,15 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
 
     private func currentStoreRecords() -> [String: StoreProofRecord] {
         if let loaded = storeProofRecords { return loaded }
-        let loaded = StoreProofStore.load()
-        storeProofRecords = loaded
-        return loaded
+        switch StoreProofStore.loadChecked() {
+        case .loaded(let loaded):
+            storeProofLoadFailed = false
+            storeProofRecords = loaded
+            return loaded
+        case .failed:
+            storeProofLoadFailed = true
+            return [:]
+        }
     }
 
     private func record(for normalizedGUID: String) -> StoreProofRecord {
@@ -197,7 +226,17 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     }
 
     private func saveRecord(_ record: StoreProofRecord, for normalizedGUID: String) {
+        if storeProofLoadFailed {
+            switch StoreProofStore.loadChecked() {
+            case .loaded(let loaded):
+                storeProofLoadFailed = false
+                storeProofRecords = loaded
+            case .failed:
+                return
+            }
+        }
         var all = currentStoreRecords()
+        guard !storeProofLoadFailed else { return }
         var updated = record
         updated.updatedAt = Date()
         all[normalizedGUID] = updated
@@ -206,11 +245,21 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     }
 
     func restoreStoreProofRecords(_ imported: [String: StoreProofRecord], preferImported: Bool) {
+        if storeProofLoadFailed {
+            switch StoreProofStore.loadChecked() {
+            case .loaded(let loaded):
+                storeProofLoadFailed = false
+                storeProofRecords = loaded
+            case .failed:
+                return
+            }
+        }
         var merged = currentStoreRecords()
+        guard !storeProofLoadFailed else { return }
         for (rawKey, record) in imported {
             let key = AccountBackupService.normalizedDeviceGUID(rawKey) ?? rawKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard !key.isEmpty, !record.identifier.isEmpty else { continue }
-            if let existing = merged[key], !preferImported, existing.updatedAt > record.updatedAt {
+            if merged[key] != nil, !preferImported {
                 continue
             }
             merged[key] = record
@@ -277,6 +326,8 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
 
     private enum RuntimeRetry: Error { case coldStart }
 
+    private var disableWasmJIT = false
+
     func execute(title: String, script: String, arguments: [String: Any], timeoutSeconds: UInt64 = 180, reuseRuntime: Bool = true) async throws -> String {
         do {
             return try await executeAttempt(title: title, script: script, arguments: arguments, timeoutSeconds: timeoutSeconds, reuseRuntime: reuseRuntime)
@@ -285,6 +336,12 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             // can acquire it. Retrying inside that attempt deadlocks on itself.
             try Task.checkCancellation()
             if error is RuntimeRetry {
+                return try await executeAttempt(title: title, script: script, arguments: arguments, timeoutSeconds: timeoutSeconds, reuseRuntime: false)
+            }
+            if !disableWasmJIT, let runtimeError = error as? SAPRuntimeError, runtimeError.shouldRetryWithoutWasmJIT {
+                disableWasmJIT = true
+                InstallLog.shared.add("sap: retrying in interpreter mode (sapWasmJit=false) after \(runtimeError.diagnosticCode)")
+                discardIdleRuntime()
                 return try await executeAttempt(title: title, script: script, arguments: arguments, timeoutSeconds: timeoutSeconds, reuseRuntime: false)
             }
             let ns = error as NSError
@@ -341,11 +398,12 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             armTimeout(id: id, seconds: timeoutSeconds, error: SAPRuntimeError.executionTimeout)
             var values = arguments
             values["proxy"] = base.appendingPathComponent("proxy").absoluteString
+            let effectiveScript = disableWasmJIT ? "globalThis.sapWasmJit = false;\n" + script : script
             let result: String
             do {
                 result = try await withCheckedThrowingContinuation { continuation in
                     evaluation = continuation
-                    web.callAsyncJavaScript(script, arguments: values, in: nil, in: .page) { [weak self] result in
+                    web.callAsyncJavaScript(effectiveScript, arguments: values, in: nil, in: .page) { [weak self] result in
                         Task { @MainActor in
                             guard let self, self.operationID == id, let continuation = self.evaluation else { return }
                             self.evaluation = nil
@@ -468,7 +526,7 @@ final class SAPSigner: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     func prewarm() {
         guard operationID == nil, waiters.isEmpty, reusableWebView == nil,
               UIApplication.shared.applicationState == .active else { return }
-        Task { _ = try? await execute(title: "准备验证组件", script: "return 'ready';", arguments: [:], timeoutSeconds: 30) }
+        Task { _ = try? await execute(title: AppText.text("准备验证组件"), script: "return 'ready';", arguments: [:], timeoutSeconds: 30) }
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.webView === webView, operationID != nil, let index = message.body as? Int, (1...2).contains(index) else { return }

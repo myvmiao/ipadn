@@ -42,6 +42,21 @@ struct TFAccountStore {
         apple.accounts.map(Self.makeIdentity)
     }
 
+    /// Lightweight identity summaries without per-row disk jar or Keychain reads,
+    /// safe to evaluate inside SwiftUI `body`.
+    var accountSummaries: [TFAccountIdentity] {
+        apple.accounts.map { account in
+            TFAccountIdentity(
+                email: account.id,
+                dsid: account.dsid,
+                displayName: account.name,
+                hasValidSession: account.hasValidSession,
+                hasTFJarSnapshot: false,
+                hasPersistedTFSession: false
+            )
+        }
+    }
+
     func account(for email: String) -> AppleAccount? {
         let normalized = AppleAccount.normalizedIdentifier(email)
         return apple.accounts.first {
@@ -50,7 +65,11 @@ struct TFAccountStore {
     }
 
     func activate(_ email: String) {
-        apple.select(email)
+        if let matched = account(for: email) {
+            apple.select(matched.id)
+        } else {
+            apple.select(email)
+        }
     }
 
     /// True when both sides have a non-empty DSID and they disagree. Callers must surface

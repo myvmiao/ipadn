@@ -285,7 +285,7 @@ final class AccountBackupTests: XCTestCase {
         XCTAssertEqual(decoded.accountSessions?.first?.passwordToken, "alice-secret-token")
         XCTAssertEqual(decoded.accountSessions?.first?.password, "alice-password")
         XCTAssertEqual(decoded.accountSessions?.first?.dsid, "999999")
-        XCTAssertEqual(decoded.storeProofRecords?["a1b2c3d4e5f6"]?.identifier, "0123456789abcdef")
+        XCTAssertEqual(decoded.storeProofRecords?["A1B2C3D4E5F6"]?.identifier, "0123456789abcdef")
         XCTAssertTrue(decoded.includesSensitiveCredentials)
 
         // Merge: skipExisting preserves existing local account while adding new full accounts cleanly
@@ -374,8 +374,80 @@ final class AccountBackupTests: XCTestCase {
 
         let decoded = try AppBackup.decode(backup.encoded())
         XCTAssertEqual(decoded.storeProofRecords?.count, 1)
-        let record = try XCTUnwrap(decoded.storeProofRecords?["a1b2c3d4e5f6"])
+        let record = try XCTUnwrap(decoded.storeProofRecords?["A1B2C3D4E5F6"])
         XCTAssertEqual(record.identifier, "0123456789abcdef")
         XCTAssertEqual(record.files, ["adi.pb": "AQIDBA=="])
+    }
+
+    func testWave1EmptyDSIDSpliceBlockedAndStoreProofBase64Validated() throws {
+        // BUG-24: An imported entry with empty dsid must NOT splice cookie/passwordToken onto a local DSID-bound account.
+        let localExisting = AppleAccount(
+            id: "alice@example.com",
+            name: "Alice",
+            password: "local-pw",
+            cookie: "mz_at0-111=local-cookie",
+            dsid: "111",
+            passwordToken: "local-token",
+            storeFront: "143465",
+            fullStoreFront: "143465-19,29"
+        )
+        let partialImport = AccountSessionEntry(
+            id: "ALICE@example.com",
+            name: "Injected",
+            password: "new-pw",
+            cookie: "mz_at0-999=injected-cookie",
+            dsid: "",
+            passwordToken: "injected-token",
+            storeFront: "143441"
+        )
+        let merged = AccountBackupService.merge(entries: [partialImport], into: [localExisting], policy: .overwriteExisting)
+        XCTAssertEqual(merged.mergedAccounts[0].dsid, "111")
+        XCTAssertEqual(merged.mergedAccounts[0].cookie, "mz_at0-111=local-cookie")
+        XCTAssertEqual(merged.mergedAccounts[0].passwordToken, "local-token")
+
+        // BUG-24: Conflicting DSID without full valid session must not overwrite profile/storeFront either.
+        let conflictingNoSession = AccountSessionEntry(
+            id: "alice@example.com",
+            name: "SpoofedName",
+            password: "",
+            cookie: "mz_at0-222=spoof",
+            dsid: "222",
+            passwordToken: "",
+            storeFront: "143441"
+        )
+        let conflictMerged = AccountBackupService.merge(entries: [conflictingNoSession], into: [localExisting], policy: .overwriteExisting)
+        XCTAssertEqual(conflictMerged.mergedAccounts[0].name, "Alice")
+        XCTAssertEqual(conflictMerged.mergedAccounts[0].storeFront, "143465")
+        XCTAssertEqual(conflictMerged.mergedAccounts[0].cookie, "mz_at0-111=local-cookie")
+
+        // BUG-51: Case-variant GUIDs collapse to uppercase key and invalid base64 files are dropped.
+        let cleaned = AccountBackupService.sanitizedStoreProofRecords([
+            "a1b2c3d4e5f6": StoreProofRecord(identifier: "0123456789abcdef", files: ["good.pb": "AQID", "bad.pb": "!!!not-base64!!!"]),
+            "A1B2C3D4E5F6": StoreProofRecord(identifier: "0123456789abcdef", files: ["good.pb": "AQID"])
+        ])
+        XCTAssertEqual(cleaned?.count, 1)
+        XCTAssertEqual(cleaned?["A1B2C3D4E5F6"]?.files, ["good.pb": "AQID"])
+
+        #if canImport(CryptoKit) && canImport(CommonCrypto)
+        // BUG-36: Oversized salt (> 64 B) and excessive iterations (> 1_000_000) are rejected.
+        let oversizedSaltEnvelope = EncryptedBackupEnvelope(
+            iterations: 210_000,
+            salt: Data(repeating: 0xAA, count: 128).base64EncodedString(),
+            payload: Data(repeating: 0xBB, count: 64).base64EncodedString()
+        )
+        let encSaltData = try JSONEncoder().encode(oversizedSaltEnvelope)
+        XCTAssertThrowsError(try BackupCrypto.decrypt(encSaltData, password: "test")) { error in
+            XCTAssertEqual(error as? AccountBackupError, .invalidFormat)
+        }
+        let highIterEnvelope = EncryptedBackupEnvelope(
+            iterations: 1_500_000,
+            salt: Data(repeating: 0xAA, count: 16).base64EncodedString(),
+            payload: Data(repeating: 0xBB, count: 64).base64EncodedString()
+        )
+        let encIterData = try JSONEncoder().encode(highIterEnvelope)
+        XCTAssertThrowsError(try BackupCrypto.decrypt(encIterData, password: "test")) { error in
+            XCTAssertEqual(error as? AccountBackupError, .encryptedUnsupported)
+        }
+        #endif
     }
 }

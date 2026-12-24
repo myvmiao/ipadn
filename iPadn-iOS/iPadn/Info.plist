@@ -60,16 +60,30 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>itms-services</string>
+		<string>feather</string>
+		<string>ksign</string>
+		<string>sidestore</string>
+		<string>altstore</string>
+		<string>apple-magnifier</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
+		<string>processing</string>
 		<string>audio</string>
+		<string>location</string>
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>app.local.iPadn.update-check</string>
+		<string>app.local.iPadn.download.*</string>
 	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>仅用于在后台下载时维持灵动岛实时进度刷新（突破系统 30 秒限制），iPadn 不会读取、保存或上传你的位置信息。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>仅用于在后台下载时维持灵动岛实时进度刷新（突破系统 30 秒限制），iPadn 不会读取、保存或上传你的位置信息。</string>
+	<key>NSLocationDefaultAccuracyReduced</key>
+	<true/>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
@@ -220,7 +234,21 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.apple.itunes.ipa</string>
-				<string>public.zip-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>配对文件</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.ipadn.rppairing</string>
+				<string>com.apple.mobiledevicepairing</string>
+				<string>com.apple.property-list</string>
+				<string>public.xml</string>
 			</array>
 		</dict>
 	</array>
@@ -240,6 +268,26 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>ipa</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.ipadn.rppairing</string>
+			<key>UTTypeDescription</key>
+			<string>Remote Pairing File</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.property-list</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rppairing</string>
+					<string>mobiledevicepairing</string>
+					<string>pairing</string>
 				</array>
 			</dict>
 		</dict>

@@ -6,20 +6,45 @@ final class NativeInstallerTests: XCTestCase {
         try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0)
     }
 
-    func testPairingFileValidationAcceptsOnlyRemotePairingFiles() throws {
+    func testPairingFileValidationMatchesOSVersionFormat() throws {
         let key = Data(repeating: 7, count: 32)
-        XCTAssertNoThrow(try NativeInstaller.validatePairingFile(plist(["public_key": key, "private_key": key, "identifier": "host"])))
-        // The optional key some tools add must not be rejected.
-        XCTAssertNoThrow(try NativeInstaller.validatePairingFile(plist(["public_key": key, "private_key": key, "identifier": "host", "alt_irk": Data(count: 16)])))
+        let ios174 = OperatingSystemVersion(majorVersion: 17, minorVersion: 4, patchVersion: 0)
+        let ios165 = OperatingSystemVersion(majorVersion: 16, minorVersion: 5, patchVersion: 0)
+        let rppairing = try plist(["public_key": key, "private_key": key, "identifier": "host"])
+        let classic = try plist([
+            "HostCertificate": Data(repeating: 1, count: 16),
+            "HostPrivateKey": Data(repeating: 2, count: 16),
+            "RootCertificate": Data(repeating: 3, count: 16),
+            "DeviceCertificate": Data(repeating: 4, count: 16),
+            "HostID": "HOST-1",
+            "SystemBUID": "BUID-1"
+        ])
 
-        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(Data("not a plist".utf8)))
-        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["public_key": Data(count: 31), "private_key": key, "identifier": "host"])))
-        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["public_key": key, "private_key": key, "identifier": ""])))
-        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["public_key": key, "identifier": "host"])))
-        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(Data(count: 64 * 1024 + 1)))
-        // A lockdown pairing file gets its own explanation.
-        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["HostCertificate": Data(count: 8), "HostID": "x"]))) { error in
-            XCTAssertTrue(error.localizedDescription.contains("旧格式"))
+        XCTAssertEqual(NativeInstaller.detectPairingFileFormat(rppairing), .remotePairing)
+        XCTAssertEqual(NativeInstaller.detectPairingFileFormat(classic), .classicLockdown)
+
+        // iOS 17.4+ accepts both RPPairing (loopback) and classic lockdown (Wi-Fi direct).
+        XCTAssertEqual(try NativeInstaller.validatePairingFile(rppairing, for: ios174), .remote)
+        XCTAssertEqual(try NativeInstaller.validatePairingFile(plist(["public_key": key, "private_key": key, "identifier": "host", "alt_irk": Data(count: 16)]), for: ios174), .remote)
+        XCTAssertEqual(try NativeInstaller.validatePairingFile(classic, for: ios174), .classic)
+
+        // iOS 16.0–17.3 requires classic lockdown pairing file.
+        XCTAssertEqual(try NativeInstaller.validatePairingFile(classic, for: ios165), .classic)
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(rppairing, for: ios165)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("17.4+"))
+        }
+
+        // Malformed files and incomplete classic pair records are rejected on all versions.
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(Data("not a plist".utf8), for: ios174))
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["public_key": Data(count: 31), "private_key": key, "identifier": "host"]), for: ios174))
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["public_key": key, "private_key": key, "identifier": ""]), for: ios174))
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["public_key": key, "identifier": "host"]), for: ios174))
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(Data(count: 64 * 1024 + 1), for: ios174))
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["HostCertificate": Data(count: 8), "HostID": "x"]), for: ios174)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("经典配对"))
+        }
+        XCTAssertThrowsError(try NativeInstaller.validatePairingFile(plist(["HostCertificate": Data(count: 8), "HostID": "x"]), for: ios165)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("经典配对"))
         }
     }
 
@@ -79,6 +104,8 @@ final class NativeInstallerTests: XCTestCase {
 
     func testFailureMessagesNameWhatTheUserCanFix() {
         XCTAssertTrue(NativeInstaller.message(stage: "connect", detail: "timed out").contains("LocalDevVPN"))
+        XCTAssertTrue(NativeInstaller.message(stage: "pairing", detail: "timed out").contains("无需反复重新配对"))
+        XCTAssertTrue(NativeInstaller.message(stage: "pairing", detail: "PairVerifyFailed").contains("配对码"))
         XCTAssertTrue(NativeInstaller.message(stage: "install", detail: "ApplicationVerificationFailed").contains("验证"))
         XCTAssertTrue(NativeInstaller.message(stage: "install", detail: "DowngradeError").contains("降级"))
         XCTAssertTrue(NativeInstaller.message(stage: "upload", detail: "NoSpace").contains("存储空间"))
@@ -182,12 +209,29 @@ final class NativeInstallerTests: XCTestCase {
         XCTAssertNil(cache.freshEntry(now: t0))
     }
 
-    func testNativeInstallerRequiresiOS17Point4OrLater() {
-        XCTAssertFalse(NativeInstaller.isSystemVersionSupported(OperatingSystemVersion(majorVersion: 16, minorVersion: 4, patchVersion: 0)))
-        XCTAssertFalse(NativeInstaller.isSystemVersionSupported(OperatingSystemVersion(majorVersion: 17, minorVersion: 3, patchVersion: 1)))
-        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(OperatingSystemVersion(majorVersion: 17, minorVersion: 4, patchVersion: 0)))
-        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(OperatingSystemVersion(majorVersion: 18, minorVersion: 0, patchVersion: 0)))
-        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1)))
+    func testNativeInstallerSupportsClassicLockdownOn16To17Point3AndRSDOn17Point4Plus() {
+        let ios157 = OperatingSystemVersion(majorVersion: 15, minorVersion: 7, patchVersion: 0)
+        let ios160 = OperatingSystemVersion(majorVersion: 16, minorVersion: 0, patchVersion: 0)
+        let ios164 = OperatingSystemVersion(majorVersion: 16, minorVersion: 4, patchVersion: 0)
+        let ios173 = OperatingSystemVersion(majorVersion: 17, minorVersion: 3, patchVersion: 1)
+        let ios174 = OperatingSystemVersion(majorVersion: 17, minorVersion: 4, patchVersion: 0)
+        let ios180 = OperatingSystemVersion(majorVersion: 18, minorVersion: 0, patchVersion: 0)
+        let ios270 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1)
+
+        XCTAssertFalse(NativeInstaller.isSystemVersionSupported(ios157))
+        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(ios160))
+        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(ios164))
+        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(ios173))
+        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(ios174))
+        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(ios180))
+        XCTAssertTrue(NativeInstaller.isSystemVersionSupported(ios270))
+
+        XCTAssertFalse(NativeInstaller.usesRemotePairing(ios160))
+        XCTAssertFalse(NativeInstaller.usesRemotePairing(ios164))
+        XCTAssertFalse(NativeInstaller.usesRemotePairing(ios173))
+        XCTAssertTrue(NativeInstaller.usesRemotePairing(ios174))
+        XCTAssertTrue(NativeInstaller.usesRemotePairing(ios180))
+        XCTAssertTrue(NativeInstaller.usesRemotePairing(ios270))
     }
 
     func testRemotePairingPortRejectsPeerLANAddresses() {
@@ -214,5 +258,181 @@ final class NativeInstallerTests: XCTestCase {
                 XCTAssertFalse(error.localizedDescription.isEmpty)
             }
         }
+    }
+
+    @MainActor
+    func testInstalledAppCatalogVerifiesAuthoritativeExternalVersionIDForMismatchedVersionSchemes() async {
+        // ICBC reports CFBundleShortVersionString "3.1.60" locally while App Store displays "11.1.1.1.0",
+        // yet both share the exact same softwareVersionExternalIdentifier ("895799939").
+        let icbcListing = StoreApp(
+            id: "423514795",
+            name: "中国工商银行",
+            bundleID: "com.icbc.iphoneclient",
+            version: "11.1.1.1.0",
+            externalVersionID: nil
+        )
+        let catalog = InstalledAppCatalog(
+            fetch: { _, _ in ["423514795": icbcListing] },
+            fetchExternalVersionIDs: { ids, _ in
+                XCTAssertEqual(ids, ["423514795"])
+                return ["423514795": "895799939"]
+            }
+        )
+        await catalog.load(
+            ids: ["423514795"],
+            country: "CN",
+            installedCandidates: ["423514795": (version: "3.1.60", versionID: "895799939")]
+        )
+        var installed = NativeInstaller.InstalledApp(installed: true)
+        installed.bundleID = "com.icbc.iphoneclient"
+        installed.version = "3.1.60"
+        installed.storeItemID = "423514795"
+        installed.storeVersionID = "895799939"
+        let resolved = catalog.listing(for: installed)
+        XCTAssertEqual(resolved?.externalVersionID, "895799939")
+        XCTAssertFalse(InstalledAppsView.isUpdate(resolved!, installed: "3.1.60", versionID: "895799939"))
+        XCTAssertTrue(InstalledAppsView.isUpdate(resolved!, installed: "3.1.60", versionID: "890000000"))
+    }
+
+    func testDiskUsageProfilesAndUninstallReplyParsing() throws {
+        let app = try NativeInstaller.lookupResult(from: Data(#"{"ok":true,"app":{"installed":true,"bundle_id":"com.example.demo","version":"1.2.3","static_disk_usage":104857600,"dynamic_disk_usage":20971520}}"#.utf8))
+        XCTAssertEqual(app.staticDiskUsage, 104_857_600)
+        XCTAssertEqual(app.dynamicDiskUsage, 20_971_520)
+        XCTAssertEqual(app.totalDiskUsage, 125_829_120)
+
+        let futureEpoch = Date().timeIntervalSince1970 + 10 * 86_400
+        let profilesJSON = #"{"ok":true,"profiles":[{"uuid":"1111-2222","name":"Dev Profile","team_name":"Test Team","team_id":"ABCDE12345","app_id_name":"Demo","application_identifier":"ABCDE12345.com.example.demo","creation_date":1700000000,"expiration_date":\#(futureEpoch),"provisions_all_devices":false,"is_xcode_managed":false,"app_groups":["group.demo.1"],"entitlement_count":4}]}"#
+        let profiles = try NativeInstaller.profilesResult(from: Data(profilesJSON.utf8))
+        XCTAssertEqual(profiles.count, 1)
+        XCTAssertEqual(profiles[0].uuid, "1111-2222")
+        XCTAssertFalse(profiles[0].isExpired)
+        XCTAssertEqual(profiles[0].appGroups, ["group.demo.1"])
+
+        let uninstall = try NativeInstaller.uninstallResult(from: Data(#"{"ok":true,"removed":["com.example.a"],"failed":[{"bundle_id":"com.example.b","message":"NotFound"}]}"#.utf8))
+        XCTAssertEqual(uninstall.removed, ["com.example.a"])
+        XCTAssertEqual(uninstall.failed.count, 1)
+        XCTAssertEqual(uninstall.failed[0].bundleID, "com.example.b")
+    }
+
+    func testWebhookAndSideloadHandoffBuildersAndSettingsCompat() throws {
+        XCTAssertNil(WebhookNotificationService.normalizedTemplate("ftp://example.com"))
+        XCTAssertNil(WebhookNotificationService.normalizedTemplate("not-a-url"))
+        XCTAssertNotNil(WebhookNotificationService.normalizedTemplate("https://api.day.app/AbCdEfGhIjKlMnOpQrSt"))
+
+        let barkReq = try WebhookNotificationService.buildRequest(
+            template: "https://api.day.app/AbCdEfGhIjKlMnOpQrSt",
+            event: .testFlight,
+            title: "Hello",
+            body: "World",
+            linkURL: nil
+        )
+        XCTAssertEqual(barkReq.httpMethod, "POST")
+        let barkObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(barkReq.httpBody)) as? [String: Any])
+        XCTAssertEqual(barkObj["group"] as? String, "iPadn")
+
+        let tplReq = try WebhookNotificationService.buildRequest(
+            template: "https://push.example.com/send?t={title}&b={body}&e={event}",
+            event: .watch,
+            title: "Price Drop",
+            body: "50% off",
+            linkURL: nil
+        )
+        XCTAssertEqual(tplReq.httpMethod, "GET")
+        XCTAssertTrue(tplReq.url?.absoluteString.contains("Price%20Drop") == true)
+
+        let local = URL(string: "http://127.0.0.1:54321/tok/files/key/Demo.ipa")!
+        XCTAssertEqual(SideloadTool.feather.installURL(for: local)?.absoluteString, "feather://install/http://127.0.0.1:54321/tok/files/key/Demo.ipa")
+        XCTAssertEqual(SideloadTool.ksign.installURL(for: local)?.absoluteString, "ksign://install/http://127.0.0.1:54321/tok/files/key/Demo.ipa")
+        XCTAssertTrue(SideloadTool.sidestore.installURL(for: local)?.absoluteString.hasPrefix("sidestore://install?url=") == true)
+        XCTAssertTrue(SideloadTool.altstore.installURL(for: local)?.absoluteString.hasPrefix("altstore://install?url=") == true)
+
+        let legacy = try JSONDecoder().decode(ToolSettings.self, from: Data(#"{}"#.utf8))
+        XCTAssertFalse(legacy.webhookEnabled)
+        XCTAssertTrue(legacy.tfExpiryNotifications)
+        XCTAssertFalse(legacy.autoSelectAccountByRegion)
+    }
+
+    func testCode46FallbackOutcomeAndFullDiagnosticLogFormatting() throws {
+        let outcome = try NativeInstaller.installResult(from: Data(#"{"ok":true,"upgraded":true,"fallback":"install_after_code46","after":{"installed":true,"bundle_id":"com.example.demo","version":"2.0","placeholder":false,"demoted":false}}"#.utf8))
+        XCTAssertTrue(outcome.upgraded)
+        XCTAssertEqual(outcome.fallback, "install_after_code46")
+        XCTAssertEqual(outcome.after?.version, "2.0")
+        XCTAssertEqual(outcome.after?.demoted, false)
+
+        let longCode46 = #"UnknownErrorType("APIInternalError (Error Domain=IXErrorDomain Code=46 \"A coordinated app install already exists for [com.deepseek.[REDACTED][system-defined]] with scope IXCoordinatorScopeGlobal (creator App Store) but request by mobile_installation_proxy had scope requirement IXCoordinatorScopeRequirementRequired\") [before: installed=true placeholder=false demoted=false; install-fallback: same]")"#
+        let formatted = NativeInstaller.sanitizedLogDetail(longCode46)
+        XCTAssertTrue(formatted.contains("IXCoordinatorScopeGlobal"))
+        XCTAssertTrue(formatted.contains("install-fallback: same"))
+        XCTAssertLessThanOrEqual(formatted.count, 801)
+
+        let msg = NativeInstaller.message(stage: "install", detail: longCode46, bundleID: "com.deepseek.chat")
+        XCTAssertTrue(msg.contains("Code 46"))
+        XCTAssertTrue(msg.contains("App Store"))
+
+        let appStoreConflict = NativeInstaller.parseCode46Conflict(stage: "install", detail: longCode46)
+        XCTAssertEqual(appStoreConflict?.creator, .appStore)
+        XCTAssertEqual(appStoreConflict?.installed, true)
+        XCTAssertEqual(appStoreConflict?.placeholder, false)
+        XCTAssertEqual(appStoreConflict?.demoted, false)
+        XCTAssertEqual(appStoreConflict?.mayEraseUserData, true)
+
+        let placeholderOnly = NativeInstaller.parseCode46Conflict(
+            stage: "install",
+            detail: #"Error Domain=IXErrorDomain Code=46 "A coordinated app install already exists for [com.google.one] with scope IXCoordinatorScopeGlobal (creator App Store)" [before: installed=true placeholder=true demoted=false]"#
+        )
+        XCTAssertEqual(placeholderOnly?.creator, .appStore)
+        // Conservative data-safety: iOS may report IsPlaceholder=true during an in-progress
+        // App Store update of an installed app, so always warn before uninstalling unless installed=false.
+        XCTAssertEqual(placeholderOnly?.mayEraseUserData, true)
+
+        let notInstalled = NativeInstaller.parseCode46Conflict(
+            stage: "install",
+            detail: #"Error Domain=IXErrorDomain Code=46 "A coordinated app install already exists for [com.google.one] with scope IXCoordinatorScopeGlobal (creator App Store)" [before: installed=false placeholder=false demoted=false]"#
+        )
+        XCTAssertEqual(notInstalled?.creator, .appStore)
+        XCTAssertEqual(notInstalled?.mayEraseUserData, false)
+
+        let demotedCloud = NativeInstaller.parseCode46Conflict(
+            stage: "install",
+            detail: #"Error Domain=IXErrorDomain Code=46 "A coordinated app install already exists for [com.google.one] with scope IXCoordinatorScopeGlobal (creator MobileBackup)" [before: installed=true placeholder=true demoted=true]"#
+        )
+        XCTAssertEqual(demotedCloud?.creator, .mobileBackup)
+        XCTAssertEqual(demotedCloud?.mayEraseUserData, true)
+        XCTAssertTrue(NativeInstaller.message(stage: "install", detail: #"IXErrorDomain Code=46 (creator MobileBackup)"#).contains("iCloud"))
+
+        XCTAssertNil(NativeInstaller.parseCode46Conflict(stage: "upload", detail: "IXErrorDomain Code=46"))
+        XCTAssertNil(NativeInstaller.parseCode46Conflict(stage: "install", detail: "ApplicationVerificationFailed"))
+    }
+
+    func testSponsorUpdateSigningAndStatusParsing() throws {
+        let sig = SponsorUpdateService.requestSignature(
+            method: "POST",
+            path: "/v1/bind",
+            timestamp: "1700000000",
+            nonce: "abcdef123456",
+            body: Data("{\"mode\":\"code\"}".utf8),
+            token: "test-secret-token"
+        )
+        XCTAssertEqual(sig.count, 64)
+        XCTAssertEqual(
+            sig,
+            SponsorUpdateService.requestSignature(
+                method: "POST",
+                path: "/v1/bind",
+                timestamp: "1700000000",
+                nonce: "abcdef123456",
+                body: Data("{\"mode\":\"code\"}".utf8),
+                token: "test-secret-token"
+            )
+        )
+
+        let replyJSON = #"{"ok":true,"device_token":"tok-123","sponsor_hint":"2026****8899","device_count":1,"device_limit":3,"available_version":"2.5.3","package_size":61400000,"devices":[{"device_id":"dev-1","device_name":"iPhone · iOS 27.0","bound_at":1700000000,"last_seen_at":1700000100,"is_current":true}]}"#
+        let parsed = try SponsorUpdateService.parseStatusReply(Data(replyJSON.utf8))
+        XCTAssertEqual(parsed.token, "tok-123")
+        XCTAssertEqual(parsed.status.sponsorHint, "2026****8899")
+        XCTAssertEqual(parsed.status.deviceCount, 1)
+        XCTAssertEqual(parsed.status.deviceLimit, 3)
+        XCTAssertEqual(parsed.status.devices.count, 1)
+        XCTAssertTrue(parsed.status.devices[0].isCurrent)
     }
 }

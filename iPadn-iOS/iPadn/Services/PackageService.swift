@@ -141,6 +141,9 @@ enum PackageService {
         return Set(plist["CFBundleSupportedPlatforms"] as? [String] ?? [])
     }
 
+    private static let listFormatterLock = NSLock()
+    private static let listFormatter = ListFormatter()
+
     /// What the package itself says it runs on, for showing the user which
     /// platform a downloaded file really is (not what was requested).
     static func describePlatforms(families: Set<Int>, platforms: Set<String>) -> String {
@@ -148,9 +151,10 @@ enum PackageService {
         let devices = names.filter { families.contains($0.0) }.map(\.1)
         // Device names only; the raw platform identifiers mean nothing to users.
         if devices.isEmpty { return platforms.contains("AppleTVOS") ? "Apple TV" : AppText.text("未知") }
-        let formatter = ListFormatter()
-        formatter.locale = AppText.locale
-        return formatter.string(from: devices) ?? devices.joined(separator: ", ")
+        listFormatterLock.lock()
+        defer { listFormatterLock.unlock() }
+        listFormatter.locale = AppText.locale
+        return listFormatter.string(from: devices) ?? devices.joined(separator: ", ")
     }
 
     static func platformSummary(_ url: URL) throws -> String {
@@ -173,6 +177,10 @@ enum PackageService {
     }
 
     static func finish(staging: URL, id: UUID, asset: DownloadAsset?) throws -> (String, StoreApp) {
+        let stagingSize = (try? FileManager.default.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+        if stagingSize > 0 {
+            try DiskSpaceGuard.ensureAvailable(bytes: stagingSize * 2 + (32 << 20))
+        }
         let working = LocalResources.support.appendingPathComponent("\(id.uuidString).working.ipa")
         try? FileManager.default.removeItem(at: working)
         try FileManager.default.copyItem(at: staging, to: working)
@@ -252,7 +260,15 @@ enum PackageService {
                     throw ToolError.message(AppText.text("下载的文件不支持 Apple TV"))
                 }
             } else if platform == "ipad" {
-                guard try deviceFamilies(working).contains(2) else {
+                // iPadOS natively runs both Universal/iPad apps (family 2) and iPhone apps
+                // (family 1) in compatibility mode. Apple's iPad search catalog also returns
+                // iPhone-only apps and legacy builds whose UIDeviceFamily only lists 1;
+                // only reject non-iOS platforms such as tvOS or visionOS.
+                let families = try deviceFamilies(working)
+                let platforms = try supportedPlatforms(working)
+                let supportsIOS = platforms.isEmpty || platforms.contains("iPhoneOS")
+                let compatibleWithIPad = families.isEmpty || families.contains(2) || families.contains(1)
+                guard supportsIOS && compatibleWithIPad else {
                     throw ToolError.message(AppText.text("此安装包不支持 iPad"))
                 }
             }
@@ -262,11 +278,14 @@ enum PackageService {
                 app.externalVersionID = asset.app.externalVersionID
             }
         }
-        let filename = "\(id.uuidString)-\(filenameComponent(app.name, limit: 100))_\(filenameComponent(app.version, limit: 40)).ipa"
-        let destination = LocalResources.packages.appendingPathComponent(filename)
-        // A retry or identifier collision must not delete an existing user package.
         try? FileManager.default.createDirectory(at: LocalResources.packages, withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: working, to: destination)
+        let filename = try moveWithUniquePackageFilename(
+            from: working,
+            baseName: app.name,
+            version: app.version,
+            ext: "ipa",
+            in: LocalResources.packages
+        )
         return (filename, app)
     }
 
@@ -337,7 +356,12 @@ enum PackageService {
 
     private static func replace(_ path: String, data: Data, archive: Archive) throws {
         guard isSafeArchivePath(path) else { throw ToolError.message(AppText.text("安装包已损坏")) }
-        if let entry = archive[path] { try archive.remove(entry) }
+        var removedCount = 0
+        while let entry = archive[path] {
+            try archive.remove(entry)
+            removedCount += 1
+            guard removedCount < 1000 else { throw ToolError.message(AppText.text("安装包已损坏")) }
+        }
         // Use the file API rather than depending on a version-specific Provider integer type.
         let scratch = LocalResources.support.appendingPathComponent("entry-\(UUID().uuidString)", isDirectory: true)
         let file = scratch.appendingPathComponent(path)
@@ -357,6 +381,44 @@ enum PackageService {
         let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>\n\r\t").union(.controlCharacters)
         let value = name.components(separatedBy: invalid).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? "App" : String(value.prefix(80))
+    }
+
+    static func moveWithUniquePackageFilename(
+        from source: URL,
+        baseName: String,
+        version: String? = nil,
+        ext: String,
+        in directory: URL = LocalResources.packages
+    ) throws -> String {
+        let manager = FileManager.default
+        try? manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let namePart = filenameComponent(baseName, limit: 100)
+        let versionTrimmed = (version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem: String
+        if !versionTrimmed.isEmpty {
+            let versionPart = filenameComponent(versionTrimmed, limit: 40)
+            stem = "\(namePart)_\(versionPart)"
+        } else {
+            stem = namePart
+        }
+        let cleanExt = ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+
+        // Try `<Name>_<Version>.<ext>`, then `<Name>_<Version> (2).<ext>`, etc.
+        // Retries on Cocoa `fileWriteFileExists` to stay atomic under concurrent finalizations.
+        for index in 1...999 {
+            let candidate = index == 1 ? "\(stem).\(cleanExt)" : "\(stem) (\(index)).\(cleanExt)"
+            let destination = directory.appendingPathComponent(candidate)
+            if manager.fileExists(atPath: destination.path) { continue }
+            do {
+                try manager.moveItem(at: source, to: destination)
+                return candidate
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
+                continue
+            }
+        }
+        let fallback = "\(stem)-\(UUID().uuidString.prefix(8)).\(cleanExt)"
+        try manager.moveItem(at: source, to: directory.appendingPathComponent(fallback))
+        return fallback
     }
 
     private static func filenameComponent(_ value: String, limit: Int) -> String {

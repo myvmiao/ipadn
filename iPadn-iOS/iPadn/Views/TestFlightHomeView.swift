@@ -18,6 +18,7 @@ struct TFRowState: Equatable {
     var total: Int64 = 0
     var message: String?
     var output: URL?
+    var buildID: String?
 
     var fraction: Double {
         guard total > 0 else { return 0 }
@@ -41,19 +42,56 @@ struct TestFlightHomeView: View {
     @EnvironmentObject private var store: ToolStore
     @EnvironmentObject private var apple: AppleService
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Process-wide model so popping back and re-entering TestFlight is 0ms instant with
     /// zero redundant reload and uninterrupted background downloads.
     @ObservedObject private var model = TFHomeModel.shared
+    @ObservedObject private var inviteManager = TFInviteManager.shared
 
     @State private var searchText = ""
-    @State private var showingAccountSheet = false
-    @State private var showingDiagnostics = false
+    @State private var selectedApp: TFBetaApp?
     @State private var installingApp: TFBetaApp?
     @State private var pendingSwitchTarget: SwitchTarget?
     @State private var capabilityRefreshTick = 0
     @State private var copiedDirectDomains = false
     @State private var expandIncompatible = true
     @State private var expandPreviouslyTested = true
+    @State private var confirmStopAllRemoved = false
+    @State private var pendingStopRemovedApps: [TFBetaApp] = []
+    @State private var pendingStopSingleApp: TFBetaApp?
+    @State private var showingTermsSheet = false
+    @AppStorage("tf.sortOrder") private var sortOrderRaw = SortOrder.defaultOrder.rawValue
+
+    private enum SortOrder: String, CaseIterable, Identifiable {
+        case defaultOrder
+        case recentlyUpdated
+        case expiringSoon
+        case name
+
+        var id: String { rawValue }
+        var title: LocalizedStringKey {
+            switch self {
+            case .defaultOrder: return "默认排序"
+            case .recentlyUpdated: return "最近更新"
+            case .expiringSoon: return "即将过期"
+            case .name: return "按名称"
+            }
+        }
+    }
+
+    private var sortOrder: SortOrder {
+        SortOrder(rawValue: sortOrderRaw) ?? .defaultOrder
+    }
+
+    private var sortOrderBinding: Binding<SortOrder> {
+        Binding(
+            get: { sortOrder },
+            set: { newOrder in
+                sortOrderRaw = newOrder.rawValue
+                UX.feedback()
+            }
+        )
+    }
 
     private enum SwitchTarget: Equatable {
         case account(TFAccountIdentity)
@@ -68,19 +106,70 @@ struct TestFlightHomeView: View {
 
     private var filteredApps: [TFBetaApp] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return model.apps }
-        return model.apps.filter { app in
-            if app.name.localizedCaseInsensitiveContains(query) { return true }
-            if app.bundleID.localizedCaseInsensitiveContains(query) { return true }
-            if let detail = model.details[app.id] {
-                if detail.name.localizedCaseInsensitiveContains(query)
-                    || detail.developerName.localizedCaseInsensitiveContains(query)
-                    || detail.bundleID.localizedCaseInsensitiveContains(query) {
-                    return true
+        let matched: [TFBetaApp]
+        if query.isEmpty {
+            matched = model.apps
+        } else {
+            matched = model.apps.filter { app in
+                if app.name.localizedCaseInsensitiveContains(query) { return true }
+                if app.bundleID.localizedCaseInsensitiveContains(query) { return true }
+                if let detail = model.details[app.id] {
+                    if detail.name.localizedCaseInsensitiveContains(query)
+                        || detail.developerName.localizedCaseInsensitiveContains(query)
+                        || detail.bundleID.localizedCaseInsensitiveContains(query) {
+                        return true
+                    }
                 }
+                return false
             }
-            return false
         }
+        return sortedApps(matched)
+    }
+
+    private func sortedApps(_ apps: [TFBetaApp]) -> [TFBetaApp] {
+        guard sortOrder != .defaultOrder, apps.count > 1 else { return apps }
+        let details = model.details
+        switch sortOrder {
+        case .defaultOrder:
+            return apps
+        case .recentlyUpdated:
+            let keyed = apps.enumerated().map { (offset: $0.offset, app: $0.element, ts: Self.recencyTimestamp(for: details[$0.element.id])) }
+            return keyed.sorted { lhs, rhs in
+                if let a = lhs.ts, let b = rhs.ts, a != b { return a > b }
+                if lhs.ts != nil || rhs.ts != nil { return lhs.ts != nil }
+                return lhs.offset < rhs.offset
+            }.map(\.app)
+        case .expiringSoon:
+            let keyed = apps.enumerated().map {
+                (offset: $0.offset, app: $0.element, exp: TFAppDetail.parseISO8601(details[$0.element.id]?.expirationISO)?.timeIntervalSinceReferenceDate)
+            }
+            return keyed.sorted { lhs, rhs in
+                if let a = lhs.exp, let b = rhs.exp, a != b { return a < b }
+                if lhs.exp != nil || rhs.exp != nil { return lhs.exp != nil }
+                return lhs.offset < rhs.offset
+            }.map(\.app)
+        case .name:
+            let keyed = apps.enumerated().map { (offset: $0.offset, app: $0.element, name: details[$0.element.id]?.name ?? $0.element.name) }
+            return keyed.sorted { lhs, rhs in
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.offset < rhs.offset
+            }.map(\.app)
+        }
+    }
+
+    /// Estimates update recency on a single timeline: prefers `releaseDate`, or normalizes
+    /// `expirationISO` back by TestFlight's 90-day build TTL so mixed metadata stays comparable
+    /// without using `Date <= / >=`.
+    private static func recencyTimestamp(for detail: TFAppDetail?) -> TimeInterval? {
+        guard let detail else { return nil }
+        if let release = detail.releaseDate {
+            return release.timeIntervalSinceReferenceDate
+        }
+        if let expiration = TFAppDetail.parseISO8601(detail.expirationISO) {
+            return expiration.timeIntervalSinceReferenceDate - 90 * 86_400
+        }
+        return nil
     }
 
     private var showsAvatarBadge: Bool {
@@ -91,7 +180,7 @@ struct TestFlightHomeView: View {
         List {
             if model.dsidConflict {
                 Section {
-                    InlineIssue(message: AppText.text("检测到账号标识与商店记录不一致，本次 TestFlight 会话已隔离运行，原有账号记录未修改。"))
+                    InlineIssue(message: AppText.text("当前 TestFlight 账号与商店账号不同，已独立运行，不会影响原有账号记录。"))
                 }
             }
 
@@ -102,7 +191,7 @@ struct TestFlightHomeView: View {
                             .font(.title3)
                             .foregroundStyle(.tint)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("活跃账号已变更")
+                            Text("当前商店账号已切换")
                                 .font(.subheadline.weight(.semibold))
                             Text(verbatim: TFHomeModel.mask(externalEmail))
                                 .font(.caption)
@@ -110,12 +199,39 @@ struct TestFlightHomeView: View {
                         }
                         Spacer(minLength: 8)
                         Button("切换账号") {
+                            UX.feedback()
                             let targetKey = AppleAccount.normalizedIdentifier(externalEmail)
-                            if let target = accountStore.accounts.first(where: { AppleAccount.normalizedIdentifier($0.email) == targetKey }) {
+                            if let target = accountStore.accountSummaries.first(where: { AppleAccount.normalizedIdentifier($0.email) == targetKey }) {
                                 requestAccountSwitch(.account(target))
                             }
                         }
                         .buttonStyle(CapsuleButtonStyle(filled: false))
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            if model.pendingTerms != nil {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "doc.text.fill")
+                            .font(.title3)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("TestFlight 服务条款已更新")
+                                .font(.subheadline.weight(.semibold))
+                            Text("需先同意新版条款，方可继续接受邀请或下载测试版。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("查看并同意") {
+                            UX.feedback()
+                            showingTermsSheet = true
+                            model.loadTermsContentIfNeeded()
+                        }
+                        .buttonStyle(CapsuleButtonStyle(filled: true))
+                        .accessibilityIdentifier("tf.terms.review")
                     }
                     .padding(.vertical, 2)
                 }
@@ -158,52 +274,40 @@ struct TestFlightHomeView: View {
                 authenticatingSection(stageText)
             case .catalogReady, .catalogEmpty, .sessionExpired:
                 if model.apps.isEmpty {
-                    emptyCatalogSection
+                    if !crossAccountMatches.isEmpty {
+                        crossAccountSearchSection
+                    } else {
+                        emptyCatalogSection
+                    }
                 } else {
                     catalogSection
                 }
             }
         }
         .toolPage()
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 56)
-        }
         .navigationTitle("TestFlight")
         .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $searchText, prompt: "搜索")
+        .modifier(ConditionalCatalogSearchable(active: !model.apps.isEmpty || !model.cachedOtherAccountApps.isEmpty, text: $searchText))
         .refreshable {
-            await model.refreshCatalog(force: true)
+            model.refreshInstalledTestFlightSilently(force: true)
+            if let errorMessage = await model.refreshCatalog(force: true) {
+                UX.warning()
+                store.infoMessage = errorMessage
+            }
         }
         .toolbar {
-            ToolbarItem(placement: .compatibleTopBarTrailing) {
+            ToolbarItemGroup(placement: .compatibleTopBarTrailing) {
                 if model.phase == .working {
                     Button("取消") {
+                        UX.tapLight()
                         model.cancelSignIn()
                     }
                     .accessibilityLabel(Text("取消"))
                 } else {
+                    inviteToolbarButton
                     avatarToolbarButton
                 }
             }
-        }
-        .sheet(isPresented: $showingAccountSheet) {
-            TFAccountSheet(
-                model: model,
-                accountStore: accountStore,
-                selectedAppleAccount: selectedAppleAccount,
-                onSelectAccount: { identity in
-                    requestAccountSwitch(.account(identity))
-                },
-                onSelectCustomAccount: {
-                    requestAccountSwitch(.custom)
-                },
-                onOpenLogin: {
-                    store.accountNav.push(.login)
-                },
-                onOpenInstallSettings: {
-                    store.accountNav.push(.installation)
-                }
-            )
         }
         .sheet(isPresented: $model.needsPhoneSelection, onDismiss: {
             model.handlePhoneSheetDismissed()
@@ -226,9 +330,6 @@ struct TestFlightHomeView: View {
                 onSubmit: { model.submitCode() },
                 onCancel: { model.cancelSignIn() }
             )
-        }
-        .sheet(isPresented: $showingDiagnostics) {
-            TFDiagnosticsSheet(model: model)
         }
         .sheet(item: $installingApp) { app in
             if let packageURL = model.productURL(for: app) {
@@ -255,46 +356,161 @@ struct TestFlightHomeView: View {
                 applyAccountSwitch(target)
             }
         }
+        .actionConfirmation(
+            isPresented: $confirmStopAllRemoved,
+            title: "退出全部已移除的测试？",
+            message: "将从当前 TestFlight 账号退出这 \(pendingStopRemovedApps.count) 个已移除测试版本的应用，退出后将不再显示在「以前测试过」列表中。",
+            confirmTitle: "退出全部"
+        ) {
+            let targets = pendingStopRemovedApps
+            pendingStopRemovedApps = []
+            runStopTesting(targets)
+        }
+        .actionConfirmation(
+            isPresented: Binding(get: { pendingStopSingleApp != nil },
+                                 set: { if !$0 { pendingStopSingleApp = nil } }),
+            title: "退出此 TestFlight 测试？",
+            message: "将从当前 TestFlight 账号退出「\(pendingStopSingleApp.map { model.details[$0.id]?.name ?? $0.name } ?? "")」。",
+            confirmTitle: "退出测试"
+        ) {
+            if let target = pendingStopSingleApp {
+                pendingStopSingleApp = nil
+                runStopTesting([target])
+            }
+        }
+        .sheet(isPresented: $showingTermsSheet) {
+            TFTermsAcceptanceSheet(model: model) {
+                showingTermsSheet = false
+                store.infoMessage = AppText.text("已同意新版 TestFlight 条款")
+            }
+        }
+        .compatibleNavigationDestination(item: $selectedApp) { app in
+            TestFlightDetailView(app: app, model: model)
+        }
         .task {
             model.bootstrapIfNeeded(using: accountStore)
+            model.refreshInstalledTestFlightSilently(force: false)
+            model.reloadOtherAccountCatalogCache(using: accountStore, nameOrder: store.settings.accountNameOrder)
         }
         .compatibleOnChange(of: apple.activeID) { newActiveID in
             model.handleExternalActiveAccountChange(newActiveID: newActiveID, accountStore: accountStore)
+        }
+        .compatibleOnChange(of: model.email) { _ in
+            model.reloadOtherAccountCatalogCache(using: accountStore, nameOrder: store.settings.accountNameOrder)
+        }
+        .compatibleOnChange(of: model.rescueNotice) { notice in
+            if let notice, !notice.isEmpty {
+                store.infoMessage = notice
+                model.rescueNotice = nil
+            }
         }
         .compatibleOnChange(of: scenePhase) { newPhase in
             if newPhase == .active {
                 capabilityRefreshTick += 1
                 model.invalidateProductCache()
+                model.refreshInstalledTestFlightSilently(force: false)
             }
         }
         .onAppear {
-            capabilityRefreshTick += 1
             model.handleExternalActiveAccountChange(newActiveID: apple.activeID, accountStore: accountStore)
+            model.refreshInstalledTestFlightSilently(force: false)
+            model.reloadOtherAccountCatalogCache(using: accountStore, nameOrder: store.settings.accountNameOrder)
         }
     }
 
-    // MARK: - Top-Right Avatar (Tap: Account & Settings Sheet, Long-Press: Native Smooth Pull-Down Menu)
+    // MARK: - Top-Right Invite Button & Avatar (Clean 2-Item Glass Capsule)
+
+    private var inviteToolbarButton: some View {
+        Button {
+            UX.feedback()
+            store.accountNav.push(.testFlightInvites)
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .symbolRenderingMode(.monochrome)
+                if inviteManager.isForegroundMonitoring {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 8, height: 8)
+                        .shadow(color: .black.opacity(0.22), radius: 1, y: 0.5)
+                        .offset(x: 2, y: -2)
+                }
+            }
+        }
+        .accessibilityLabel("接受邀请与公开源")
+        .accessibilityIdentifier("tf.toolbar.invites")
+    }
+
+    private var inlineSortMenu: some View {
+        Menu {
+            Picker("排序方式", selection: sortOrderBinding) {
+                ForEach(SortOrder.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.caption2.weight(.semibold))
+                    .compatibleSymbolBounce(value: sortOrder)
+                Text(sortOrder.title)
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(sortOrder == .defaultOrder ? Color.secondary : UX.tint)
+            .textCase(nil)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text("排序方式"))
+        .accessibilityIdentifier("tf.section.sort")
+    }
 
     private var avatarToolbarButton: some View {
         Menu {
             Section("切换账号") {
-                ForEach(accountStore.accounts) { item in
+                ForEach(accountStore.accountSummaries) { item in
                     let isCurrent = AppleAccount.normalizedIdentifier(item.email)
                         == AppleAccount.normalizedIdentifier(model.email)
+                    let linked = store.apple.accounts.first {
+                        AppleAccount.normalizedIdentifier($0.id) == AppleAccount.normalizedIdentifier(item.email)
+                    }
+                    let menuEntry: (title: String, subtitle: String?, regionCode: String?) = {
+                        if let linked {
+                            return linked.switcherMenuDisplay(
+                                nameOrder: store.settings.accountNameOrder,
+                                privacyMode: store.settings.privacyMode
+                            )
+                        }
+                        let safeLabel = PrivacyMask.displayName(item.label, enabled: store.settings.privacyMode)
+                        let safeEmail = AppleAccount.compactMenuEmail(PrivacyMask.email(item.email, enabled: store.settings.privacyMode))
+                        if safeLabel.caseInsensitiveCompare(item.email) == .orderedSame {
+                            return (safeEmail, nil, nil)
+                        }
+                        return (safeLabel, safeEmail, nil)
+                    }()
                     Button {
+                        MicroHintStore.shared.complete(.tfAvatarQuickSwitch)
                         requestAccountSwitch(.account(item))
                     } label: {
-                        if isCurrent {
-                            Label(item.label, systemImage: "checkmark")
-                        } else {
-                            Label(item.label, systemImage: "person.crop.circle")
+                        let useRegionBadge = store.settings.accountAvatarStyle == .regionCode
+                        Label {
+                            Text(verbatim: menuEntry.title)
+                        } icon: {
+                            if useRegionBadge, let code = menuEntry.regionCode, !code.isEmpty {
+                                Image(uiImage: MenuRegionBadge.image(for: code, filled: isCurrent))
+                            } else {
+                                Image(systemName: isCurrent ? "checkmark" : "person.crop.circle")
+                            }
+                        }
+                        if let subtitle = menuEntry.subtitle {
+                            Text(verbatim: subtitle)
                         }
                     }
                 }
             }
             Divider()
             Button {
-                showingAccountSheet = true
+                store.accountNav.push(.testFlightAccount)
             } label: {
                 Label("账号与设置", systemImage: "gearshape")
             }
@@ -304,25 +520,34 @@ struct TestFlightHomeView: View {
                 Label("安装设置", systemImage: "square.and.arrow.down")
             }
             Button {
-                showingDiagnostics = true
+                store.accountNav.push(.testFlightDiagnostics)
             } label: {
                 Label("网络与诊断", systemImage: "antenna.radiowaves.left.and.right")
             }
         } label: {
             ZStack(alignment: .topTrailing) {
-                AccountAvatar(account: selectedAppleAccount, size: 32)
+                AccountAvatar(account: selectedAppleAccount, size: 32, nameOrder: store.settings.accountNameOrder)
                 if showsAvatarBadge {
                     Circle()
                         .fill(.orange)
-                        .frame(width: 9, height: 9)
-                        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                        .frame(width: 8, height: 8)
+                        .shadow(color: .black.opacity(0.22), radius: 1, y: 0.5)
                         .offset(x: 2, y: -2)
                 }
             }
         } primaryAction: {
-            showingAccountSheet = true
+            UX.feedback()
+            store.accountNav.push(.testFlightAccount)
         }
         .menuOrder(.fixed)
+        .microHintPopover(
+            id: .tfAvatarQuickSwitch,
+            message: "长按头像可快速切换 TestFlight 账号",
+            symbol: "person.2",
+            arrowEdge: .top,
+            inToolbar: true,
+            when: model.isSignedIn && accountStore.accountSummaries.count > 1 && !model.apps.isEmpty
+        )
         .accessibilityLabel(Text("账号与设置"))
         .accessibilityIdentifier("tf.toolbar.account")
     }
@@ -335,10 +560,14 @@ struct TestFlightHomeView: View {
                 title: "连接 TestFlight",
                 message: "登录后可浏览当前 Apple 账号参与的测试版 App，并直接下载或安装。",
                 symbol: "airplane",
-                actionTitle: "登录 Apple 账户",
-                action: { store.accountNav.push(.login) }
+                actionTitle: "登录 Apple 账号",
+                action: {
+                    UX.tapLight()
+                    store.accountNav.push(.login)
+                }
             )
             Button {
+                UX.feedback()
                 model.enterCustomSignIn()
             } label: {
                 Text("使用其他 Apple 账号临时登录")
@@ -349,49 +578,52 @@ struct TestFlightHomeView: View {
     }
 
     private var readyCompactSection: some View {
-        Section {
+        let email = !model.email.isEmpty ? model.email : (selectedAppleAccount?.id ?? "")
+        let masked = email.isEmpty ? "" : TFHomeModel.mask(email)
+        let message: LocalizedStringKey = masked.isEmpty
+            ? "Apple 将 TestFlight 与 App Store 分开验证，验证一次后将自动保持登录。"
+            : "Apple 将 TestFlight 与 App Store 分开验证。使用当前账号（\(masked)）验证一次后，后续将自动保持登录。"
+        return Section {
             EmptyState(
                 title: "连接 TestFlight",
-                message: "将复用当前 iPadn 账号凭据建立持久化会话，验证一次后无需重复登录。",
+                message: message,
                 symbol: "airplane",
                 actionTitle: "验证并连接 TestFlight",
-                action: { model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "") }
+                action: {
+                    UX.tapLight()
+                    model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "")
+                }
             )
         }
     }
 
     private var customSignInSection: some View {
-        Section {
-            VStack(spacing: 12) {
-                VStack(spacing: 0) {
-                    TextField("Apple 账号", text: $model.email)
-                        .textContentType(.username)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                    Divider().padding(.leading, 12)
-                    SecureField("密码", text: $model.password)
-                        .textContentType(.password)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                }
-                .background(Color(.tertiarySystemGroupedBackground),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        Group {
+            Section {
+                TextField("Apple 账号", text: $model.email)
+                    .textContentType(.username)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("密码", text: $model.password)
+                    .textContentType(.password)
+            } footer: {
+                Text("验证完成后会话将安全保存在钥匙串中，下次进入或切换账号自动恢复，无需重复登录。")
+            }
 
+            Section {
                 Button {
+                    UX.tapLight()
                     model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "")
                 } label: {
                     Text("登录并读取测试列表")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(PrimaryButtonStyle())
+                .buttonStyle(PrimaryButtonStyle(isLoading: model.phase == .working))
                 .disabled(model.phase == .working || model.email.trimmingCharacters(in: .whitespaces).isEmpty || model.password.isEmpty)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                .listRowBackground(Color.clear)
             }
-            .padding(.vertical, 6)
-        } footer: {
-            Text("验证完成后会话将安全保存在钥匙串中，下次进入或切换账号自动恢复，无需重复登录。")
         }
     }
 
@@ -401,7 +633,12 @@ struct TestFlightHomeView: View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: kind == .vpnOrProxy503 ? "network.slash" : "exclamationmark.circle")
+                    let failureSymbol: String = {
+                        guard kind == .vpnOrProxy503 else { return "exclamationmark.triangle.fill" }
+                        if #available(iOS 17, *) { return "network.slash" }
+                        return "wifi.exclamationmark"
+                    }()
+                    Image(systemName: failureSymbol)
                         .font(.title3)
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 4) {
@@ -421,7 +658,7 @@ struct TestFlightHomeView: View {
                         .textSelection(.enabled)
                 }
 
-                HStack(spacing: 10) {
+                CompatChipFlow(spacing: 10) {
                     if kind != .rateLimited {
                         Button("重试") {
                             model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "")
@@ -441,7 +678,7 @@ struct TestFlightHomeView: View {
                     }
 
                     Button("查看日志") {
-                        showingDiagnostics = true
+                        store.accountNav.push(.testFlightDiagnostics)
                     }
                     .buttonStyle(CapsuleButtonStyle(filled: false))
                 }
@@ -507,7 +744,7 @@ struct TestFlightHomeView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                HStack(spacing: 10) {
+                CompatChipFlow(spacing: 10) {
                     Button("切换为强制直连并重试") {
                         model.setNetworkMode(.direct)
                         model.start(storeAccountDsid: selectedAppleAccount?.dsid ?? "")
@@ -515,7 +752,7 @@ struct TestFlightHomeView: View {
                     .buttonStyle(CapsuleButtonStyle(filled: true))
 
                     Button("查看日志") {
-                        showingDiagnostics = true
+                        store.accountNav.push(.testFlightDiagnostics)
                     }
                     .buttonStyle(CapsuleButtonStyle(filled: false))
                 }
@@ -531,20 +768,101 @@ struct TestFlightHomeView: View {
         Section {
             EmptyState(
                 title: "暂无可测试的 App",
-                message: "当前 Apple 账号尚未加入任何 TestFlight 测试项目，可尝试刷新或长按右上角头像切换其他账号。",
+                message: "当前 Apple 账号尚未加入任何 TestFlight 测试项目，可刷新列表、接受邀请或浏览公开源。",
                 symbol: "airplane",
                 actionTitle: "刷新",
-                action: { Task { await model.refreshCatalog(force: true) } }
+                action: {
+                    UX.feedback()
+                    Task {
+                        if let errorMessage = await model.refreshCatalog(force: true) {
+                            UX.warning()
+                            store.infoMessage = errorMessage
+                        }
+                    }
+                }
             )
+            Button {
+                UX.feedback()
+                store.accountNav.push(.testFlightInvites)
+            } label: {
+                Label("接受邀请或浏览公开源", systemImage: "envelope.open")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderless)
         }
     }
 
     // MARK: - Official TF 3-Bucket Sections (正在测试 / 不兼容 / 以前测试过)
 
+    private var crossAccountMatches: [TFHomeModel.CrossAccountMatch] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        let currentEmail = AppleAccount.normalizedIdentifier(model.email)
+        return model.cachedOtherAccountApps.filter { item in
+            guard AppleAccount.normalizedIdentifier(item.accountEmail) != currentEmail else { return false }
+            return item.app.name.localizedCaseInsensitiveContains(query)
+                || (item.detailName?.localizedCaseInsensitiveContains(query) ?? false)
+                || item.app.id.localizedCaseInsensitiveContains(query)
+                || item.app.bundleID.localizedCaseInsensitiveContains(query)
+                || (item.app.developerName?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    @ViewBuilder
+    private var crossAccountSearchSection: some View {
+        let matches = crossAccountMatches
+        if !matches.isEmpty {
+            Section {
+                ForEach(matches) { item in
+                    Button {
+                        if let identity = accountStore.accountSummaries.first(where: {
+                            AppleAccount.normalizedIdentifier($0.email) == AppleAccount.normalizedIdentifier(item.accountEmail)
+                        }) {
+                            requestAccountSwitch(.account(identity))
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            TFAppIconView(
+                                fileURL: item.iconURL ?? model.iconFiles[item.app.id],
+                                colors: item.iconColors ?? model.iconColors[item.app.id],
+                                appName: item.displayName,
+                                size: 48,
+                                revision: model.iconRevisions[item.app.id] ?? 0
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: item.displayName)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                HStack(spacing: 5) {
+                                    Image(systemName: "person.crop.circle")
+                                        .font(.caption2)
+                                    Text(verbatim: item.accountName)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Text("切换查看")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(UX.tint)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                Text("其他账号中的结果")
+            }
+        }
+    }
+
     @ViewBuilder
     private var catalogSection: some View {
         let visible = filteredApps
-        if visible.isEmpty {
+        let otherMatches = crossAccountMatches
+        if visible.isEmpty && otherMatches.isEmpty {
             Section {
                 Text("未找到匹配的测试 App")
                     .font(.subheadline)
@@ -569,29 +887,50 @@ struct TestFlightHomeView: View {
             let testingApps = partitioned.testing
             let incompatibleApps = partitioned.incompatible
             let previouslyTestedApps = partitioned.previouslyTested
+            let updatableTestingApps: [TFBetaApp] = testingApps.filter { app in
+                let st = model.rowState(app)
+                return (st.stage == .idle || st.stage == .failed) && model.hasUpdateAvailable(for: app)
+            }
+            let firstVisibleAppID = testingApps.first?.id ?? incompatibleApps.first?.id ?? previouslyTestedApps.first?.id
             if !testingApps.isEmpty {
                 Section {
                     ForEach(testingApps) { app in
-                        appRow(app, availability: .testing)
+                        appRow(app, availability: .testing, showSwipeHint: app.id == firstVisibleAppID)
                     }
                 } header: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text("正在测试")
+                        if store.apple.accounts.count > 1,
+                           let acct = selectedAppleAccount {
+                            Text("·")
+                                .foregroundStyle(.secondary)
+                            Text(verbatim: acct.name.isEmpty ? TFHomeModel.mask(acct.id) : acct.displayName(order: store.settings.accountNameOrder))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .textCase(nil)
+                        }
                         if model.isRestoringSilently || model.isRefreshingCatalog {
                             ProgressView().controlSize(.small)
                         }
-                        if accountStore.accounts.count > 1,
-                           let acct = selectedAppleAccount {
-                            Spacer()
-                            Text(verbatim: acct.name.isEmpty ? TFHomeModel.mask(acct.id) : acct.name)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .textCase(nil)
+                        Spacer(minLength: 8)
+                        if !updatableTestingApps.isEmpty && model.isSignedIn {
+                            Button {
+                                UX.feedback()
+                                model.startUpdateAll(updatableTestingApps)
+                                store.infoMessage = AppText.text("已开始更新 \(updatableTestingApps.count) 个测试版")
+                            } label: {
+                                Text("全部更新")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(UX.tint)
+                            }
+                            .buttonStyle(.borderless)
+                            .textCase(nil)
+                            .accessibilityIdentifier("tf.section.update-all")
                         }
-                    }
-                } footer: {
-                    if incompatibleApps.isEmpty && previouslyTestedApps.isEmpty {
-                        Text("点按应用可查看测试内容与详情；长按右上角头像可快捷切换账号。")
+                        if model.apps.count > 1 {
+                            inlineSortMenu
+                        }
                     }
                 }
             }
@@ -600,11 +939,17 @@ struct TestFlightHomeView: View {
                 Section {
                     if expandIncompatible {
                         ForEach(incompatibleApps) { app in
-                            appRow(app, availability: .incompatible)
+                            appRow(app, availability: .incompatible, showSwipeHint: app.id == firstVisibleAppID)
                         }
                     }
                 } header: {
-                    collapsibleHeader(title: "不兼容", expanded: $expandIncompatible)
+                    HStack(spacing: 8) {
+                        collapsibleHeader(title: "不兼容", expanded: $expandIncompatible)
+                        Spacer(minLength: 8)
+                        if testingApps.isEmpty && model.apps.count > 1 {
+                            inlineSortMenu
+                        }
+                    }
                 }
             }
 
@@ -612,31 +957,79 @@ struct TestFlightHomeView: View {
                 Section {
                     if expandPreviouslyTested {
                         ForEach(previouslyTestedApps) { app in
-                            appRow(app, availability: .previouslyTested)
+                            appRow(app, availability: .previouslyTested, showSwipeHint: app.id == firstVisibleAppID)
                         }
                     }
                 } header: {
-                    collapsibleHeader(title: "以前测试过", expanded: $expandPreviouslyTested)
-                } footer: {
-                    Text("点按应用可查看详情；长按右上角头像可快捷切换账号。")
+                    HStack(spacing: 8) {
+                        collapsibleHeader(title: "以前测试过", expanded: $expandPreviouslyTested)
+                        Spacer(minLength: 8)
+                        if let progress = model.bulkStopProgress {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("正在退出 \(progress.done)/\(progress.total)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .textCase(nil)
+                        } else {
+                            Button {
+                                UX.feedback()
+                                pendingStopRemovedApps = previouslyTestedApps
+                                confirmStopAllRemoved = true
+                            } label: {
+                                Text("一键退出")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .textCase(nil)
+                            .disabled(model.isStoppingTests)
+                            .accessibilityIdentifier("tf.previously-tested.stop-all")
+                        }
+                        if testingApps.isEmpty && incompatibleApps.isEmpty && model.apps.count > 1 {
+                            inlineSortMenu
+                        }
+                    }
                 }
+            }
+
+            if !otherMatches.isEmpty {
+                crossAccountSearchSection
+            }
+        }
+    }
+
+    private func runStopTesting(_ targets: [TFBetaApp]) {
+        guard !targets.isEmpty, !model.isStoppingTests else { return }
+        Task {
+            let summary = await model.stopTesting(apps: targets)
+            if summary.succeeded > 0 && summary.failed == 0 {
+                UX.success()
+                store.infoMessage = targets.count == 1
+                    ? AppText.text("已退出 TestFlight 测试")
+                    : AppText.text("已退出 \(summary.succeeded) 个已移除的测试")
+            } else if summary.succeeded > 0 {
+                UX.warning()
+                store.infoMessage = AppText.text("已退出 \(summary.succeeded) 个，\(summary.failed) 个失败")
+            } else if let err = summary.firstError, !err.isEmpty {
+                UX.error()
+                store.errorMessage = err
             }
         }
     }
 
     private func collapsibleHeader(title: LocalizedStringKey, expanded: Binding<Bool>) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            UX.feedback()
+            withAnimation(UX.Motion.interactive(reduceMotion)) {
                 expanded.wrappedValue.toggle()
             }
         } label: {
-            HStack {
+            HStack(spacing: 6) {
                 Text(title)
                     .foregroundStyle(.secondary)
-                Spacer()
-                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.forward")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tint)
+                DisclosureChevron(rotated: expanded.wrappedValue)
             }
             .contentShape(Rectangle())
         }
@@ -644,49 +1037,98 @@ struct TestFlightHomeView: View {
         .textCase(nil)
     }
 
-    private func appRow(_ app: TFBetaApp, availability: TFAppAvailability) -> some View {
+    private func appRow(_ app: TFBetaApp, availability: TFAppAvailability, showSwipeHint: Bool = false) -> some View {
         let state = model.rowState(app)
         let isInstalling = model.installingAppIDs.contains(app.id)
-        return NavigationLink {
-            TestFlightDetailView(app: app, model: model)
-        } label: {
-            HStack(spacing: 14) {
-                TFAppIconView(
-                    fileURL: model.iconFiles[app.id],
-                    colors: model.iconColors[app.id] ?? model.details[app.id]?.iconAsset?.colors,
-                    appName: model.details[app.id]?.name ?? app.name,
-                    size: 60,
-                    revision: model.iconRevisions[app.id] ?? 0
-                )
+        let isStoppingThis = model.stoppingTestAppIDs.contains(app.id)
+        let canStopTesting = model.isSignedIn && !state.isBusy && !isInstalling && !model.isStoppingTests
+        return HStack(spacing: 10) {
+            Button {
+                selectedApp = app
+            } label: {
+                HStack(spacing: 14) {
+                    TFAppIconView(
+                        fileURL: model.iconFiles[app.id],
+                        colors: model.iconColors[app.id] ?? model.details[app.id]?.iconAsset?.colors,
+                        appName: model.details[app.id]?.name ?? app.name,
+                        size: 64,
+                        revision: model.iconRevisions[app.id] ?? 0
+                    )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: model.details[app.id]?.name ?? app.name)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: model.details[app.id]?.name ?? app.name)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
 
-                    if availability == .previouslyTested {
-                        Text("已移除 Build")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if availability == .incompatible {
-                        Text(verbatim: Self.officialSubtitle(app: app, detail: model.details[app.id]))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        rowSubtitleView(app: app, state: state, isInstalling: isInstalling)
+                        if availability == .previouslyTested {
+                            Text("测试版本已移除")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if availability == .incompatible {
+                            Text(verbatim: Self.officialSubtitle(app: app, detail: model.details[app.id]))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            rowSubtitleView(app: app, state: state, isInstalling: isInstalling)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RevealRowButtonStyle())
 
-                Spacer(minLength: 8)
+            if isStoppingThis {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.horizontal, 6)
+            } else if availability == .testing {
+                rowAccessory(app: app, state: state, isInstalling: isInstalling)
+            }
 
-                if availability == .testing {
-                    rowAccessory(app: app, state: state, isInstalling: isInstalling)
+            Button {
+                selectedApp = app
+            } label: {
+                DisclosureChevron()
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(RevealRowButtonStyle())
+            .accessibilityHidden(true)
+        }
+        .padding(.vertical, 4)
+        .microHintPopover(
+            id: .tfRowSwipeStopTesting,
+            message: "左滑测试应用可直接退出测试，无需进入详情页",
+            symbol: "hand.draw",
+            arrowEdge: .top,
+            when: showSwipeHint && canStopTesting
+        )
+        .revealActions(
+            id: "tfapp." + app.id,
+            enabled: canStopTesting,
+            cardSpacing: 10,
+            [
+                RevealAction(title: "退出测试", systemImage: "rectangle.portrait.and.arrow.right", tint: .red, role: .destructive, fillsOnCommit: false) {
+                    UX.feedback()
+                    MicroHintStore.shared.complete(.tfRowSwipeStopTesting)
+                    pendingStopSingleApp = app
+                }
+            ]
+        )
+        .contextMenu {
+            if canStopTesting {
+                Button(role: .destructive) {
+                    UX.feedback()
+                    MicroHintStore.shared.complete(.tfRowSwipeStopTesting)
+                    pendingStopSingleApp = app
+                } label: {
+                    Label("退出测试", systemImage: "rectangle.portrait.and.arrow.right")
                 }
             }
-            .padding(.vertical, 4)
         }
     }
 
@@ -703,17 +1145,18 @@ struct TestFlightHomeView: View {
                     Text(verbatim: note)
                         .font(.caption2)
                         .foregroundStyle(.tint)
+                        .lineLimit(1)
                 } else if model.installFailedAppIDs.contains(app.id), let note = model.installNotes[app.id] {
                     Text(verbatim: note)
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(UX.Semantic.warningText)
                         .lineLimit(1)
                 }
             }
         case .failed:
             Text(verbatim: state.message ?? AppText.text("下载失败"))
                 .font(.caption)
-                .foregroundStyle(.red)
+                .foregroundStyle(UX.Semantic.dangerText)
                 .lineLimit(2)
         }
     }
@@ -722,6 +1165,8 @@ struct TestFlightHomeView: View {
     private func twoLineOfficialMeta(app: TFBetaApp, detail: TFAppDetail?) -> some View {
         let versionLine = Self.versionLine(app: app, detail: detail)
         let days = detail?.daysRemaining()
+        let installed = model.installedBeta(for: app)
+        let installedOutdated = installed.map { model.isInstalledBetaOutdated(for: app, installed: $0) } ?? false
         VStack(alignment: .leading, spacing: 2) {
             if !versionLine.isEmpty {
                 Text(verbatim: versionLine)
@@ -729,16 +1174,20 @@ struct TestFlightHomeView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 if let days {
                     if days == 0 {
                         Text("已过期")
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(UX.Semantic.dangerText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     } else {
                         Text(AppText.text("剩余 \(days) 天"))
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(days <= 7 ? Color.orange : Color.secondary)
+                            .foregroundStyle(days <= 7 ? UX.Semantic.warningText : Color.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                 } else if versionLine.isEmpty {
                     Text(verbatim: app.developerName ?? "TestFlight")
@@ -746,6 +1195,22 @@ struct TestFlightHomeView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                if installed != nil && !installedOutdated {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text("已安装")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            if let installed, installedOutdated {
+                Text(AppText.text("已装 v\(installed.displayVersion)"))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(UX.tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
         }
     }
@@ -790,48 +1255,15 @@ struct TestFlightHomeView: View {
     @ViewBuilder
     private func rowAccessory(app: TFBetaApp, state: TFRowState, isInstalling: Bool) -> some View {
         let _ = capabilityRefreshTick
-        let phase: AppStoreActionPhase = {
-            switch state.stage {
-            case .idle:
-                return .capsule(title: "获取", filled: false, enabled: model.isSignedIn)
-            case .resolving, .installing:
-                return .loading
-            case .downloading:
-                return state.total > 0 ? .downloading(state.fraction) : .loading
-            case .paused:
-                return .capsule(title: "继续", filled: false, enabled: true)
-            case .verifying:
-                return .processing
-            case .done:
-                return isInstalling
-                    ? .processing
-                    : .capsule(title: "安装", filled: true, enabled: true)
-            case .failed:
-                return .capsule(title: "重试", filled: false, enabled: model.isSignedIn)
-            }
-        }()
-        let label: String = {
-            switch state.stage {
-            case .idle: return AppText.text("下载 \(app.name)")
-            case .resolving, .installing: return AppText.text("取消下载 \(app.name)")
-            case .downloading: return AppText.text("暂停")
-            case .paused: return AppText.text("继续")
-            case .verifying: return AppText.text("正在校验 \(app.name)")
-            case .done: return isInstalling ? AppText.text("正在安装 \(app.name)") : AppText.text("安装 \(app.name)")
-            case .failed: return AppText.text("重试下载 \(app.name)")
-            }
-        }()
-        let valueText: String? = {
-            if state.stage == .downloading, state.total > 0 {
-                return "\(Int((state.fraction * 100).rounded()))%"
-            }
-            return nil
-        }()
-        AppStoreActionButton(
-            phase: phase,
-            insideNavigationLink: true,
-            accessibilityLabelText: label,
-            accessibilityValueText: valueText
+        let _ = model.productRevision
+        let hasUpdate = state.stage == .idle && model.hasUpdateAvailable(for: app)
+        TFRowActionButtonHost(
+            app: app,
+            state: state,
+            progressState: model.progressStore.state(for: app.id),
+            hasUpdate: hasUpdate,
+            isSignedIn: model.isSignedIn,
+            isInstalling: isInstalling
         ) {
             switch state.stage {
             case .idle, .failed:
@@ -928,6 +1360,21 @@ struct TFActiveDownloadItem: Identifiable, Equatable {
     let iconColors: TFIconColors?
     let startedAt: Date
     let platform: String?
+    let buildID: String?
+
+    init(app: TFBetaApp, displayName: String, versionLabel: String, bundleID: String,
+         iconURL: URL?, iconColors: TFIconColors?, startedAt: Date,
+         platform: String?, buildID: String? = nil) {
+        self.app = app
+        self.displayName = displayName
+        self.versionLabel = versionLabel
+        self.bundleID = bundleID
+        self.iconURL = iconURL
+        self.iconColors = iconColors
+        self.startedAt = startedAt
+        self.platform = platform
+        self.buildID = buildID
+    }
 
     var nonPhonePlatformBadge: String? {
         switch (platform ?? "").lowercased() {
@@ -941,9 +1388,161 @@ struct TFActiveDownloadItem: Identifiable, Equatable {
 
 // MARK: - Shared Process-Wide ViewModel (Zero-Reload Navigation + L3 -> L2 -> Controlled L1)
 
+/// Per-row isolated TestFlight download byte progress so 4Hz progress ticks only
+/// redraw the active row's button/status line instead of invalidating `TFHomeModel`.
+@MainActor
+final class TFRowProgressState: ObservableObject {
+    @Published var received: Int64 = 0
+    @Published var total: Int64 = 0
+
+    var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1, max(0, Double(received) / Double(total)))
+    }
+}
+
+/// Manages per-app `TFRowProgressState` instances cleanly isolated from `TFHomeModel`.
+@MainActor
+final class TFDownloadProgressStore {
+    private var states: [String: TFRowProgressState] = [:]
+
+    func state(for appID: String) -> TFRowProgressState {
+        if let existing = states[appID] { return existing }
+        let created = TFRowProgressState()
+        states[appID] = created
+        return created
+    }
+
+    func current(for appID: String) -> (received: Int64, total: Int64)? {
+        guard let existing = states[appID] else { return nil }
+        return (existing.received, existing.total)
+    }
+
+    func update(appID: String, received: Int64, total: Int64) {
+        let box = state(for: appID)
+        let resolvedTotal = total > 0 ? total : box.total
+        if box.received != received { box.received = received }
+        if box.total != resolvedTotal { box.total = resolvedTotal }
+    }
+
+    func clear(for appID: String) {
+        if let existing = states.removeValue(forKey: appID) {
+            existing.received = 0
+            existing.total = 0
+        }
+    }
+
+    func clearAll() {
+        for box in states.values {
+            box.received = 0
+            box.total = 0
+        }
+        states.removeAll(keepingCapacity: true)
+    }
+}
+
+/// Isolated diagnostic log buffer for TestFlight so every `TFLog` line does not
+/// trigger `TFHomeModel.objectWillChange` across `DownloadsView` / `TestFlightHomeView`.
+@MainActor
+final class TFDiagnosticLogStore: ObservableObject {
+    @Published private(set) var lines: [String] = []
+
+    func push(_ line: String) {
+        lines.append(TFRedaction.clean(line))
+        if lines.count > 40 { lines.removeFirst(lines.count - 40) }
+    }
+
+    func reset(initialLine: String? = nil) {
+        if let initialLine, !initialLine.isEmpty {
+            lines = [TFRedaction.clean(initialLine)]
+        } else {
+            lines = []
+        }
+    }
+}
+
+/// Leaf host observing only one app's `TFRowProgressState` inside `TestFlightHomeView`.
+private struct TFRowActionButtonHost: View {
+    let app: TFBetaApp
+    let state: TFRowState
+    @ObservedObject var progressState: TFRowProgressState
+    let hasUpdate: Bool
+    let isSignedIn: Bool
+    let isInstalling: Bool
+    let action: () -> Void
+
+    private var effectiveTotal: Int64 {
+        progressState.total > 0 ? progressState.total : state.total
+    }
+
+    private var effectiveFraction: Double {
+        progressState.total > 0 ? progressState.fraction : state.fraction
+    }
+
+    var body: some View {
+        let phase: AppStoreActionPhase = {
+            switch state.stage {
+            case .idle:
+                return .capsule(title: hasUpdate ? "更新" : "获取", filled: false, enabled: isSignedIn)
+            case .resolving, .installing:
+                return .loading
+            case .downloading:
+                return effectiveTotal > 0 ? .downloading(effectiveFraction) : .loading
+            case .paused:
+                return .capsule(title: "继续", filled: false, enabled: true)
+            case .verifying:
+                return .processing
+            case .done:
+                return isInstalling
+                    ? .processing
+                    : .capsule(title: "安装", filled: true, enabled: true)
+            case .failed:
+                return .capsule(title: "重试", filled: false, enabled: isSignedIn)
+            }
+        }()
+        let label: String = {
+            switch state.stage {
+            case .idle: return hasUpdate ? AppText.text("更新 \(app.name)") : AppText.text("下载 \(app.name)")
+            case .resolving, .installing: return AppText.text("取消下载 \(app.name)")
+            case .downloading: return AppText.text("暂停")
+            case .paused: return AppText.text("继续")
+            case .verifying: return AppText.text("正在校验 \(app.name)")
+            case .done: return isInstalling ? AppText.text("正在安装 \(app.name)") : AppText.text("安装 \(app.name)")
+            case .failed: return AppText.text("重试下载 \(app.name)")
+            }
+        }()
+        let valueText: String? = {
+            if state.stage == .downloading, effectiveTotal > 0 {
+                return "\(Int((effectiveFraction * 100).rounded()))%"
+            }
+            return nil
+        }()
+        AppStoreActionButton(
+            phase: phase,
+            insideNavigationLink: false,
+            accessibilityLabelText: label,
+            accessibilityValueText: valueText,
+            action: action
+        )
+    }
+}
+
 @MainActor
 final class TFHomeModel: ObservableObject {
-    static let shared = TFHomeModel()
+    private(set) static var isInitialized = false
+    static let shared: TFHomeModel = {
+        isInitialized = true
+        let model = TFHomeModel()
+        DownloadActivity.shared.attachTestFlightIfNeeded(model)
+        return model
+    }()
+
+    let progressStore = TFDownloadProgressStore()
+    let logStore = TFDiagnosticLogStore()
+
+    func currentProgress(for appID: String) -> (received: Int64, total: Int64)? {
+        progressStore.current(for: appID)
+    }
 
     enum Phase { case idle, working }
 
@@ -977,14 +1576,17 @@ final class TFHomeModel: ObservableObject {
     @Published var verificationChannel: TFLogin.VerificationChannel = .trustedDevice
     @Published var isRefreshingCatalog = false
     @Published var isRestoringSilently = false
-    @Published var lines: [String] = []
     @Published var apps: [TFBetaApp] = []
     @Published var details: [String: TFAppDetail] = [:]
+    @Published var previousBuildsCache: [String: [TFPlatformBuild]] = [:]
+    @Published var loadingPreviousBuilds: Set<String> = []
+    @Published var previousBuildsError: [String: String] = [:]
     @Published var probe: TFGSAProbe?
     @Published var dsidTail = ""
     @Published var rows: [String: TFRowState] = [:]
     @Published var activeDownloadBuilds: [String: TFPlatformBuild] = [:]
     @Published private(set) var activeDownloads: [TFActiveDownloadItem] = []
+    @Published var productRevision: Int = 0
     @Published var networkDiagnosis: TFNetDiagnosis?
     @Published var proxyBypassed = false
     @Published var dnsPathSummary = "-"
@@ -996,6 +1598,68 @@ final class TFHomeModel: ObservableObject {
     @Published var installedAppIDs: Set<String> = []
     @Published var installFailedAppIDs: Set<String> = []
     @Published var installNeedsChannelAppIDs: Set<String> = []
+    @Published var stoppingTestAppIDs: Set<String> = []
+    @Published var bulkStopProgress: (done: Int, total: Int)? = nil
+    var isStoppingTests: Bool { !stoppingTestAppIDs.isEmpty || bulkStopProgress != nil }
+    @Published var pendingTerms: TFTermsAndConditions?
+    @Published var termsContentText: String?
+    @Published var isLoadingTerms = false
+    @Published var isAcceptingTerms = false
+    @Published var termsError: String?
+    @Published var screenshotsCache: [String: [TFScreenshotAsset]] = [:]
+    @Published var loadingScreenshots: Set<String> = []
+
+    struct InstalledBetaInfo: Equatable, Sendable {
+        let bundleID: String
+        let shortVersion: String
+        let buildVersion: String
+
+        var displayVersion: String {
+            if !shortVersion.isEmpty && !buildVersion.isEmpty && buildVersion.count <= 6 {
+                return "\(shortVersion) (\(buildVersion))"
+            }
+            return !shortVersion.isEmpty ? shortVersion : buildVersion
+        }
+    }
+
+    struct CrossAccountMatch: Identifiable, Sendable {
+        var id: String { "\(accountDsid):\(app.id)" }
+        let accountEmail: String
+        let accountName: String
+        let accountDsid: String
+        let app: TFBetaApp
+        let detailName: String?
+        let iconURL: URL?
+        let iconColors: TFIconColors?
+
+        var displayName: String {
+            if let detailName, !detailName.isEmpty { return detailName }
+            return app.name
+        }
+    }
+
+    struct RegionRestrictionInfo: Equatable, Sendable {
+        let appID: String
+        let currentCountry: String
+        let availableCountries: [String]
+        let inviteCode: String?
+
+        var regionsLabel: String {
+            availableCountries.joined(separator: " / ")
+        }
+    }
+
+    struct PendingRegionRescue {
+        let targetEmail: String
+        let appID: String
+        let appName: String
+        let inviteCode: String?
+    }
+
+    @Published var installedTestFlightByBundle: [String: InstalledBetaInfo] = [:]
+    @Published private(set) var cachedOtherAccountApps: [CrossAccountMatch] = []
+    @Published private(set) var regionRestrictions: [String: RegionRestrictionInfo] = [:]
+    @Published var rescueNotice: String?
     @Published var dsidConflict = false
     @Published var externalActiveSwitchEmail: String?
     @Published var networkMode: TFNetworkMode = TFNet.mode
@@ -1020,16 +1684,22 @@ final class TFHomeModel: ObservableObject {
     private var detailTask: Task<Void, Never>?
     private var hydrateTask: Task<Void, Never>?
     private var restoreTask: Task<Void, Never>?
+    private var productsScanTask: Task<Void, Never>?
+    private var installedScanTask: Task<Void, Never>?
+    private var lastInstalledScanAt: Date = .distantPast
+    private var otherAccountsScanTask: Task<Void, Never>?
+    private var pendingRegionRescue: PendingRegionRescue?
     private var accountEpoch = 0
     private var session: TFSession?
     private var context: TFContext?
     private var bootstrapped = false
+    private var lastObservedExternalActiveID: String?
     /// Tracks recent catalog sync per dsid so re-entering or toggling accounts within 5 min is 0ms.
     private var lastSyncedAt: [String: Date] = [:]
     /// Guards automatic first-time sign-in so each account tries at most ONCE per launch (anti-503).
     private var attemptedAutoSignInEmails: Set<String> = []
     private var productsCache: [String: String] = UserDefaults.standard.dictionary(forKey: "tf.products") as? [String: String] ?? [:]
-    private var resolvedProductURLs: [String: URL] = [:]
+    private var localProductsByBundle: [String: [TFProducts.Product]] = [:]
     private var checkedProductBundles: Set<String> = []
     var accountSummary = ""
     private var accountRosterSummary = ""
@@ -1045,6 +1715,310 @@ final class TFHomeModel: ObservableObject {
 
     var isSignedIn: Bool {
         session != nil && pageState != .sessionExpired
+    }
+
+    var activeSession: TFSession? {
+        pageState == .sessionExpired ? nil : session
+    }
+
+    var currentStorefrontCountry: String? {
+        guard let raw = context?.storefront ?? session?.baseHeaders["X-Apple-Store-Front"] else {
+            return nil
+        }
+        return StoreService.country(forStorefront: raw)
+    }
+
+    /// Switches TestFlight to an eligible-region Apple account and automatically downloads
+    /// (or accepts the public beta link and downloads) the region-restricted app once restored.
+    func switchAccountAndRescue(account: AppleAccount, appID: String, appName: String, inviteCode: String?) {
+        let rescue = PendingRegionRescue(
+            targetEmail: account.id,
+            appID: appID,
+            appName: appName,
+            inviteCode: inviteCode
+        )
+        switchToAccount(
+            email: account.id,
+            password: account.password,
+            storeAccountDsid: account.dsid,
+            preserveRegionRescue: rescue
+        )
+    }
+
+    func acceptInvite(code: String) async -> TFInviteAcceptResult {
+        guard let activeSession else { return .sessionExpired }
+        let epoch = accountEpoch
+        let outcome = await TFInviteAPI.acceptInvite(code: code, session: activeSession) { line in
+            TFLog.append(line)
+        }
+        guard accountEpoch == epoch else { return outcome }
+        switch outcome {
+        case .joined, .alreadyJoined:
+            Task { await self.refreshCatalog(force: true) }
+        case .sessionExpired:
+            pageState = .sessionExpired
+        default:
+            break
+        }
+        return outcome
+    }
+
+    func redeemCode(_ code: String) async -> TFInviteAcceptResult {
+        guard let activeSession else { return .sessionExpired }
+        let epoch = accountEpoch
+        let outcome = await TFInviteAPI.redeemCode(code, session: activeSession) { line in
+            TFLog.append(line)
+        }
+        guard accountEpoch == epoch else { return outcome }
+        switch outcome {
+        case .joined, .alreadyJoined:
+            Task { await self.refreshCatalog(force: true) }
+        case .sessionExpired:
+            pageState = .sessionExpired
+        default:
+            break
+        }
+        return outcome
+    }
+
+    func acceptPrivateInvite(token: String) async -> TFInviteAcceptResult {
+        guard let activeSession else { return .sessionExpired }
+        let epoch = accountEpoch
+        let outcome = await TFInviteAPI.acceptPrivateInvite(token: token, session: activeSession) { line in
+            TFLog.append(line)
+        }
+        guard accountEpoch == epoch else { return outcome }
+        switch outcome {
+        case .joined, .alreadyJoined:
+            Task { await self.refreshCatalog(force: true) }
+        case .sessionExpired:
+            pageState = .sessionExpired
+        default:
+            break
+        }
+        return outcome
+    }
+
+    // MARK: - Pending Terms & Conditions
+
+    func loadTermsContentIfNeeded() {
+        guard let pending = pendingTerms, let activeSession else { return }
+        if let inline = pending.contentText, !inline.isEmpty {
+            termsContentText = inline
+            return
+        }
+        if let existing = termsContentText, !existing.isEmpty { return }
+        guard !isLoadingTerms else { return }
+        isLoadingTerms = true
+        termsError = nil
+        let storefront = activeSession.baseHeaders["X-Apple-Store-Front"] ?? ""
+        let epoch = accountEpoch
+        Task {
+            do {
+                let text = try await TFAPI.fetchTermsContent(storefront: storefront, session: activeSession) { line in
+                    TFLog.append(line)
+                }
+                guard self.accountEpoch == epoch else { return }
+                self.termsContentText = text
+                self.isLoadingTerms = false
+            } catch {
+                guard self.accountEpoch == epoch else { return }
+                self.isLoadingTerms = false
+                self.termsError = error.localizedDescription
+            }
+        }
+    }
+
+    func acceptPendingTerms() async -> Bool {
+        guard let pending = pendingTerms, let activeSession, !isAcceptingTerms else { return false }
+        isAcceptingTerms = true
+        termsError = nil
+        let epoch = accountEpoch
+        defer { isAcceptingTerms = false }
+        do {
+            try await TFAPI.acceptTerms(versionID: pending.versionID, session: activeSession) { line in
+                TFLog.append(line)
+            }
+            guard accountEpoch == epoch else { return false }
+            self.pendingTerms = nil
+            self.termsContentText = nil
+            self.session?.pendingTerms = nil
+            UX.success()
+            return true
+        } catch {
+            guard accountEpoch == epoch else { return false }
+            self.termsError = error.localizedDescription
+            UX.error()
+            return false
+        }
+    }
+
+    // MARK: - App Preview Screenshots
+
+    func loadScreenshotsIfNeeded(for appID: String) {
+        guard screenshotsCache[appID] == nil, !loadingScreenshots.contains(appID),
+              let activeSession else { return }
+        loadingScreenshots.insert(appID)
+        let epoch = accountEpoch
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        Task {
+            let shots = await TFAPI.screenshots(appID: appID, isPhone: isPhone, session: activeSession) { line in
+                TFLog.append(line)
+            }
+            guard self.accountEpoch == epoch else { return }
+            self.loadingScreenshots.remove(appID)
+            self.screenshotsCache[appID] = shots
+        }
+    }
+
+    // MARK: - Silent Installed TestFlight Detection & Cross-Account Cache
+
+    /// Silently queries installed TestFlight apps via `NativeInstaller` when paired & supported.
+    /// Completely invisible and non-blocking: any failure (unpaired, loopback off, iOS 16) is
+    /// silently ignored and falls back seamlessly to local downloaded IPA comparison.
+    func refreshInstalledTestFlightSilently(force: Bool = false) {
+        guard NativeInstaller.listingIsAvailable,
+              NativeInstaller.isSystemVersionSupported,
+              NativeInstaller.hasPairingFile else { return }
+        if !force, Date().timeIntervalSince(lastInstalledScanAt) < 20 { return }
+        if installedScanTask != nil && !force { return }
+        lastInstalledScanAt = Date()
+        installedScanTask?.cancel()
+        installedScanTask = Task {
+            defer { self.installedScanTask = nil }
+            guard let apps = try? await NativeInstaller.installedApps() else { return }
+            guard !Task.isCancelled else { return }
+            var map: [String: InstalledBetaInfo] = [:]
+            for item in apps {
+                guard item.installed, item.placeholder != true,
+                      let signer = item.signer,
+                      signer.localizedCaseInsensitiveContains("TestFlight"),
+                      let rawBundle = item.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawBundle.isEmpty else { continue }
+                map[rawBundle.lowercased()] = InstalledBetaInfo(
+                    bundleID: rawBundle,
+                    shortVersion: (item.version ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                    buildVersion: (item.build ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+            if self.installedTestFlightByBundle != map {
+                self.installedTestFlightByBundle = map
+            }
+            TFLog.append("installed-tf: \(map.count) beta(s) detected")
+        }
+    }
+
+    /// Strict comparison for installed TestFlight beta vs remote TestFlight latest build.
+    /// Only returns `true` when remote is strictly newer (never flags equal, downgrade, or unknown).
+    nonisolated static func isRemoteNewer(remoteShort: String?,
+                                          remoteBuild: String?,
+                                          installedShort: String,
+                                          installedBuild: String) -> Bool {
+        let rShort = (remoteShort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rBuild = (remoteBuild ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let iShort = installedShort.trimmingCharacters(in: .whitespacesAndNewlines)
+        let iBuild = installedBuild.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !rShort.isEmpty && !iShort.isEmpty && rShort != iShort {
+            let cmp = rShort.compare(iShort, options: .numeric)
+            if cmp == .orderedDescending { return true }
+            if cmp == .orderedAscending { return false }
+        }
+        if !rBuild.isEmpty && !iBuild.isEmpty && rBuild != iBuild {
+            if let rNum = Int64(rBuild), let iNum = Int64(iBuild) {
+                return rNum > iNum
+            }
+            return rBuild.compare(iBuild, options: .numeric) == .orderedDescending
+        }
+        return false
+    }
+
+    func installedBeta(for app: TFBetaApp) -> InstalledBetaInfo? {
+        let bundle = (products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !bundle.isEmpty else { return nil }
+        return installedTestFlightByBundle[bundle]
+    }
+
+    func isInstalledBetaOutdated(for app: TFBetaApp, build: TFPlatformBuild? = nil, installed: InstalledBetaInfo? = nil) -> Bool {
+        if let build, !build.isNativeToPhone { return false }
+        guard let info = installed ?? installedBeta(for: app) else { return false }
+        let remoteShort: String? = {
+            if let v = build?.shortVersion, !v.isEmpty { return v }
+            if let v = details[app.id]?.shortVersion, !v.isEmpty { return v }
+            return app.latestVersion
+        }()
+        let remoteBuild: String? = {
+            if let b = build?.buildVersion, !b.isEmpty { return b }
+            if let b = details[app.id]?.buildVersion, !b.isEmpty { return b }
+            return nil
+        }()
+        return Self.isRemoteNewer(
+            remoteShort: remoteShort,
+            remoteBuild: remoteBuild,
+            installedShort: info.shortVersion,
+            installedBuild: info.buildVersion
+        )
+    }
+
+    func startUpdateAll(_ targets: [TFBetaApp]) {
+        for app in targets {
+            let state = rowState(app)
+            if state.stage == .idle || state.stage == .failed {
+                start(app)
+            }
+        }
+    }
+
+    /// Loads cached TestFlight catalogs of all other signed-in Apple accounts off the main thread
+    /// so cross-account search works instantaneously with zero extra network calls.
+    func reloadOtherAccountCatalogCache(using accountStore: TFAccountStore, nameOrder: AccountNameOrder) {
+        let currentEmail = AppleAccount.normalizedIdentifier(email)
+        let summaries: [(email: String, name: String, dsid: String)] = accountStore.accountSummaries.compactMap { item in
+            guard AppleAccount.normalizedIdentifier(item.email) != currentEmail else { return nil }
+            let linked = accountStore.account(for: item.email)
+            let dsid = linked?.dsid ?? ""
+            let display = linked.map { $0.name.isEmpty ? Self.mask($0.id) : $0.displayName(order: nameOrder) }
+                ?? (item.displayName.isEmpty ? Self.mask(item.email) : item.displayName)
+            return (item.email, display, dsid)
+        }
+        guard !summaries.isEmpty else {
+            if !cachedOtherAccountApps.isEmpty { cachedOtherAccountApps = [] }
+            return
+        }
+        otherAccountsScanTask?.cancel()
+        otherAccountsScanTask = Task {
+            let matches: [CrossAccountMatch] = await Task.detached(priority: .utility) {
+                var results: [CrossAccountMatch] = []
+                for acct in summaries {
+                    let resolvedDsid: String = {
+                        if !acct.dsid.isEmpty { return acct.dsid }
+                        return TFSessionStore.load(dsid: "", email: acct.email)?.dsid ?? ""
+                    }()
+                    guard !resolvedDsid.isEmpty,
+                          let catalog = TFSessionStore.loadCachedCatalog(dsid: resolvedDsid),
+                          !catalog.isEmpty else { continue }
+                    for app in catalog {
+                        let cachedDetail = TFSessionStore.loadDetail(appID: app.id)
+                        let cachedIcon = TFIcon.cached(appID: app.id)
+                        let cachedColors = cachedDetail?.iconAsset?.colors ?? TFIcon.cachedAsset(appID: app.id)?.colors
+                        results.append(CrossAccountMatch(
+                            accountEmail: acct.email,
+                            accountName: acct.name,
+                            accountDsid: resolvedDsid,
+                            app: app,
+                            detailName: cachedDetail?.name,
+                            iconURL: cachedIcon,
+                            iconColors: cachedColors
+                        ))
+                    }
+                }
+                return results
+            }.value
+            guard !Task.isCancelled else { return }
+            self.cachedOtherAccountApps = matches
+        }
     }
 
     var hasActiveDownloads: Bool {
@@ -1076,11 +2050,14 @@ final class TFHomeModel: ObservableObject {
     }
 
     func makeInstallJob(for app: TFBetaApp, packageURL: URL) -> DownloadJob {
+        let indexed = TFProductIndex.shared.item(forFile: packageURL)
         let detail = details[app.id]
-        let name = detail?.name ?? app.name
-        let bundle = products[app.id] ?? detail?.bundleID ?? app.bundleID
-        let short = (detail?.shortVersion ?? app.latestVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let build = (detail?.buildVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = indexed?.displayName ?? detail?.name ?? app.name
+        let bundle = indexed?.bundleID ?? products[app.id] ?? detail?.bundleID ?? app.bundleID
+        let indexedShort = (indexed?.shortVersion.isEmpty == false) ? indexed?.shortVersion : nil
+        let indexedBuild = (indexed?.buildVersion.isEmpty == false) ? indexed?.buildVersion : nil
+        let short = (indexedShort ?? detail?.shortVersion ?? app.latestVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (indexedBuild ?? detail?.buildVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let version = !short.isEmpty ? short : (!build.isEmpty ? build : "1.0")
         let size = Int64(packageURL.fileSizeBytes)
         let storeApp = StoreApp(
@@ -1119,11 +2096,12 @@ final class TFHomeModel: ObservableObject {
             UIApplication.shared.endBackgroundTask(current)
         }
         AppContainer.shared.downloads.syncTestFlightKeepAlive()
-        DownloadActivity.shared.sync()
+        DownloadActivity.shared.scheduleRefresh()
     }
 
     var hasNetworkWarning: Bool {
-        networkDiagnosis != nil || (probe != nil && probe?.reachable == false)
+        if session != nil && networkDiagnosis == nil { return false }
+        return networkDiagnosis != nil || (probe != nil && probe?.reachable == false)
     }
 
     func setNetworkMode(_ mode: TFNetworkMode) {
@@ -1132,11 +2110,36 @@ final class TFHomeModel: ObservableObject {
         proxyBypassed = TFNet.didBypassProxy
     }
 
+    func runNetworkPreflight() async {
+        let epoch = accountEpoch
+        let append: @Sendable (String) -> Void = { line in
+            TFLog.append(line)
+            Task { @MainActor in
+                guard self.accountEpoch == epoch else { return }
+                self.push(line)
+            }
+        }
+        async let gsaDNSFuture = TFDoh.probe("gsa.apple.com", log: append)
+        async let tfDNSFuture = TFDoh.probe("testflight.apple.com", log: append)
+        async let reachabilityFuture = TFGSA.probe(log: append)
+        let (gsaDNS, tfDNS, reachability) = await (gsaDNSFuture, tfDNSFuture, reachabilityFuture)
+        guard accountEpoch == epoch else { return }
+        dnsPathSummary = gsaDNS == tfDNS ? gsaDNS : "GSA: \(gsaDNS) · TF: \(tfDNS)"
+        probe = reachability
+        if reachability.reachable {
+            networkDiagnosis = nil
+        }
+        proxyBypassed = TFNet.didBypassProxy
+    }
+
     // MARK: - Bootstrap & Silent Session Restoration (L3 -> L2 -> Single Auto-L1)
 
     func bootstrapIfNeeded(using accountStore: TFAccountStore) {
         networkMode = TFNet.mode
-        TFSessionStore.prune(keepingAccounts: accountStore.apple.accounts)
+        let accountsSnapshot = accountStore.apple.accounts
+        Task.detached(priority: .utility) {
+            TFSessionStore.prune(keepingAccounts: accountsSnapshot)
+        }
 
         if bootstrapped {
             if (pageState == .noAccount || email.isEmpty),
@@ -1144,11 +2147,12 @@ final class TFHomeModel: ObservableObject {
                 switchToAccount(email: active.id, password: active.password, storeAccountDsid: active.dsid)
                 return
             }
-            // Already alive in memory: 0ms re-entry with zero redundant reload!
+            // Already alive in memory: 0ms re-entry with async background product check.
             if !apps.isEmpty { loadProducts() }
             return
         }
         bootstrapped = true
+        lastObservedExternalActiveID = accountStore.apple.activeID.map { AppleAccount.normalizedIdentifier($0) }
 
         #if DEBUG
         let wanted = ProcessInfo.processInfo.arguments
@@ -1193,6 +2197,11 @@ final class TFHomeModel: ObservableObject {
     func handleExternalActiveAccountChange(newActiveID: String?, accountStore: TFAccountStore) {
         guard bootstrapped, let newActiveID, !newActiveID.isEmpty else { return }
         let normalizedNew = AppleAccount.normalizedIdentifier(newActiveID)
+        // Ignore repeated `.onAppear` callbacks when the global Store active account
+        // has not actually changed (e.g. popping back from a TestFlight detail screen
+        // after switching accounts inside TestFlight).
+        if lastObservedExternalActiveID == normalizedNew { return }
+        lastObservedExternalActiveID = normalizedNew
         let normalizedCurrent = AppleAccount.normalizedIdentifier(email)
         guard normalizedNew != normalizedCurrent else {
             externalActiveSwitchEmail = nil
@@ -1208,9 +2217,11 @@ final class TFHomeModel: ObservableObject {
     }
 
     func switchToAccount(email newEmail: String, password newPassword: String,
-                         storeAccountDsid: String, custom: Bool = false) {
+                         storeAccountDsid: String, custom: Bool = false,
+                         preserveRegionRescue: PendingRegionRescue? = nil) {
         let previousDsid = session?.dsid
         accountEpoch += 1
+        pendingRegionRescue = preserveRegionRescue
         cancelAllDownloads()
         cancelSignIn()
         restoreTask?.cancel()
@@ -1218,32 +2229,46 @@ final class TFHomeModel: ObservableObject {
         isRestoringSilently = false
         detailTask?.cancel()
         hydrateTask?.cancel()
+        productsScanTask?.cancel()
+        progressStore.clearAll()
 
         session = nil
         context = nil
-        apps = []
-        details = [:]
-        rows = [:]
-        iconFiles = [:]
-        iconColors = [:]
-        iconRevisions = [:]
-        installNotes = [:]
-        installingAppIDs = []
-        installedAppIDs = []
-        installFailedAppIDs = []
-        installNeedsChannelAppIDs = []
-        dsidTail = ""
-        dsidConflict = false
-        externalActiveSwitchEmail = nil
-        networkDiagnosis = nil
+        if pendingTerms != nil { pendingTerms = nil }
+        if termsContentText != nil { termsContentText = nil }
+        if termsError != nil { termsError = nil }
+        if !apps.isEmpty { apps = [] }
+        if !details.isEmpty { details = [:] }
+        if !screenshotsCache.isEmpty { screenshotsCache = [:] }
+        if !loadingScreenshots.isEmpty { loadingScreenshots = [] }
+        if !previousBuildsCache.isEmpty { previousBuildsCache = [:] }
+        if !loadingPreviousBuilds.isEmpty { loadingPreviousBuilds = [] }
+        if !previousBuildsError.isEmpty { previousBuildsError = [:] }
+        if !regionRestrictions.isEmpty { regionRestrictions = [:] }
+        if !rows.isEmpty { rows = [:] }
+        if !iconFiles.isEmpty { iconFiles = [:] }
+        if !iconColors.isEmpty { iconColors = [:] }
+        if !iconRevisions.isEmpty { iconRevisions = [:] }
+        if !installNotes.isEmpty { installNotes = [:] }
+        if !installingAppIDs.isEmpty { installingAppIDs = [] }
+        if !installedAppIDs.isEmpty { installedAppIDs = [] }
+        if !installFailedAppIDs.isEmpty { installFailedAppIDs = [] }
+        if !installNeedsChannelAppIDs.isEmpty { installNeedsChannelAppIDs = [] }
+        if !dsidTail.isEmpty { dsidTail = "" }
+        if dsidConflict { dsidConflict = false }
+        if externalActiveSwitchEmail != nil { externalActiveSwitchEmail = nil }
+        if networkDiagnosis != nil { networkDiagnosis = nil }
+        if probe != nil { probe = nil }
 
         email = newEmail
         password = newPassword
         isUsingCustomSignIn = custom || newEmail.isEmpty
+        if let previousDsid, !previousDsid.isEmpty {
+            AccountScope.writeBack(dsid: previousDsid)
+        }
+        AccountScope.clearSharedCookies()
+        TFStoreCapture.reset()
         if custom || newEmail.isEmpty {
-            if let previousDsid { AccountScope.writeBack(dsid: previousDsid) }
-            AccountScope.clearSharedCookies()
-            TFStoreCapture.reset()
             pageState = .customSignIn
             return
         }
@@ -1251,12 +2276,20 @@ final class TFHomeModel: ObservableObject {
         // Switching accounts only restores silently via L3 (Keychain) / L2 (10-cookie jar);
         // GSA L1 sign-in always requires 2FA and must wait for explicit user confirmation.
         hydrateAndRestore(email: newEmail, storeAccountDsid: storeAccountDsid,
-                          previousDsid: previousDsid, allowAutoSignIn: false)
+                          previousDsid: nil, allowAutoSignIn: false)
     }
 
     func clearPersistedSession(storeAccountDsid: String) {
+        let closingSession = session
         let dsid = session?.dsid ?? storeAccountDsid
         accountEpoch += 1
+        if let closingSession {
+            Task.detached(priority: .utility) {
+                await TFAPI.closeSession(closingSession) { line in
+                    TFLog.append(line)
+                }
+            }
+        }
         TFSessionStore.delete(dsid: dsid, email: email)
         AccountScope.clearSharedCookies()
         TFStoreCapture.reset()
@@ -1270,8 +2303,18 @@ final class TFHomeModel: ObservableObject {
         hydrateTask?.cancel()
         session = nil
         context = nil
+        pendingTerms = nil
+        termsContentText = nil
+        termsError = nil
         apps = []
         details = [:]
+        screenshotsCache = [:]
+        loadingScreenshots = []
+        previousBuildsCache = [:]
+        loadingPreviousBuilds = []
+        previousBuildsError = [:]
+        regionRestrictions = [:]
+        pendingRegionRescue = nil
         rows = [:]
         dsidTail = ""
         dsidConflict = false
@@ -1309,16 +2352,31 @@ final class TFHomeModel: ObservableObject {
         // If we have a persisted Keychain session, restore silently.
         if let stored {
             let candidateSession = stored.tfSession
+            var invariantViolation: Error?
             let rebuiltContext: TFContext? = {
                 guard let amdm = stored.amdm, !amdm.isEmpty else { return nil }
-                return try? TFLogin.restoreContextFromSnapshot(
-                    dsid: stored.dsid,
-                    currentDsid: previousDsid,
-                    amdm: amdm,
-                    storeFront: stored.storeFront,
-                    log: { line in TFLog.append(line) }
-                )
+                do {
+                    return try TFLogin.restoreContextFromSnapshot(
+                        dsid: stored.dsid,
+                        currentDsid: previousDsid,
+                        amdm: amdm,
+                        storeFront: stored.storeFront,
+                        log: { line in TFLog.append(line) }
+                    )
+                } catch let error as TFError {
+                    if case .invariant = error { invariantViolation = error }
+                    return nil
+                } catch {
+                    return nil
+                }
             }()
+            if let invariantViolation {
+                append("restore: 不变量校验未通过（" + TFLogin.shortDescription(invariantViolation) + "）")
+                session = nil
+                context = nil
+                pageState = .readyToSignIn
+                return
+            }
 
             // Within 5-minute sync cooldown and cached catalog (even empty) already known: skip redundant network hit!
             if cachedCatalog != nil,
@@ -1326,6 +2384,7 @@ final class TFHomeModel: ObservableObject {
                Date().timeIntervalSince(syncedAt) < 300 {
                 session = candidateSession
                 context = rebuiltContext
+                dsidConflict = TFAccountStore.hasDSIDConflict(storeDsid: storeAccountDsid, petDsid: candidateSession.dsid)
                 pageState = apps.isEmpty ? .catalogEmpty : .catalogReady
                 // Still backfill any legacy details missing localized/expanded fields.
                 if !apps.isEmpty {
@@ -1379,6 +2438,7 @@ final class TFHomeModel: ObservableObject {
                             guard self.accountEpoch == epoch else { return }
                             self.session = candidateSession
                             self.context = rebuiltContext
+                            self.dsidConflict = TFAccountStore.hasDSIDConflict(storeDsid: storeAccountDsid, petDsid: candidateSession.dsid)
                             if case .authenticating = self.pageState {
                                 self.pageState = self.apps.isEmpty ? .catalogEmpty : .catalogReady
                             }
@@ -1416,6 +2476,7 @@ final class TFHomeModel: ObservableObject {
                                 guard self.accountEpoch == epoch else { return }
                                 self.session = candidateSession
                                 self.context = ctx
+                                self.dsidConflict = TFAccountStore.hasDSIDConflict(storeDsid: storeAccountDsid, petDsid: candidateSession.dsid)
                                 if case .authenticating = self.pageState {
                                     self.pageState = self.apps.isEmpty ? .catalogEmpty : .catalogReady
                                 }
@@ -1462,6 +2523,9 @@ final class TFHomeModel: ObservableObject {
         let sorted = catalog.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         self.session = session
         self.context = context
+        self.pendingTerms = session.pendingTerms
+        self.termsContentText = session.pendingTerms?.contentText
+        self.termsError = nil
         self.apps = sorted
         self.dsidTail = String(session.dsid.suffix(4))
         self.dsidConflict = TFAccountStore.hasDSIDConflict(storeDsid: storeAccountDsid, petDsid: session.dsid)
@@ -1474,6 +2538,49 @@ final class TFHomeModel: ObservableObject {
         self.loadProducts()
         self.hydrateCachedDetailsAndIcons(for: sorted)
         self.scheduleDetailAndIconFetch(for: sorted, session: session, force: false, log: log)
+        self.executePendingRegionRescueIfNeeded()
+    }
+
+    private func executePendingRegionRescueIfNeeded() {
+        guard let rescue = pendingRegionRescue,
+              AppleAccount.normalizedIdentifier(rescue.targetEmail) == AppleAccount.normalizedIdentifier(email) else {
+            return
+        }
+        pendingRegionRescue = nil
+        if let existing = apps.first(where: { $0.id == rescue.appID }) {
+            rescueNotice = AppText.text("已切换账号并开始下载「\(rescue.appName)」")
+            start(existing)
+            return
+        }
+        if let code = rescue.inviteCode, !code.isEmpty {
+            let epoch = accountEpoch
+            Task { [weak self] in
+                guard let self else { return }
+                let outcome = await self.acceptInvite(code: code)
+                guard self.accountEpoch == epoch else { return }
+                switch outcome {
+                case .joined, .alreadyJoined:
+                    await self.refreshCatalog(force: true)
+                    guard self.accountEpoch == epoch else { return }
+                    if let joinedApp = self.apps.first(where: { $0.id == rescue.appID }) {
+                        self.rescueNotice = AppText.text("已用对应地区账号加入并开始下载「\(rescue.appName)」")
+                        self.start(joinedApp)
+                    } else {
+                        self.rescueNotice = AppText.text("已加入「\(rescue.appName)」，可在列表点按下载")
+                    }
+                case .full:
+                    self.rescueNotice = AppText.text("已切换至对应地区账号，但「\(rescue.appName)」公开测试名额已满")
+                case .closed, .invalid:
+                    self.rescueNotice = AppText.text("已切换至对应地区账号，请用该账号重新接受测试邀请后下载")
+                case .sessionExpired:
+                    self.rescueNotice = AppText.text("已切换账号，请先完成 TestFlight 验证后再下载")
+                case .failed(_, let msg):
+                    self.rescueNotice = AppText.text("已切换账号，自动加入失败：\(msg)")
+                }
+            }
+            return
+        }
+        rescueNotice = AppText.text("已切换至对应地区账号，请用该账号重新接受「\(rescue.appName)」邀请后下载")
     }
 
     // MARK: - Sign-In (L1: GSA + 2FA)
@@ -1498,7 +2605,7 @@ final class TFHomeModel: ObservableObject {
         externalActiveSwitchEmail = nil
         TFNet.didBypassProxy = false
         proxyBypassed = false
-        lines = []
+        logStore.reset()
         probe = nil
         TFLog.reset()
         let email = email.trimmingCharacters(in: .whitespaces)
@@ -1514,7 +2621,7 @@ final class TFHomeModel: ObservableObject {
         accountSummary = runSummary
         if !runSummary.isEmpty {
             TFLog.append(runSummary)
-            lines = [runSummary]
+            logStore.reset(initialLine: runSummary)
         }
 
         let epoch = accountEpoch
@@ -1523,6 +2630,7 @@ final class TFHomeModel: ObservableObject {
                 guard let self, self.accountEpoch == epoch, self.phase == .working else { return }
                 self.awaitingCodeInput = true
                 self.isSubmittingCode = false
+                self.code = ""
                 let elapsed = Date().timeIntervalSince(self.lastPhoneSheetDismissedAt)
                 if elapsed < 0.45 {
                     let waitNs = UInt64((0.45 - elapsed) * 1_000_000_000)
@@ -1587,6 +2695,7 @@ final class TFHomeModel: ObservableObject {
                     self.awaitingCodeInput = false
                     self.needsCode = false
                     self.isSubmittingCode = false
+                    self.code = ""
                     self.pageState = .authenticating(AppText.text("建立 TestFlight 会话…"))
                 }
                 let session = try await TFAPI.authenticate(context: context, log: append)
@@ -1610,6 +2719,7 @@ final class TFHomeModel: ObservableObject {
                         storeAccountDsid: storeAccountDsid,
                         log: append
                     )
+                    UX.success()
                     self.append("完成：\(catalog.count) 个 App（会话已持久化）")
                 }
 
@@ -1678,10 +2788,9 @@ final class TFHomeModel: ObservableObject {
 
     func submitCode() {
         let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
+        guard !value.isEmpty, !isSubmittingCode else { return }
         awaitingCodeInput = false
         isSubmittingCode = true
-        code = ""
         UX.feedback()
         Task { await relay?.submit(value) }
     }
@@ -1692,11 +2801,12 @@ final class TFHomeModel: ObservableObject {
         }
     }
 
-    func refreshCatalog(force: Bool = true) async {
-        guard let session, phase == .idle, !isRefreshingCatalog else { return }
+    @discardableResult
+    func refreshCatalog(force: Bool = true) async -> String? {
+        guard let session, phase == .idle, !isRefreshingCatalog else { return nil }
         let epoch = accountEpoch
         isRefreshingCatalog = true
-        defer { isRefreshingCatalog = false }
+        defer { if accountEpoch == epoch { isRefreshingCatalog = false } }
         let append: @Sendable (String) -> Void = { line in
             TFLog.append(line)
             Task { @MainActor in
@@ -1705,7 +2815,7 @@ final class TFHomeModel: ObservableObject {
         }
         do {
             let catalog = try await TFAPI.catalog(session: session, log: append)
-            guard !Task.isCancelled, accountEpoch == epoch else { return }
+            guard !Task.isCancelled, accountEpoch == epoch else { return nil }
             let sorted = catalog.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             apps = sorted
             proxyBypassed = TFNet.didBypassProxy
@@ -1716,19 +2826,22 @@ final class TFHomeModel: ObservableObject {
             hydrateCachedDetailsAndIcons(for: sorted)
             scheduleDetailAndIconFetch(for: sorted, session: session, force: force, log: append)
             append("刷新完成：\(sorted.count) 个 App")
+            return nil
         } catch {
             guard !Task.isCancelled, accountEpoch == epoch,
-                  !(error is CancellationError), (error as NSError).code != NSURLErrorCancelled else { return }
+                  !(error is CancellationError), (error as NSError).code != NSURLErrorCancelled else { return nil }
+            append("刷新失败：" + TFLogin.shortDescription(error))
             if isSessionExpiredError(error) {
                 pageState = .sessionExpired
+                return nil
             }
-            append("刷新失败：" + TFLogin.shortDescription(error))
+            return force ? AppText.text("刷新测试列表失败，请检查网络后重试") : nil
         }
     }
 
     // MARK: - v3 Details & Icons
 
-    nonisolated private static func detailNeedsUpgrade(_ detail: TFAppDetail?) -> Bool {
+    nonisolated private static func detailNeedsUpgrade(_ detail: TFAppDetail?, app: TFBetaApp? = nil, maxAge: TimeInterval = 600) -> Bool {
         guard let detail else { return true }
         // Refresh cached details created before 3-bucket availability classification, multi-platform builds, or developer fallback.
         if detail.availability == nil { return true }
@@ -1741,7 +2854,13 @@ final class TFHomeModel: ObservableObject {
            !tmpl.contains("U007e") {
             return true
         }
-        return Date().timeIntervalSince(detail.cachedAt) >= 6 * 3600
+        if let latest = app?.latestVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !latest.isEmpty,
+           !detail.shortVersion.isEmpty,
+           latest != detail.shortVersion {
+            return true
+        }
+        return Date().timeIntervalSince(detail.cachedAt) >= maxAge
     }
 
     func ensureDetailLoaded(for app: TFBetaApp) async {
@@ -1750,13 +2869,17 @@ final class TFHomeModel: ObservableObject {
             if let colors = cached.iconAsset?.colors { iconColors[app.id] = colors }
         }
         guard let session else { return }
-        if !Self.detailNeedsUpgrade(details[app.id]) {
+        if details[app.id]?.detailHydrated == true,
+           !Self.detailNeedsUpgrade(details[app.id], app: app, maxAge: 300) {
             return
         }
+        let epoch = accountEpoch
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
         let append: @Sendable (String) -> Void = { line in
             TFLog.append(line)
-            Task { @MainActor in self.push(line) }
+            Task { @MainActor in
+                if self.accountEpoch == epoch { self.push(line) }
+            }
         }
         if let fresh = await TFAPI.appDetailV3(
             appID: app.id,
@@ -1766,8 +2889,11 @@ final class TFHomeModel: ObservableObject {
             session: session,
             log: append
         ) {
+            guard accountEpoch == epoch else { return }
             TFSessionStore.saveDetail(fresh)
+            TFAppUpdateMonitor.shared.recordObservedDetail(fresh, notifyIfNewer: false)
             let file = await TFIcon.cache(appID: app.id, asset: fresh.iconAsset, force: false, log: append)
+            guard accountEpoch == epoch else { return }
             details[app.id] = fresh
             if let colors = fresh.iconAsset?.colors { iconColors[app.id] = colors }
             if let file {
@@ -1807,9 +2933,21 @@ final class TFHomeModel: ObservableObject {
                 return (outDetails, outIcons, outColors)
             }.value
             guard !Task.isCancelled, let self else { return }
-            for (id, detail) in hydrated.details { self.details[id] = detail }
-            for (id, file) in hydrated.icons { self.iconFiles[id] = file }
-            for (id, colors) in hydrated.colors { self.iconColors[id] = colors }
+            if !hydrated.details.isEmpty {
+                var nextDetails = self.details
+                for (id, detail) in hydrated.details { nextDetails[id] = detail }
+                self.details = nextDetails
+            }
+            if !hydrated.icons.isEmpty {
+                var nextIcons = self.iconFiles
+                for (id, file) in hydrated.icons { nextIcons[id] = file }
+                self.iconFiles = nextIcons
+            }
+            if !hydrated.colors.isEmpty {
+                var nextColors = self.iconColors
+                for (id, colors) in hydrated.colors { nextColors[id] = colors }
+                self.iconColors = nextColors
+            }
         }
     }
 
@@ -1832,7 +2970,8 @@ final class TFHomeModel: ObservableObject {
                 detail.name = localizedName
                 changed = true
             }
-            if let localizedNotes = meta.testNotes, !localizedNotes.isEmpty, detail.whatsNew != localizedNotes {
+            if let localizedNotes = meta.testNotes, !localizedNotes.isEmpty,
+               (detail.whatsNew ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 detail.whatsNew = localizedNotes
                 changed = true
             }
@@ -1858,7 +2997,7 @@ final class TFHomeModel: ObservableObject {
             for app in list {
                 if let cached = TFSessionStore.loadDetail(appID: app.id) {
                     resolvedDetails[app.id] = cached
-                    if TFHomeModel.detailNeedsUpgrade(cached) {
+                    if TFHomeModel.detailNeedsUpgrade(cached, app: app) {
                         needsBulkFetch = true
                     }
                 } else {
@@ -1874,18 +3013,53 @@ final class TFHomeModel: ObservableObject {
                     log: log
                 )
                 if !bulk.isEmpty {
-                    for (appID, detail) in bulk {
+                    var mergedBulk: [String: TFAppDetail] = [:]
+                    mergedBulk.reserveCapacity(bulk.count)
+                    for (appID, rawDetail) in bulk {
+                        var detail = rawDetail
+                        if detail.shareURL == nil,
+                           let existing = resolvedDetails[appID] ?? TFSessionStore.loadDetail(appID: appID),
+                           let existingShare = existing.shareURL, !existingShare.isEmpty {
+                            detail = TFAppDetail(
+                                appID: detail.appID, name: detail.name, bundleID: detail.bundleID,
+                                developerName: detail.developerName, buildID: detail.buildID,
+                                shortVersion: detail.shortVersion, buildVersion: detail.buildVersion,
+                                expirationISO: detail.expirationISO, releaseDateISO: detail.releaseDateISO,
+                                whatsNew: detail.whatsNew, description: detail.description,
+                                fileSizeBytes: detail.fileSizeBytes,
+                                fileSizeUncompressedBytes: detail.fileSizeUncompressedBytes,
+                                compatibilityStatement: detail.compatibilityStatement,
+                                supportEmail: detail.supportEmail,
+                                shareURL: existingShare,
+                                privacyPolicyURL: detail.privacyPolicyURL,
+                                supportedDevices: detail.supportedDevices,
+                                termsOfService: detail.termsOfService,
+                                availability: detail.availability,
+                                incompatiblePlatforms: detail.incompatiblePlatforms,
+                                platformBuilds: detail.platformBuilds,
+                                iconAsset: detail.iconAsset,
+                                detailHydrated: false,
+                                cachedAt: detail.cachedAt
+                            )
+                        }
                         TFSessionStore.saveDetail(detail)
                         resolvedDetails[appID] = detail
+                        mergedBulk[appID] = detail
                     }
                     await MainActor.run {
                         guard let self, self.accountEpoch == epoch else { return }
-                        for (appID, detail) in bulk {
-                            self.details[appID] = detail
+                        var nextDetails = self.details
+                        var nextColors = self.iconColors
+                        var colorsChanged = false
+                        for (appID, detail) in mergedBulk {
+                            nextDetails[appID] = detail
                             if let colors = detail.iconAsset?.colors {
-                                self.iconColors[appID] = colors
+                                nextColors[appID] = colors
+                                colorsChanged = true
                             }
                         }
+                        self.details = nextDetails
+                        if colorsChanged { self.iconColors = nextColors }
                     }
                 }
             }
@@ -1910,6 +3084,7 @@ final class TFHomeModel: ObservableObject {
                                 log: log
                             ) {
                                 TFSessionStore.saveDetail(fresh)
+                                await TFAppUpdateMonitor.shared.recordObservedDetail(fresh, notifyIfNewer: true)
                                 detail = fresh
                             }
                         }
@@ -1934,15 +3109,33 @@ final class TFHomeModel: ObservableObject {
                     lastFlush = ProcessInfo.processInfo.systemUptime
                     await MainActor.run {
                         guard let self, self.accountEpoch == epoch else { return }
+                        var nextDetails = self.details
+                        var nextColors = self.iconColors
+                        var nextFiles = self.iconFiles
+                        var nextRevisions = self.iconRevisions
+                        var detailsChanged = false
+                        var colorsChanged = false
+                        var filesChanged = false
                         for (appID, detail, file) in batch {
                             if let detail {
-                                self.details[appID] = detail
-                                if let colors = detail.iconAsset?.colors { self.iconColors[appID] = colors }
+                                nextDetails[appID] = detail
+                                detailsChanged = true
+                                if let colors = detail.iconAsset?.colors {
+                                    nextColors[appID] = colors
+                                    colorsChanged = true
+                                }
                             }
                             if let file {
-                                self.iconFiles[appID] = file
-                                self.iconRevisions[appID, default: 0] += 1
+                                nextFiles[appID] = file
+                                nextRevisions[appID, default: 0] += 1
+                                filesChanged = true
                             }
+                        }
+                        if detailsChanged { self.details = nextDetails }
+                        if colorsChanged { self.iconColors = nextColors }
+                        if filesChanged {
+                            self.iconFiles = nextFiles
+                            self.iconRevisions = nextRevisions
                         }
                     }
                 }
@@ -1972,6 +3165,7 @@ final class TFHomeModel: ObservableObject {
         awaitingCodeInput = false
         needsCode = false
         isSubmittingCode = false
+        code = ""
         proxyBypassed = TFNet.didBypassProxy
 
         if case TFError.cancelled = error {
@@ -1991,12 +3185,14 @@ final class TFHomeModel: ObservableObject {
            !facts.isEmpty {
             networkDiagnosis = TFNetDiagnosis.bothFailed(facts)
             pageState = .networkBlocked
+            UX.warning()
             return
         }
 
         let vpnOrProxy = LocalHostRecord.proxyOrVPNActive || probe?.fakeIP != nil
         let (message, kind) = Self.classifySignInError(raw, vpnOrProxy: vpnOrProxy)
         pageState = .authFailed(message, kind)
+        UX.warning()
     }
 
     nonisolated static func classifySignInError(_ raw: String, vpnOrProxy: Bool) -> (message: String, kind: AuthFailureKind) {
@@ -2182,21 +3378,106 @@ final class TFHomeModel: ObservableObject {
 
     // MARK: - Row Actions (Download / Cancel / Install / Delete)
 
+    enum LocalBuildStatus: Equatable {
+        case none
+        case current(TFProducts.Product)
+        case outdated(latestLocal: TFProducts.Product)
+    }
+
+    /// Pure freshness decision comparing local downloaded TestFlight builds for one platform
+    /// against the latest remote build metadata.
+    nonisolated static func evaluateLocalBuildStatus(
+        localProducts: [TFProducts.Product],
+        remoteBuildID: String?,
+        remoteShortVersion: String?
+    ) -> LocalBuildStatus {
+        guard let newest = localProducts.first else { return .none }
+        let trimmedRemoteBuild = remoteBuildID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedRemoteBuild.isEmpty {
+            if let exact = localProducts.first(where: { $0.buildID == trimmedRemoteBuild }) {
+                return .current(exact)
+            }
+            return .outdated(latestLocal: newest)
+        }
+        let trimmedRemoteVersion = remoteShortVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedLocalVersion = newest.version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedRemoteVersion.isEmpty && !trimmedLocalVersion.isEmpty && trimmedRemoteVersion != trimmedLocalVersion {
+            return .outdated(latestLocal: newest)
+        }
+        return .current(newest)
+    }
+
+    func latestRemoteBuildID(for app: TFBetaApp, build: TFPlatformBuild? = nil) -> String? {
+        if let build {
+            let trimmed = build.buildID.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard let detail = details[app.id] else { return nil }
+        if let nativeID = detail.downloadablePlatformBuilds.first(where: \.isNativeToPhone)?.buildID,
+           !nativeID.isEmpty {
+            return nativeID
+        }
+        if (detail.availability == nil || detail.availability == .testing), !detail.buildID.isEmpty {
+            return detail.buildID
+        }
+        return nil
+    }
+
+    func localBuildStatus(for app: TFBetaApp, build: TFPlatformBuild? = nil) -> LocalBuildStatus {
+        let platform = (build?.platform ?? "ios").lowercased()
+        let bundle = products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID
+        guard !bundle.isEmpty else { return .none }
+        let local = matchingLocalProducts(bundle: bundle, platform: platform)
+        let remoteBuildID = latestRemoteBuildID(for: app, build: build)
+        let remoteVersion: String? = {
+            if let v = build?.shortVersion, !v.isEmpty { return v }
+            if let v = details[app.id]?.shortVersion, !v.isEmpty { return v }
+            return app.latestVersion
+        }()
+        return Self.evaluateLocalBuildStatus(
+            localProducts: local,
+            remoteBuildID: remoteBuildID,
+            remoteShortVersion: remoteVersion
+        )
+    }
+
+    func hasUpdateAvailable(for app: TFBetaApp, build: TFPlatformBuild? = nil) -> Bool {
+        if case .outdated = localBuildStatus(for: app, build: build) {
+            return true
+        }
+        return isInstalledBetaOutdated(for: app, build: build)
+    }
+
+    func localFallbackProduct(for app: TFBetaApp, build: TFPlatformBuild? = nil) -> TFProducts.Product? {
+        if case let .outdated(latestLocal) = localBuildStatus(for: app, build: build) {
+            return latestLocal
+        }
+        return nil
+    }
+
     func rowState(_ app: TFBetaApp) -> TFRowState {
+        let remoteBuildID = latestRemoteBuildID(for: app)
         if let state = rows[app.id], state.stage != .idle {
             let activeBuild = activeDownloadBuilds[app.id]
-            if activeBuild == nil || activeBuild?.isNativeToPhone == true {
-                return state
-            }
-            // A non-iOS build (e.g. Apple TV) finished downloading; do not mark the iPhone list row as ready to install.
+            let isNative = (activeBuild == nil || activeBuild?.isNativeToPhone == true)
             if state.stage != .done {
                 return state
             }
+            if isNative {
+                let stateBuildID = state.buildID
+                    ?? state.output?.deletingLastPathComponent().lastPathComponent
+                let matchesRemote = remoteBuildID == nil
+                    || (stateBuildID != nil && stateBuildID == remoteBuildID)
+                if matchesRemote, state.output != nil {
+                    return state
+                }
+            }
         }
-        if let url = productURL(for: app) {
+        if case let .current(product) = localBuildStatus(for: app) {
             var state = TFRowState()
             state.stage = .done
-            state.output = url
+            state.output = product.ipa
+            state.buildID = product.buildID
             return state
         }
         return TFRowState()
@@ -2206,15 +3487,24 @@ final class TFHomeModel: ObservableObject {
         guard let build else { return rowState(app) }
         if let state = rows[app.id], state.stage != .idle {
             if let active = activeDownloadBuilds[app.id] {
-                if active.id == build.id { return state }
+                if active.id == build.id {
+                    if state.stage != .done { return state }
+                    if state.buildID == nil || state.buildID == build.buildID { return state }
+                }
             } else if build.isNativeToPhone {
-                return state
+                let targetBuildID = state.buildID
+                    ?? state.output?.deletingLastPathComponent().lastPathComponent
+                    ?? latestRemoteBuildID(for: app)
+                if let targetBuildID, targetBuildID == build.buildID {
+                    return state
+                }
             }
         }
-        if let url = productURL(for: app, buildID: build.buildID) {
+        if case let .current(product) = localBuildStatus(for: app, build: build) {
             var state = TFRowState()
             state.stage = .done
-            state.output = url
+            state.output = product.ipa
+            state.buildID = product.buildID
             return state
         }
         return TFRowState()
@@ -2224,22 +3514,69 @@ final class TFHomeModel: ObservableObject {
         guard let buildID, !buildID.isEmpty else { return productURL(for: app) }
         let bundle = products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID
         guard !bundle.isEmpty else { return nil }
-        return TFProducts.product(bundle: bundle, buildID: buildID)?.ipa
+        return localProducts(for: bundle).first { $0.buildID == buildID }?.ipa
     }
 
     func productURL(for app: TFBetaApp) -> URL? {
-        if let bundle = products[app.id], let hit = productURL(appID: app.id, bundle: bundle) {
-            return hit
+        switch localBuildStatus(for: app) {
+        case let .current(product):
+            let bundle = products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID
+            if !bundle.isEmpty { remember(appID: app.id, bundle: bundle) }
+            return product.ipa
+        case let .outdated(latestLocal):
+            return latestLocal.ipa
+        case .none:
+            return nil
         }
-        if let bundle = details[app.id]?.bundleID, !bundle.isEmpty,
-           let hit = productURL(appID: app.id, bundle: bundle) {
-            remember(appID: app.id, bundle: bundle)
-            return hit
-        }
-        return nil
     }
 
-    func start(_ app: TFBetaApp, build targetBuild: TFPlatformBuild? = nil) {
+    func previousBuildsKey(appID: String, platform: String) -> String {
+        "\(appID):\(platform.lowercased())"
+    }
+
+    func loadPreviousBuilds(for app: TFBetaApp, build: TFPlatformBuild?, force: Bool = false) async {
+        let platform = build?.platform ?? "ios"
+        let key = previousBuildsKey(appID: app.id, platform: platform)
+        guard let session else {
+            previousBuildsError[key] = AppText.text("TestFlight 登录状态已过期，请返回主页重新验证。")
+            return
+        }
+        if !force, previousBuildsCache[key] != nil { return }
+        guard !loadingPreviousBuilds.contains(key) else { return }
+        loadingPreviousBuilds.insert(key)
+        previousBuildsError.removeValue(forKey: key)
+        let epoch = accountEpoch
+        let isIPadOnly = build?.isIPadOnly ?? false
+        let isWatchOnly = build?.isWatchOnly ?? false
+        let append: @Sendable (String) -> Void = { line in
+            TFLog.append(line)
+            Task { @MainActor in self.push(line) }
+        }
+        do {
+            let list = try await TFAPI.previousBuilds(
+                appID: app.id,
+                platform: platform,
+                isIPadOnly: isIPadOnly,
+                isWatchOnly: isWatchOnly,
+                session: session,
+                log: append
+            )
+            guard accountEpoch == epoch else { return }
+            previousBuildsCache[key] = list
+        } catch {
+            guard accountEpoch == epoch else { return }
+            let raw = TFLogin.shortDescription(error)
+            append("历史版本加载失败：\(raw)")
+            if isSessionExpiredError(error) {
+                previousBuildsError[key] = AppText.text("TestFlight 登录状态已过期，请返回主页重新验证。")
+            } else {
+                previousBuildsError[key] = AppText.text("无法加载历史版本，请检查网络后重试。")
+            }
+        }
+        loadingPreviousBuilds.remove(key)
+    }
+
+    func start(_ app: TFBetaApp, build targetBuild: TFPlatformBuild? = nil, exactBuildID: Bool = false) {
         guard !(rows[app.id]?.isBusy ?? false) else { return }
         guard let session else {
             rows[app.id] = failed(AppText.text("请先登录后再下载"))
@@ -2292,11 +3629,10 @@ final class TFHomeModel: ObservableObject {
         let progress: @Sendable (Int64, Int64) -> Void = { received, total in
             Task { @MainActor in
                 guard self.downloadTokens[app.id] == token else { return }
-                var current = self.rows[app.id] ?? TFRowState()
-                guard current.stage == .downloading else { return }
+                guard self.rows[app.id]?.stage == .downloading else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 if var metric = self.transferMetrics[app.id] {
-                    if now - metric.sampledAt >= 0.2 || (total > 0 && received >= total) {
+                    if now - metric.sampledAt >= 0.25 || (total > 0 && received >= total) {
                         metric.record(bytes: received, at: now)
                         self.transferMetrics[app.id] = metric
                     }
@@ -2305,13 +3641,13 @@ final class TFHomeModel: ObservableObject {
                 }
                 let lastPub = self.lastProgressPublish[app.id] ?? 0
                 let finished = total > 0 && received >= total
-                if !finished && now - lastPub < 0.1 && current.total > 0 {
+                let existingTotal = self.progressStore.current(for: app.id)?.total ?? 0
+                if !finished && now - lastPub < 0.25 && existingTotal > 0 {
                     return
                 }
                 self.lastProgressPublish[app.id] = now
-                current.received = received
-                current.total = total > 0 ? total : current.total
-                self.rows[app.id] = current
+                self.progressStore.update(appID: app.id, received: received, total: total)
+                DownloadActivity.shared.noteProgressTick()
             }
         }
 
@@ -2346,7 +3682,9 @@ final class TFHomeModel: ObservableObject {
                                                        storeCookies: resolvedContext.storeCookies, udid: udid)
                 let targetPlatform = targetBuild?.platform ?? "ios"
                 let buildID: String
-                if let explicitID = targetBuild?.buildID, !explicitID.isEmpty {
+                if exactBuildID, let explicitID = targetBuild?.buildID, !explicitID.isEmpty {
+                    buildID = explicitID
+                } else if let explicitID = targetBuild?.buildID, !explicitID.isEmpty {
                     buildID = (try? await TFAPI.buildID(appID: app.id, platform: targetPlatform, session: session, log: append)) ?? explicitID
                 } else {
                     buildID = try await TFAPI.buildID(appID: app.id, platform: targetPlatform, session: session, log: append)
@@ -2371,7 +3709,7 @@ final class TFHomeModel: ObservableObject {
                     }
                     // Appear in DownloadsView and tab badge only once metadata is ready
                     // and the actual package transfer begins, matching App Store downloads.
-                    self.registerActiveDownload(app, bundleOverride: bundle)
+                    self.registerActiveDownload(app, bundleOverride: bundle, buildID: buildID)
                     self.syncActiveBadge()
                     self.updateTFBackgroundExecution()
                 }
@@ -2411,26 +3749,33 @@ final class TFHomeModel: ObservableObject {
                     refresh: refresh,
                     log: append
                 )
+                let existingDetail = await MainActor.run { self.details[app.id] }
+                let productMapSnapshot = await MainActor.run { self.productsCache }
+                let updatedDetail: TFAppDetail? = await Task.detached(priority: .utility) {
+                    guard var detail = existingDetail else { return nil }
+                    if Self.applyLocalDisplayOverrides(to: &detail, app: app, productMap: productMapSnapshot) {
+                        TFSessionStore.saveDetail(detail)
+                        return detail
+                    }
+                    return nil
+                }.value
                 await MainActor.run {
                     guard self.downloadTokens[app.id] == token else { return }
+                    self.progressStore.clear(for: app.id)
                     var done = TFRowState()
                     done.stage = .done
                     done.output = report.output
+                    done.buildID = buildID
                     done.total = Int64(report.outputBytes)
                     done.received = Int64(report.outputBytes)
                     self.rows[app.id] = done
                     let isNativePlatform = targetBuild?.isNativeToPhone ?? true
                     let key = bundle.lowercased()
-                    if isNativePlatform {
-                        self.checkedProductBundles.insert(key)
-                        self.resolvedProductURLs[key] = report.output
-                    } else {
-                        self.checkedProductBundles.remove(key)
-                        self.resolvedProductURLs.removeValue(forKey: key)
-                    }
-                    if var detail = self.details[app.id], self.applyLocalDisplayOverrides(to: &detail, app: app) {
-                        TFSessionStore.saveDetail(detail)
-                        self.details[app.id] = detail
+                    self.checkedProductBundles.remove(key)
+                    self.localProductsByBundle.removeValue(forKey: key)
+                    self.productRevision &+= 1
+                    if let updatedDetail {
+                        self.details[app.id] = updatedDetail
                     }
                     let detail = self.details[app.id]
                     let completedItem = TFProductItem(
@@ -2463,9 +3808,21 @@ final class TFHomeModel: ObservableObject {
                             fileURL: report.output,
                             iconURL: completedItem.iconURL,
                             isTestFlight: true,
-                            onInstalled: nil
+                            onInstalled: nil,
+                            onCleanupAfterInstall: {
+                                Task { @MainActor in
+                                    await TFProductIndex.shared.deleteAsync(completedItem)
+                                    FairPlayPresentation.shared.markFilesChanged()
+                                }
+                            }
                         )
                         AppContainer.shared.downloads.enqueueExternalAutoInstall(autoTarget)
+                    }
+                    if !isNativePlatform || !AppContainer.shared.downloads.isExternalSilentInstallPending(fileURL: report.output) {
+                        AppContainer.shared.downloads.notifyDownloadCompleted(
+                            name: completedItem.displayName,
+                            version: completedItem.shortVersion
+                        )
                     }
                     self.activeDownloads.removeAll { $0.id == app.id }
                     self.transferMetrics.removeValue(forKey: app.id)
@@ -2477,12 +3834,26 @@ final class TFHomeModel: ObservableObject {
                     self.append("完成：\(report.output.lastPathComponent) \(report.outputBytes) B，成员 \(report.finalMembers)，加密 \(report.encryptedImages)")
                 }
             } catch {
+                let isCancelled: Bool = {
+                    if case TFError.cancelled = error { return true }
+                    if error is CancellationError || (error as NSError).code == NSURLErrorCancelled || handle.isCancelled { return true }
+                    return false
+                }()
+                var probedRegionInfo: (currentCountry: String, regions: TFRegionAvailability)?
+                if !isCancelled {
+                    let rawErr = TFLogin.shortDescription(error)
+                    let isRegionCandidate404 = rawErr.contains("[404 ") || rawErr.contains("不可用或不存在") || rawErr.lowercased().contains("not available")
+                    if isRegionCandidate404,
+                       let currentCountry = StoreService.country(forStorefront: resolvedContext.storefront)?.uppercased(),
+                       !currentCountry.isEmpty {
+                        let regions = await TFAPI.availableRegions(appID: app.id, currentCountry: currentCountry, log: append)
+                        if regions.isRestricted(for: currentCountry) {
+                            probedRegionInfo = (currentCountry, regions)
+                        }
+                    }
+                }
                 await MainActor.run {
                     guard self.downloadTokens[app.id] == token else { return }
-                    let isCancelled: Bool
-                    if case TFError.cancelled = error { isCancelled = true }
-                    else if error is CancellationError || (error as NSError).code == NSURLErrorCancelled || handle.isCancelled { isCancelled = true }
-                    else { isCancelled = false }
                     self.foregroundFallbackAppIDs.remove(app.id)
                     self.transferMetrics.removeValue(forKey: app.id)
                     self.lastProgressPublish.removeValue(forKey: app.id)
@@ -2497,7 +3868,19 @@ final class TFHomeModel: ObservableObject {
                         if self.isSessionExpiredError(error) {
                             self.pageState = .sessionExpired
                         }
-                        let msg = self.message(for: error)
+                        var resolvedMsg: String?
+                        if let probedRegionInfo {
+                            let shareCode = self.details[app.id]?.shareURL.flatMap { TFInviteLink.extractCode(from: $0) }
+                            let info = RegionRestrictionInfo(
+                                appID: app.id,
+                                currentCountry: probedRegionInfo.currentCountry,
+                                availableCountries: probedRegionInfo.regions.availableCountries,
+                                inviteCode: shareCode
+                            )
+                            self.regionRestrictions[app.id] = info
+                            resolvedMsg = AppText.text("当前 \(info.currentCountry) 账号不支持（仅限 \(info.regionsLabel)）")
+                        }
+                        let msg = resolvedMsg ?? self.message(for: error)
                         let displayName = self.details[app.id]?.name ?? app.name
                         self.recentOutcomes[app.id] = TerminalOutcome(
                             name: displayName,
@@ -2532,6 +3915,10 @@ final class TFHomeModel: ObservableObject {
         guard let handle = runs[app.id], var state = rows[app.id],
               state.stage == .resolving || state.stage == .installing || state.stage == .downloading else { return }
         handle.pause()
+        if let live = progressStore.current(for: app.id) {
+            state.received = live.received
+            if live.total > 0 { state.total = live.total }
+        }
         state.stage = .paused
         rows[app.id] = state
         transferMetrics.removeValue(forKey: app.id)
@@ -2546,6 +3933,7 @@ final class TFHomeModel: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         transferMetrics[app.id] = TransferMetrics(bytes: state.received, sampledAt: now)
         lastProgressPublish[app.id] = 0
+        progressStore.update(appID: app.id, received: state.received, total: state.total)
         state.stage = (state.total > 0 || state.received > 0) ? .downloading : .installing
         rows[app.id] = state
         handle.resume()
@@ -2576,6 +3964,7 @@ final class TFHomeModel: ObservableObject {
         recentOutcomes.removeValue(forKey: app.id)
         transferMetrics.removeValue(forKey: app.id)
         lastProgressPublish.removeValue(forKey: app.id)
+        progressStore.clear(for: app.id)
         activeDownloads.removeAll { $0.id == app.id }
         cleanupTemps(appID: app.id)
         rows[app.id] = TFRowState()
@@ -2590,6 +3979,7 @@ final class TFHomeModel: ObservableObject {
         recentOutcomes.removeValue(forKey: appID)
         transferMetrics.removeValue(forKey: appID)
         lastProgressPublish.removeValue(forKey: appID)
+        progressStore.clear(for: appID)
         if rows[appID]?.stage == .failed {
             rows[appID] = TFRowState()
         }
@@ -2601,7 +3991,7 @@ final class TFHomeModel: ObservableObject {
         transferMetrics[appID]
     }
 
-    private func registerActiveDownload(_ app: TFBetaApp, bundleOverride: String? = nil) {
+    private func registerActiveDownload(_ app: TFBetaApp, bundleOverride: String? = nil, buildID: String? = nil) {
         let detail = details[app.id]
         let name = detail?.name ?? app.name
         let activeBuild = activeDownloadBuilds[app.id]
@@ -2633,7 +4023,8 @@ final class TFHomeModel: ObservableObject {
             iconURL: iconFiles[app.id],
             iconColors: iconColors[app.id] ?? detail?.iconAsset?.colors,
             startedAt: startedAt,
-            platform: activeBuild?.platform
+            platform: activeBuild?.platform,
+            buildID: buildID ?? activeBuild?.buildID
         )
         if let idx = existingIndex {
             activeDownloads[idx] = entry
@@ -2679,8 +4070,9 @@ final class TFHomeModel: ObservableObject {
                 try? FileManager.default.removeItem(at: product.directory)
             }
             let key = bundle.lowercased()
-            resolvedProductURLs.removeValue(forKey: key)
-            checkedProductBundles.insert(key)
+            localProductsByBundle.removeValue(forKey: key)
+            checkedProductBundles.remove(key)
+            productRevision &+= 1
         }
         cleanupTemps(appID: app.id)
         rows[app.id] = TFRowState()
@@ -2693,13 +4085,95 @@ final class TFHomeModel: ObservableObject {
         append("已删除本地产物：\(app.name)")
     }
 
+    struct StopTestingSummary {
+        let succeeded: Int
+        let failed: Int
+        let firstError: String?
+    }
+
+    /// Stops testing one or more TestFlight apps on the active session, updating both
+    /// in-memory lists and cached catalog immediately as each app succeeds.
+    func stopTesting(apps targets: [TFBetaApp]) async -> StopTestingSummary {
+        guard !targets.isEmpty else { return StopTestingSummary(succeeded: 0, failed: 0, firstError: nil) }
+        guard let currentSession = session else {
+            return StopTestingSummary(succeeded: 0, failed: targets.count, firstError: AppText.text("当前未登录 TestFlight，请先登录后重试。"))
+        }
+        let expectedEpoch = accountEpoch
+        let isBatch = targets.count > 1
+        if isBatch { bulkStopProgress = (0, targets.count) }
+        defer {
+            if isBatch { bulkStopProgress = nil }
+            for item in targets { stoppingTestAppIDs.remove(item.id) }
+        }
+
+        var succeeded = 0
+        var failed = 0
+        var firstError: String?
+        let log: @Sendable (String) -> Void = { [weak self] line in
+            TFLog.append(line)
+            Task { @MainActor [weak self] in self?.push(line) }
+        }
+
+        for (idx, target) in targets.enumerated() {
+            if Task.isCancelled || accountEpoch != expectedEpoch { break }
+            stoppingTestAppIDs.insert(target.id)
+            do {
+                try await TFAPI.stopTesting(appID: target.id, session: currentSession, log: log)
+                guard accountEpoch == expectedEpoch else { break }
+                succeeded += 1
+                self.apps.removeAll { $0.id == target.id }
+                self.details.removeValue(forKey: target.id)
+                self.previousBuildsCache.removeValue(forKey: target.id)
+                self.previousBuildsError.removeValue(forKey: target.id)
+                self.rows.removeValue(forKey: target.id)
+                TFSessionStore.saveCatalog(self.apps, dsid: currentSession.dsid)
+            } catch {
+                failed += 1
+                if firstError == nil {
+                    firstError = Self.friendlyStopTestingError(error)
+                }
+                append("退出测试失败（\(target.name)）：\(error.localizedDescription)")
+                if case TFError.http(let status, _, _) = error, status == 401 {
+                    // Session expired: abort remaining items instead of spamming 401s.
+                    failed += max(0, targets.count - idx - 1)
+                    break
+                }
+            }
+            stoppingTestAppIDs.remove(target.id)
+            if isBatch {
+                bulkStopProgress = (idx + 1, targets.count)
+                if idx + 1 < targets.count {
+                    try? await compatSleep(milliseconds: Double(250))
+                }
+            }
+        }
+        return StopTestingSummary(succeeded: succeeded, failed: failed, firstError: firstError)
+    }
+
+    private static func friendlyStopTestingError(_ error: Error) -> String {
+        if case TFError.http(let status, _, let body) = error {
+            if let data = body.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let messages = obj["messages"] as? [[String: Any]],
+               let first = messages.first?["message"] as? String {
+                let clean = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { return clean }
+            }
+            if status == 401 {
+                return AppText.text("TestFlight 会话已过期，请刷新后重试。")
+            }
+            return AppText.text("退出测试失败（HTTP \(status)）")
+        }
+        return error.localizedDescription
+    }
+
     /// Called by `TFProductIndex` when a TestFlight IPA is deleted from DownloadsView or PackagesView,
-    /// immediately reverting the corresponding TestFlight row/detail back to "获取".
+    /// immediately re-evaluating the corresponding TestFlight row/detail state without cancelling active downloads.
     func didDeleteProduct(appID: String, bundleID: String) {
         var matchedIDs: Set<String> = [appID]
         let lowerBundle = bundleID.lowercased()
-        resolvedProductURLs.removeValue(forKey: lowerBundle)
-        checkedProductBundles.insert(lowerBundle)
+        localProductsByBundle.removeValue(forKey: lowerBundle)
+        checkedProductBundles.remove(lowerBundle)
         for app in apps {
             let b = (products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID).lowercased()
             if b == lowerBundle { matchedIDs.insert(app.id) }
@@ -2707,13 +4181,22 @@ final class TFHomeModel: ObservableObject {
         for (id, b) in products where b.lowercased() == lowerBundle {
             matchedIDs.insert(id)
         }
-        for id in matchedIDs {
-            rows[id] = TFRowState()
-            installedAppIDs.remove(id)
-            installNotes[id] = nil
-            installFailedAppIDs.remove(id)
-            installNeedsChannelAppIDs.remove(id)
+        let remainingProducts = TFProducts.all(bundle: bundleID)
+        if !remainingProducts.isEmpty {
+            localProductsByBundle[lowerBundle] = remainingProducts
+            checkedProductBundles.insert(lowerBundle)
+        } else {
+            for id in matchedIDs {
+                if rows[id]?.isBusy != true && rows[id]?.stage != .paused {
+                    rows[id] = TFRowState()
+                }
+                installedAppIDs.remove(id)
+                installNotes[id] = nil
+                installFailedAppIDs.remove(id)
+                installNeedsChannelAppIDs.remove(id)
+            }
         }
+        productRevision &+= 1
     }
 
     /// Install through the single coordinator entry; `source: .testFlight` is display only.
@@ -2722,9 +4205,12 @@ final class TFHomeModel: ObservableObject {
         guard let package = productURL(for: app) else { return }
         let bundle = products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID
         guard !bundle.isEmpty else { return }
+        let epoch = accountEpoch
         let append: @Sendable (String) -> Void = { line in
             TFLog.append(line)
-            Task { @MainActor in self.push(line) }
+            Task { @MainActor in
+                if self.accountEpoch == epoch { self.push(line) }
+            }
         }
         if method == .save {
             InstallCoordinator.shared.preferredMethod = .save
@@ -2744,14 +4230,18 @@ final class TFHomeModel: ObservableObject {
                     package: package, bundleID: bundle, source: .testFlight,
                     method: method, installation: installation,
                     progress: { note in
-                        Task { @MainActor in self?.installNotes[app.id] = note }
+                        Task { @MainActor in
+                            guard let self, self.accountEpoch == epoch else { return }
+                            self.installNotes[app.id] = note
+                        }
                     })
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.accountEpoch == epoch else { return }
                     self.installingAppIDs.remove(app.id)
                     if outcome.installed {
                         self.installNotes[app.id] = nil
                         UX.success()
+                        self.refreshInstalledTestFlightSilently(force: true)
                     } else {
                         self.installNotes[app.id] = AppText.text("安装未完成")
                     }
@@ -2762,7 +4252,7 @@ final class TFHomeModel: ObservableObject {
                 let text = installError?.message ?? TFLogin.shortDescription(error)
                 let needsChannel = installError?.needsNativeChannel ?? false
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.accountEpoch == epoch else { return }
                     self.installingAppIDs.remove(app.id)
                     self.installFailedAppIDs.insert(app.id)
                     if needsChannel { self.installNeedsChannelAppIDs.insert(app.id) }
@@ -2822,7 +4312,7 @@ final class TFHomeModel: ObservableObject {
         }
         if text.contains("validate") || text.contains("成员数") || text.contains("校验")
             || text.contains("下载长度") || text.contains("bundle 与请求") || text.contains("加密 Mach-O") {
-            return AppText.text("产物校验失败，已清理")
+            return AppText.text("安装包校验失败，已自动清理")
         }
         if text.contains("-1005") || text.contains("网络连接已中断") || text.contains("timed out") {
             return AppText.text("网络中断，请稍后重试")
@@ -2849,24 +4339,36 @@ final class TFHomeModel: ObservableObject {
     }
 
     func invalidateProductCache() {
-        resolvedProductURLs.removeAll(keepingCapacity: true)
+        localProductsByBundle.removeAll(keepingCapacity: true)
         checkedProductBundles.removeAll(keepingCapacity: true)
     }
 
-    func productURL(appID: String, bundle: String) -> URL? {
+    func localProducts(for bundle: String) -> [TFProducts.Product] {
         let key = bundle.lowercased()
         if checkedProductBundles.contains(key) {
-            return resolvedProductURLs[key]
+            return localProductsByBundle[key] ?? []
         }
-        let url = TFProducts.newest(bundle: bundle, matchingPlatform: "ios")?.ipa
-        checkedProductBundles.insert(key)
-        if let url { resolvedProductURLs[key] = url }
-        return url
+        return []
+    }
+
+    func matchingLocalProducts(bundle: String, platform: String) -> [TFProducts.Product] {
+        let target = platform.lowercased()
+        return localProducts(for: bundle).filter { product in
+            guard let recorded = product.platform?.lowercased(), !recorded.isEmpty else {
+                return target == "ios"
+            }
+            return recorded == target
+        }
+    }
+
+    func productURL(appID: String, bundle: String) -> URL? {
+        matchingLocalProducts(bundle: bundle, platform: "ios").first?.ipa
     }
 
     private var products: [String: String] {
         get { productsCache }
         set {
+            guard productsCache != newValue else { return }
             productsCache = newValue
             UserDefaults.standard.set(newValue, forKey: "tf.products")
         }
@@ -2880,29 +4382,78 @@ final class TFHomeModel: ObservableObject {
     }
 
     func loadProducts() {
-        _ = TFProducts.migrateFlatLayout()
-        invalidateProductCache()
-        var changed = false
-        for app in apps {
-            let bundle = products[app.id] ?? details[app.id]?.bundleID ?? app.bundleID
-            guard !bundle.isEmpty else { continue }
-            if let url = productURL(appID: app.id, bundle: bundle) {
-                if rows[app.id] == nil || rows[app.id]?.stage == .idle {
-                    var state = TFRowState()
-                    state.stage = .done
-                    state.output = url
-                    rows[app.id] = state
-                    remember(appID: app.id, bundle: bundle)
-                    changed = true
+        let epoch = accountEpoch
+        let currentApps = apps
+        let currentDetails = details
+        let currentProducts = productsCache
+        productsScanTask?.cancel()
+        productsScanTask = Task { [weak self] in
+            let scanned = await Task.detached(priority: .utility) { () -> ([String: [TFProducts.Product]], Set<String>, [(TFBetaApp, String)]) in
+                _ = TFProducts.migrateFlatLayout()
+                var byBundle: [String: [TFProducts.Product]] = [:]
+                var checked = Set<String>()
+                var pairs: [(TFBetaApp, String)] = []
+                for app in currentApps {
+                    if Task.isCancelled { break }
+                    let bundle = currentProducts[app.id] ?? currentDetails[app.id]?.bundleID ?? app.bundleID
+                    guard !bundle.isEmpty else { continue }
+                    pairs.append((app, bundle))
+                    let key = bundle.lowercased()
+                    if checked.insert(key).inserted {
+                        byBundle[key] = TFProducts.all(bundle: bundle)
+                    }
                 }
-            } else if rows[app.id]?.stage == .done {
-                rows[app.id] = TFRowState()
-                installedAppIDs.remove(app.id)
-                installNotes[app.id] = nil
+                return (byBundle, checked, pairs)
+            }.value
+            guard !Task.isCancelled, let self, self.accountEpoch == epoch else { return }
+            let previousMap = self.localProductsByBundle
+            self.localProductsByBundle = scanned.0
+            self.checkedProductBundles = scanned.1
+
+            var nextProductsMap = self.productsCache
+            var nextRows = self.rows
+            var rowsChanged = false
+            var nextInstalled = self.installedAppIDs
+            var installedChanged = false
+            var nextInstallNotes = self.installNotes
+            var notesChanged = false
+            var downloadedCount = 0
+
+            for (app, bundle) in scanned.2 {
+                switch self.localBuildStatus(for: app) {
+                case .current:
+                    nextProductsMap[app.id] = bundle
+                    downloadedCount += 1
+                case .outdated:
+                    nextProductsMap[app.id] = bundle
+                    if nextRows[app.id]?.stage == .done {
+                        nextRows[app.id] = TFRowState()
+                        rowsChanged = true
+                    }
+                case .none:
+                    if nextRows[app.id]?.stage == .done {
+                        nextRows[app.id] = TFRowState()
+                        rowsChanged = true
+                        if nextInstalled.remove(app.id) != nil { installedChanged = true }
+                        if nextInstallNotes.removeValue(forKey: app.id) != nil { notesChanged = true }
+                    }
+                }
             }
+
+            if nextProductsMap != self.productsCache { self.products = nextProductsMap }
+            if rowsChanged { self.rows = nextRows }
+            if installedChanged { self.installedAppIDs = nextInstalled }
+            if notesChanged { self.installNotes = nextInstallNotes }
+
+            let productPathsChanged = previousMap.keys != scanned.0.keys || previousMap.contains { key, oldList in
+                oldList.map(\.ipa) != scanned.0[key]?.map(\.ipa)
+            }
+            if productPathsChanged || rowsChanged || previousMap.isEmpty {
+                self.productRevision &+= 1
+            }
+            TFProductIndex.shared.refresh()
+            if downloadedCount > 0 { self.append("已下载：\(downloadedCount) 个最新产物") }
         }
-        TFProductIndex.shared.refresh()
-        if changed { append("已下载：\(rows.values.filter { $0.stage == .done }.count) 个产物") }
     }
 
     private func append(_ line: String) {
@@ -2911,8 +4462,172 @@ final class TFHomeModel: ObservableObject {
     }
 
     private func push(_ line: String) {
-        lines.append(TFRedaction.clean(line))
-        if lines.count > 40 { lines.removeFirst(lines.count - 40) }
+        logStore.push(line)
+    }
+}
+
+/// Route-pushed wrapper for `TFAccountSheet` so `TestFlightHomeView` never mixes
+/// value-based `NavigationStack(path:)` with `.navigationDestination(isPresented:)` on iOS 16
+/// and retains navigation state across Duo fold/unfold & iPad Split View resizes.
+struct TestFlightAccountRouteView: View {
+    @EnvironmentObject private var store: ToolStore
+    @EnvironmentObject private var apple: AppleService
+    @ObservedObject private var model = TFHomeModel.shared
+    @State private var pendingSwitchTarget: SwitchTarget?
+
+    private enum SwitchTarget: Equatable {
+        case account(TFAccountIdentity)
+        case custom
+    }
+
+    private var accountStore: TFAccountStore { TFAccountStore(apple: apple) }
+
+    private var selectedAppleAccount: AppleAccount? {
+        accountStore.account(for: model.email)
+    }
+
+    var body: some View {
+        TFAccountSheet(
+            model: model,
+            accountStore: accountStore,
+            selectedAppleAccount: selectedAppleAccount,
+            onSelectAccount: { identity in
+                if model.hasActiveDownloads {
+                    pendingSwitchTarget = .account(identity)
+                } else {
+                    applySwitch(.account(identity))
+                }
+            },
+            onSelectCustomAccount: {
+                if model.hasActiveDownloads {
+                    pendingSwitchTarget = .custom
+                } else {
+                    applySwitch(.custom)
+                }
+            },
+            onOpenLogin: {
+                store.accountNav.push(.login)
+            },
+            onOpenInstallSettings: {
+                store.accountNav.push(.installation)
+            }
+        )
+        .actionConfirmation(
+            isPresented: Binding(get: { pendingSwitchTarget != nil }, set: { if !$0 { pendingSwitchTarget = nil } }),
+            title: "有正在进行的 TestFlight 下载",
+            message: "切换账号会取消当前下载进度，确定要切换吗？",
+            confirmTitle: "仍要切换"
+        ) {
+            if let target = pendingSwitchTarget {
+                pendingSwitchTarget = nil
+                applySwitch(target)
+            }
+        }
+    }
+
+    private func applySwitch(_ target: SwitchTarget) {
+        switch target {
+        case let .account(identity):
+            let account = accountStore.account(for: identity.email)
+            model.switchToAccount(
+                email: identity.email,
+                password: account?.password ?? "",
+                storeAccountDsid: account?.dsid ?? ""
+            )
+        case .custom:
+            model.switchToAccount(email: "", password: "", storeAccountDsid: "", custom: true)
+        }
+        UX.feedback()
+    }
+}
+
+private struct ConditionalCatalogSearchable: ViewModifier {
+    let active: Bool
+    @Binding var text: String
+
+    func body(content: Content) -> some View {
+        if active {
+            content.searchable(text: $text, prompt: "搜索")
+        } else {
+            content
+        }
+    }
+}
+
+private struct TFTermsAcceptanceSheet: View {
+    @ObservedObject var model: TFHomeModel
+    let onAccepted: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        CompatStack {
+            Group {
+                if model.isLoadingTerms {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在加载新版条款…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let text = model.termsContentText, !text.isEmpty {
+                    ScrollView {
+                        Text(verbatim: text)
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .padding(20)
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                        Text("Apple 已更新 TestFlight 服务条款")
+                            .font(.headline)
+                        if let err = model.termsError, !err.isEmpty {
+                            Text(verbatim: err)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        } else {
+                            Text("点击下方「同意条款」即表示同意 Apple 最新版 TestFlight 条款与条件。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .navigationTitle("TestFlight 服务条款")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("稍后") { dismiss() }
+                        .disabled(model.isAcceptingTerms)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task {
+                            if await model.acceptPendingTerms() {
+                                onAccepted()
+                            }
+                        }
+                    } label: {
+                        if model.isAcceptingTerms {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("同意条款")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(model.isAcceptingTerms)
+                }
+            }
+        }
     }
 }
 

@@ -6,6 +6,57 @@ import Foundation
 /// `x-set-apple-store-front` is a *response* header; neither survives into the store
 /// session object, so the TestFlight context has to be assembled from what we saw.
 public enum TFStoreCapture {
+    /// Per-login isolated capture container so concurrent restores never clobber an active sign-in.
+    public final class CaptureSession: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _amdm: String?
+        private var _storeFront: String?
+        private var _cookies: [String: String] = [:]
+
+        public init() {}
+
+        public var amdm: String? {
+            get { lock.lock(); defer { lock.unlock() }; return _amdm }
+            set { lock.lock(); _amdm = newValue; lock.unlock() }
+        }
+
+        public var storeFront: String? {
+            get { lock.lock(); defer { lock.unlock() }; return _storeFront }
+            set { lock.lock(); _storeFront = newValue; lock.unlock() }
+        }
+
+        public var cookies: [String: String] {
+            get { lock.lock(); defer { lock.unlock() }; return _cookies }
+            set { lock.lock(); _cookies = newValue; lock.unlock() }
+        }
+
+        public func setCookie(_ name: String, value: String) {
+            lock.lock()
+            _cookies[name] = value
+            lock.unlock()
+        }
+
+        public func removeCookie(_ name: String) {
+            lock.lock()
+            _cookies.removeValue(forKey: name)
+            lock.unlock()
+        }
+
+        public func snapshot() -> (amdm: String?, storeFront: String?, cookies: [String: String]) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (_amdm, _storeFront, _cookies)
+        }
+
+        public func reset() {
+            lock.lock()
+            _amdm = nil
+            _storeFront = nil
+            _cookies = [:]
+            lock.unlock()
+        }
+    }
+
     private static let lock = NSLock()
     private static var _amdm: String?
     private static var _storeFront: String?
@@ -29,6 +80,18 @@ public enum TFStoreCapture {
     public static var cookies: [String: String] {
         get { lock.lock(); defer { lock.unlock() }; return _cookies }
         set { lock.lock(); _cookies = newValue; lock.unlock() }
+    }
+
+    public static func setCookie(_ name: String, value: String) {
+        lock.lock()
+        _cookies[name] = value
+        lock.unlock()
+    }
+
+    public static func removeCookie(_ name: String) {
+        lock.lock()
+        _cookies.removeValue(forKey: name)
+        lock.unlock()
     }
 
     /// Used when the response header never arrived; the value a JP account sees.

@@ -7,27 +7,31 @@
 **在 iPhone 和 iPad 上搜索、下载、安装你拥有的 App。**
 支持 iPhone、iPad、Apple TV 与 Mac 应用，包括历史版本与已下架应用。
 
-✨ **v2.3.5 修复 iOS 16/27 闪退与 iPadOS 导航 · TestFlight 支持 Apple TV 多平台与校验修复 · 自定义 177 商店地区 · FairPlay/登录/批量导入修复** · 📢 **反馈与新版优先前往 [官方 Telegram 频道](https://t.me/ipadn_official)**
+✨ **v2.5.0 修复 TestFlight 详情页更新状态与混合方向预览图 · 全应用 120Hz 连续圆角左滑手势统一与监测列表「清理已加入」 · 搜索页非 iOS 平台胶囊反色高亮与防裁切回弹 · Mac 应用图标透明留白自动裁切满框 · 代理软件自更新提示、`Code 46` / 2FA 排障升级与微引导防连弹治理** · 📢 **自 v2.3.6 起经 [爱发电](https://afdian.com/a/mengangs) 赞助并通过 `@ipadn_bot` 进赞助群获取官方编译版未签名 IPA 与同版本源码归档**
 
-[![最新版本](https://img.shields.io/github/v/release/mengangs/ipadn?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&logo=github&logoColor=white&labelColor=2E3136&color=3A6EA5)](https://github.com/mengangs/ipadn/releases/latest)
+[![爱发电](https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-v2.5.0%20%E5%AE%89%E8%A3%85%E5%8C%85%E4%B8%8E%E6%BA%90%E7%A0%81-6759A8?logo=buymeacoffee&logoColor=white&labelColor=2E3136)](https://afdian.com/a/mengangs)
 [![Telegram 频道](https://img.shields.io/badge/Telegram-%40ipadn__official-2C82A9?logo=telegram&logoColor=white&labelColor=2E3136)](https://t.me/ipadn_official)
-[![下载量](https://img.shields.io/github/downloads/mengangs/ipadn/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&logo=icloud&logoColor=white&labelColor=2E3136&color=2D8A68)](https://github.com/mengangs/ipadn/releases)
 ![系统要求](https://img.shields.io/badge/iOS%20%2F%20iPadOS-16%2B-525D73?logo=apple&logoColor=white&labelColor=2E3136)
-[![许可证](https://img.shields.io/github/license/mengangs/ipadn?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAzYTEgMSAwIDAgMC0xIDF2MUg1LjVhMSAxIDAgMSAwIDAgMmguMzhsLTIuNiA1LjJBMy41IDMuNSAwIDAgMCA2LjUgMTZhMy41IDMuNSAwIDAgMCAzLjIyLTMuOEw3LjEyIDdIMTF2MTJIN2ExIDEgMCAxIDAgMCAyaDEwYTEgMSAwIDEgMCAwLTJoLTRWN2gzLjg4bC0yLjYgNS4yQTMuNSAzLjUgMCAwIDAgMTcuNSAxNmEzLjUgMy41IDAgMCAwIDMuMjItMy44TDE4LjEyIDdoLjM4YTEgMSAwIDEgMCAwLTJIMTNWNGExIDEgMCAwIDAtMS0xeiIvPjwvc3ZnPg%3D%3D&labelColor=2E3136&color=525D73)](LICENSE)
+[![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0-525D73?labelColor=2E3136)](LICENSE)
 
 <p>
-  <a href="#支持-ipadn"><img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%20iPadn-%E5%85%8D%E8%B4%B9%E5%BC%80%E6%BA%90%20%C2%B7%20%E8%AF%B7%E4%BD%9C%E8%80%85%E5%96%9D%E6%9D%AF%E5%92%96%E5%95%A1-B0436E?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=2E3136" alt="支持 iPadn"></a>
-  <a href="https://afdian.com/a/mengangs"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E8%B5%9E%E5%8A%A9%E6%94%AF%E6%8C%81-6759A8?style=for-the-badge&logo=buymeacoffee&logoColor=white&labelColor=2E3136" alt="爱发电赞助"></a>
+  <a href="https://afdian.com/a/mengangs"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E8%8E%B7%E5%8F%96%E6%96%B0%E7%89%88%E4%B8%8E%E6%BA%90%E7%A0%81-6759A8?style=for-the-badge&logo=buymeacoffee&logoColor=white&labelColor=2E3136" alt="爱发电获取新版与源码"></a>
 </p>
 
 **简体中文** · [English](README_EN.md)
 
-[下载](https://github.com/mengangs/ipadn/releases/latest) · [Telegram 官方频道](https://t.me/ipadn_official) · ❤️ [**支持 iPadn**](#支持-ipadn) · [TestFlight 说明](#testflight-实验性新功能) · [安装下载的应用](#安装下载的应用) · [常见问题](#常见问题)
+[爱发电获取新版](https://afdian.com/a/mengangs) · [Telegram 官方公告频道](https://t.me/ipadn_official) · [更新说明](RELEASE_NOTES.md) · [TestFlight 说明](#testflight-实验性新功能) · [安装下载的应用](#安装下载的应用) · [常见问题](#常见问题)
 
 </div>
 
+> [!CAUTION]
+> **防仿冒安全声明：iPadn 目前没有任何独立官网！**
+> - 网站 `ipadn.cn` **并非**作者注册或运营，与本人及 iPadn 项目**没有任何关系**，属未经授权的仿冒站点。
+> - iPadn 需要登录 Apple ID 与双重验证，**切勿从 `ipadn.cn` 或任何非官方站点 / 第三方签名源下载安装包，也不要在来源不明的安装包中输入 Apple 账号、密码或验证码**，谨防安装包被篡改投毒、钓鱼窃取账号或假冒收费诈骗。
+> - **唯一官方渠道**：公开归档仓库 [github.com/mengangs/ipadn](https://github.com/mengangs/ipadn)（停留在 `v2.3.5`）、爱发电 [afdian.com/a/mengangs](https://afdian.com/a/mengangs)、官方 Telegram 公告频道 [`@ipadn_official`](https://t.me/ipadn_official)、官方验证助手 [`@ipadn_bot`](https://t.me/ipadn_bot)（核验进赞助群）与专属问题反馈助手 [`@ipadnbug_bot`](https://t.me/ipadnbug_bot)。任何非上述渠道分发的网站、安装包或收费行为均与作者无关，由此造成的风险与损失请自行承担。
+
 > [!IMPORTANT]
-> **加入官方频道 & Issues 归档说明**：为了将有限的维护精力集中在核心开发与更及时的交互支持上，**新版本（标准版、精简版及源码包）现优先发布在 [官方 Telegram 频道 (`@ipadn_official`)](https://t.me/ipadn_official)**（GitHub 同步略慢一步）。同时 **GitHub Issues 已停止受理新提问**（历史 Issues 保留只读归档以供检索），所有使用交流、TestFlight 排障与 BUG 反馈请直接前往频道**对应版本贴文评论区**提交。
+> **v2.3.6 起分发方式说明**：公开 GitHub 仓库保留至 `v2.3.5` 归档留存。自 **`v2.3.6`** 起，项目继续严格遵循 **GPL-2.0-or-later** 开源协议，官方编译版未签名 IPA 与同版本主仓库源码归档统一通过 [**爱发电**](https://afdian.com/a/mengangs) 一次性赞助（非强制按月缴费，仅因爱发电平台限制显示为「月」；也欢迎多选月份多多支持，后续新项目优先向高赞助用户开放）后经 `@ipadn_bot` 验证进入赞助群获取；[官方 Telegram 频道 (`@ipadn_official`)](https://t.me/ipadn_official) 仅发布版本更新公告。自 **`v2.4.4`** 起统一发布官方未签名完整版 IPA（不再单独发布 Lite 精简版，免费个人自签在签名工具中移除不需要的扩展即可）。
 
 <p align="center">
   <img src="docs/images/zh/01-search.jpg" width="24%" alt="搜索应用">
@@ -44,6 +48,93 @@
 </p>
 
 ---
+
+## 2.5.0 更新
+
+- **TestFlight 详情页更新状态、混合方向预览图与监测列表优化**：修复列表显示「更新」进详情误显示「获取」的问题；对齐官方 TestFlight 混合横竖屏截图比例防变形；监测列表新增一键「清理已加入」，主列表支持左滑直接「退出测试」。
+- **全应用 120Hz 连续圆角左滑手势彻底统一**：TestFlight 主列表、监测列表、公开源与 FairPlay 授权模型列表全部迁至 120Hz 连续圆角手势引擎，彻底消除 iOS 26/27 左滑边缘直角闪烁。
+- **搜索页平台胶囊优化与 Mac 图标满框贴边**：非 `iOS` 平台以黑白反色胶囊高亮防遗忘，抽离微引导锚点解决菜单回弹边缘裁切；后台解码自动裁去 macOS Big Sur+ 图标外围约 10% 透明留白，全应用 Mac 图标满框无缩圈。
+- **代理软件自更新防护、`Code 46` / 2FA 排障升级与微引导防连弹**：覆盖更新已知代理/VPN 软件自身时展示回环断开提醒并防并行自动安装冲突；完善 `Code 46` 与 2FA 密码核对指引；新增 8 秒微引导防连弹冷却并全量同步 11 国语言。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.4.9 更新
+
+- **双向 Wi‑Fi 传输、本地 IPA 改包重打包与安装包深度洞察**：支持局域网浏览器反向上传 IPA/ZIP 直入下载列表；离线修改 IPA 名称、Bundle ID、版本号、最低系统与剥离扩展重打包；深入解析 Mach‑O 架构与加密状态、权限、扩展与描述文件，并精简下载页顶栏为 `+` / `...`。
+- **可选超低功耗后台定位保活**：在下载设置按需启用（3 公里模糊精度、不显定位标、零坐标读取），切换「数字百分比」灵动岛时自动引导开启，突破 30 秒后台停刷并覆盖本机配对保活。
+- **免飞行模式无 Wi‑Fi 原生安装闭环与「设定内置回环」快捷指令**：按开机周期持久化本机安装端口，精准识别纯蜂窝并提供「先开内置回环再临时关蜂窝数据」（不断通话蓝牙）指引与「设定内置回环」系统快捷指令动作。
+- **快捷切号菜单、自动安装双页同步与图标自愈**：切号菜单完整展示备注、保留域名邮箱与地区胶囊；搜索页与下载页同步自动安装进度并修复图标卡灰块。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.4.8 更新
+
+- **iOS 26+ 灵动岛持续后台下载根治与后台无感自动安装修复**：接入系统 `BGContinuedProcessingTask` 彻底摆脱后台 30 秒停刷，完整呈现下载 → 准备安装 → 传输 → 系统安装 → 完成 ✓，并在下载设置新增「灵动岛样式」切换；修复下载落盘瞬间提前释放后台任务的竞态，后台自动安装全链路丝滑完成。
+- **原生安装后清理升级为三档可选**：在「设置 › 下载」提供**保留安装包 / 每次安装后询问 / 自动删除**（自动迁移旧配置）；选「每次安装后询问」时，手动与批量原生安装后弹出居中确认框按需清理，后台静默自动安装保持无感不打断。
+- **本机配对秒弹提速、账号备注与「隐私与安全」隐私模式**：消除 iOS 27 本机配对弹窗与完成提示的等待延迟；新增账号自定义备注（随备份同步）；原「应用锁」更名为「隐私与安全」，新增「隐私模式」一键对邮箱、余额与敏感标识打码。
+- **历史版本图标错位根治、120Hz 列表优化与 TestFlight 锁区自救**：彻底修复旧版本下载显示新版图标的问题并自动自愈缓存；消除「下载」「应用包」120Hz 滑动掉帧与徽章错位；新增 TestFlight 地区锁定一键跨号自救，应用内反馈脱敏日志补齐 FairPlay 解密摘要。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.4.7 更新
+
+- **TestFlight 深度升级**：新增已装测试版更新检测与「全部更新」、兑换码/私人邮箱邀请、新版条款自动检测一键同意、详情页截图画廊/商店直达/历史版本 3 路并发加速与跨账号全局搜索。
+- **App Store 搜索、已购、本机更新与批量操作增强**：新增官方搜索联想与 Bundle ID 直查、已购跨账号搜索、详情页已装/内购/归属账号提示、本机应用多区回退更新与跳过版本、「应用包」批量原生安装与批量分享，并加固 iPad 320pt Slide Over 与 iPhone Duo 适配。
+
+## 2.4.6 更新
+
+- **修复「本机应用」误报可更新（如中国工商银行等）并优化版本显示**：对可更新候选应用批量核验 Apple 权威 `externalVersionID`，解决内部版本号与商店展示版本号不一致导致的误报，并精简副标题避免窄屏截断。
+- **新增「原生安装完成后自动删除安装包」可选项**：在下载设置中按需开启，仅在原生安装明确成功后自动清理对应本地下载包（网页安装与解密导出包不受影响）。
+- **默认头像支持按商店地区显示 `CN` / `US` / `HK` / `JP` 代码**：可在账号头像菜单或外观设置一键切换，全应用实时同步。
+- **TestFlight 新增停止测试与一键退出全部「测试版本已移除」测试**：在「以前测试过」区头一键批量清理被移除的测试应用，同时支持单行长按与详情页停止测试；账号菜单新增「重新验证登录」并增强前台钥匙串自动恢复。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.4.5 更新
+
+- **新增应用内「问题反馈」直连通道与专属 `@ipadnbug_bot`**：在「设置 › 问题反馈」或「支持 iPadn › 问题反馈」可直接提交 Bug 与建议，支持提交前完整预览并按需附带已自动脱敏的环境摘要与最近运行日志（零账号/Cookie/凭证），并支持通过 [`@ipadnbug_bot`](https://t.me/ipadnbug_bot) 补充截图或录屏。
+- **全维度 120 Hz 流畅度、稳定性与安全深度打磨（53 项修复）**：加载与撤销环迁至 GPU 驱动，音频保活/实时活动/落盘/导出/日志脱敏全面卸载出主线程，高频状态分层切断全局重绘；FairPlay/XAR/TFZip/SINF 改为流式处理并接入后台保护与磁盘预检；修复 OTA 元数据、目标价溢出、TF 跨号 Cookie 隔离、Siri 快捷指令应用锁门禁等 53 项缺陷。
+- **原生视觉与微交互升级（默认扁平图标、全屏 4 步向导与触发式小气泡）**：全局默认采用扁平深色图标（立体样式仍在设置保留），彻底重构 TestFlight 详情页去网页感，新增新用户 4 步全屏真配置向导与 13 处可关闭触发式微引导气泡，补齐分级触觉、就地复制反馈、点击空白处收起键盘与原生安装回环一键开启。
+- **TestFlight 自动美区回退、iPhone Duo/iPad 与 iOS 16–27 全矩阵适配**：非美区账号拉取外区 TestFlight 遇 `404/403/451` 时自动美区商店头无感重试一次并内置一键系统商店切区；iPadOS 18+ 折展/分屏保持单一持久化导航与 ~820pt 舒适阅读宽、全面适配 320pt Slide Over、补齐外接键盘快捷键与触控板悬停，精准区分 `10.7.0.1` 回环超时与配对失效。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.4.4 更新
+
+- **修复 Apple Arcade 下载 403，补齐历史版本与自动领证**：新增多端点回退链（`ent/download` → `volumeStoreDownloadProduct` → `redownload` → `updateProduct` → `backgroundUpdateProduct`）与按账号/应用的会话端点缓存，规范化各端点错误码，未领取的 Apple Arcade 游戏支持一键获取与仅添加到已购。
+- **修复 Google 等部分免费应用因非个性化 UUID 通用授权无法解密的问题**：对齐下载票据参数（派生序列号、`kbsync` 与桌面端请求头），使 Apple 签发传统账号绑定 `sinf` 以便本机免越狱正常解密；先前版本下载的旧包删除后用本版本重下即可解密，并同步更新 11 语种失败引导。
+- **双重验证改为先后台静默验证，并修复 iPad 键盘恢复与关闭回弹**：下载、领证与拉取完整版本列表触发验证时，先在后台静默尝试无码通过，仅在 Apple 确实要求 6 位验证码时再弹出验证页；彻底消除关窗瞬间键盘回弹，并修复 iPadOS 系统验证码弹窗顶掉软键盘后点击输入框无法重新唤起的问题。
+- **保留下架重上架应用（如 `sing-box MT`）旧版本历史 & 取消 `.zip` 默认关联**：开启「从 Apple 获取完整版本列表」时自动并入第三方历史版本 ID（去重降序），避免已购账号丢失下架前旧版；从 `CFBundleDocumentTypes` 移除 `public.zip-archive`（保留 `com.apple.itunes.ipa`），不再误接管普通 `.zip` 压缩包。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.4.3 更新
+
+- **原生安装新增可选内置 `10.7.0.1` 回环**：完整版在签名支持网络扩展时可一键开启内置回环并自动重测（开启会断开当前 VPN，已有外部回环时请保持关闭）；统一自动与手动端口探测，精准区分回环、配对凭证与安装通道异常。
+- **仅添加到已购、跨区已购筛选与批量并发余额检查**：免费应用可只领取许可不下载；已购列表支持筛选仅在其他地区在售的应用；账号页新增「检查全部账号余额」并行查询。
+- **TestFlight 前台空位监测与自动加入**：支持设置检测间隔并保持亮屏，成功加入后自动停止监测与计时，并修正网络诊断对正常 404 的误报。
+- **2FA 键盘与文件导入体验修复**：改善 iPad 验证码焦点恢复、TestFlight 验证期间保留 6 位验证码，以及文件选择器取消后可再次打开导入 IPA。
+
+<details>
+<summary><b>展开查看更早版本更新记录（v2.3.0 – v2.4.0）</b></summary>
+
+## 2.4.0 更新
+
+- **iPad 原生顶部胶囊/侧边栏切换、全主页面标题对齐与 2FA 键盘修复**：iPadOS 18/26 接入原生 `.tabViewStyle(.sidebarAdaptable)` 顶部液态玻璃胶囊 ↔ 侧边栏 120 Hz 形变（iPadOS 16/17 自动回退居中胶囊，支持设置页切换）；统一 5 大主页面 `PageHeader` 标题对齐；底层改用 UIKit `UITextField` 修复 iPadOS 26.5 台前调度下输入双重验证码后键盘无法唤起的问题。
+- **TestFlight 排序与丝滑转场优化**：新增持久化排序（默认 / 最近更新 / 即将过期 / 按名称）与轻量化排序图标；修复 TestFlight 详情页进入卡顿与右滑返回顶部胶囊闪黑；将「账号与设置」「网络与诊断」改为原生堆栈 Push 消除 iOS 26/27 模态暗化导致的胶囊变扁黑线，同步消除撤销删除恢复时的黑线残留。
+- **FairPlay 默认清理与误脱敏修复**：「解密后清理商店与账号信息」改为默认开启；修复解密失败时静态操作建议被误脱敏为 `[REDACTED]` 的问题。
+- **已下架应用列表自动加载图标、账号地区直显与头像随备份迁移**：「已购项目」可见的已下架应用自动静默回填并缓存图标（无需点进详情）；账号页全部行直接展示商店地区、账号备份支持自定义头像导出/恢复、付费应用详情顶部直显价格，并完善无 Wi‑Fi 飞行模式回环安装提示。
+
+### 2.3.9 更新
+
+- **自定义账号头像（圆形裁剪器）与姓名顺序切换**：支持从相册/文件为每个账号独立设置头像，新增全屏交互式圆形拖拽缩放裁剪器（120 Hz 惯性拖拽、捏合/双击/对数滑块缩放、三分线网格、自动透明 PNG/JPEG 异步存储），并支持 `名在前` / `姓在前` 显示切换。
+- **「已购项目」大列表分页与已下架图标回填**：引入 80 项渐进分页、超 1000 项后台筛选与图标增量修补；查看已下架应用详情或历史版本时自动回填并缓存图标，无需下载完整 IPA。
+- **专业模式门控与引导完善**：关闭专业模式时隐藏 TestFlight 解密入口；原始 IPA 详情页直出「解密后清理商店与账号信息」开关并按记录快照提示；明确本机配对路径（`隐私与安全性 › 开发者模式`）并新增 SINF 授权转移说明。
+- **右滑头像遮罩修复与全项目安全/稳定性加固**：修复账号行侧滑删除头像灰罩并统一 `.contextMenu` 顺序；修复冷启动应用锁绕过、ZIP 解压与文件读取边界、本地服务端点隔离与 11 语言遗漏词条。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.3.8 更新
+
+- **无损 SINF 账号授权转移**：专业模式原始 IPA 详情新增「SINF 转移」，支持导入目标账号未解密 IPA 提取 FairPlay 授权模型并将源包无损重封装给目标账号（无需二次解密与重签，感谢 `@tageniu` / `unfairplay#32` 方案贡献）。
+- **解密后清理商店与账号信息（可选开关）**：在解密选项中新增开关（默认关闭），完全解密导出时可按需剥离 `META-INF/`、`iTunesMetadata.plist`、`_MASReceipt/` 与 `SC_Info/`。
+- **TestFlight 历史版本与多构建隔离**：详情页支持浏览并下载同一应用的可用历史版本，修复多构建 TestFlight 包在下载页右滑删除双行联动及应用包/Wi‑Fi 传输/解密匹配中的多构建碰撞问题。
+- **FairPlay 与 TestFlight 安装引导**：精准诊断 TestFlight 缺失本机 Beta 描述文件（`0xe8008015`）及小云朵原因，并补全常规加密包的绑定账号与 `fairplayd` 授权指引。详见 [更新说明](RELEASE_NOTES.md)。
+
+## 2.3.7 更新
+
+- **全应用文件导入改用原生复制选择器**：替换全部 SwiftUI `.fileImporter` 为 UIKit `asCopy` 原生选择器，修复证书自签与 LiveContainer 下导入配对文件、签名证书及备份无响应的问题，并支持系统「文件」App 直接导入 `.rppairing` / `.plist` 配对文件。
+- **iPad 兼容模式 IPA 校验放行**：iPad 搜索并下载 iPhone 兼容应用时不再误报「此安装包不支持 iPad」，同时继续严格拦截 Apple TV 等非 iOS 安装包。
+
+## 2.3.6 更新
+
+- **修复 iOS 27.2 / iOS 16 弱链接闪退**：根治 `Date` 弱链接符号导致的冷启动与后台任务闪退；TestFlight 支持免删旧包直接更新并按构建共存；修复 LiveContainer 后台下载、评论缓存、备份导入、Apple Arcade/SAP 诊断，并新增独立通知设置与多账号折叠收纳。
 
 ## 2.3.5 更新
 
@@ -89,7 +180,9 @@
 - **🌏 本地化名称与界面打磨**：TestFlight、商店列表、「下载」及专业模式「应用包」列表全面支持中文等本地化应用名称显示；补充包体详情元数据与一键复制 `Bundle ID`，优化滚动性能与视觉质感。
 - **📢 接入官方 Telegram 频道（11 种语言同步）**：在「账号 › 设置 › 支持 iPadn」下方及支持详情页加入 [官方 Telegram 频道](https://t.me/ipadn_official) 入口；继续保持免费开源，新版优先于频道发布，GitHub Issues 停止受理并保留历史只读归档。
 - ⚠️ **实验性与免责提醒**：TestFlight 为全新开发功能，受 Apple 服务端策略、测试资格与网络规则影响，存在一定不稳定性；仅建议管理个人合法授权的测试应用，建议先用备用账号体验，详见下方 [TestFlight 实验性新功能](#testflight-实验性新功能) 说明。
-- 继续提供标准版和精简版，支持 iOS / iPadOS 16 及更新版本。
+- 继续提供官方未签名包，支持 iOS / iPadOS 16 及更新版本。
+
+</details>
 
 > 更早版本的更新记录请查看 [GitHub Releases](https://github.com/mengangs/ipadn/releases) 与 [更新说明](RELEASE_NOTES.md)。
 
@@ -97,7 +190,7 @@
 
 | | |
 | --- | --- |
-| ✈️ **TestFlight（🆕 实验性）** | 在「账号 › TestFlight」管理名下测试应用：按测试中/平台不兼容/以往测试分类展示、搜索与多账号切换，支持实时速度与 SINF 注入原生免重签直装、投影到「下载」/「应用包」与本机解密，内置 `TFNet` 代理旁路与脱敏诊断。 |
+| ✈️ **TestFlight（🆕 实验性）** | 在「账号 › TestFlight」管理名下测试应用：按测试中/平台不兼容/以往测试分类展示、搜索与多账号切换，支持实时速度与 SINF 注入原生免重签直装、前台空位监测与自动加入、投影到「下载」/「应用包」与本机解密，内置 `TFNet` 代理旁路与脱敏诊断。 |
 | 🔍 **搜索与发现** | 输入应用名称、App ID 或 App Store 链接，切换商店地区和平台（iPhone / iPad / Apple TV / Mac）。最近搜索以标签显示；「发现」、详情页预览图和用户评论均可按需在设置中关闭，开启时可浏览各地区的免费榜、付费榜、畅销榜以及同一开发者的其他应用。 |
 | 🌐 **翻译** | 简介和更新说明不是你的语言时，默认打开系统翻译面板。iOS 18 及以上可在「设置 › 外观与图标 › 翻译」开启直接替换并提前准备语言包，译文跟随软件语言，可显示原文。 |
 | 🕘 **历史版本** | 查看每个版本的版本号、日期、IPA 安装包大小、对应版本图标和更新说明并下载旧版本，也可以直接输入版本 ID。长按版本行可复制版本号或版本 ID；大字体下自动纵向排版。无法取得大小时显示「—」，不会套用最新版的大小。图标按需从对应 IPA 的主图标 PNG 读取并缓存（可在外观与图标设置关闭读取以节省流量），无法提取时显示占位，不套用当前商店图标；仅含 Assets.car 的版本暂不支持。已下载的应用可以「保留此版本」，不再提醒更新。 |
@@ -107,20 +200,21 @@
 | 👀 **关注应用** | 关注感兴趣的应用，有新版本、降价、限免或下架时提醒你，并记录价格走势。 |
 | 🌏 **多地区比价** | 对比应用和内购项目（含订阅）在各个国家或地区的价格，按你选的货币换算后从低到高排列，对比的地区可以自己选。 |
 | 📲 **一键安装** | 下载完成后点「安装」即可，无需描述文件或证书，并实时显示安装进度。 |
-| 🧩 **原生安装** | 通过系统自带的安装服务安装，效果与用电脑安装相同：App Store 能识别并更新，可以直接覆盖 App Store 已装的版本并保留数据；需要时还可以阻止 App Store 更新这个应用。iOS 27 起可在手机上完成配对，不需要电脑。 |
+| 🧩 **原生安装** | 通过系统自带的安装服务安装，效果与用电脑安装相同：App Store 能识别并更新，可以直接覆盖 App Store 已装的版本并保留数据；支持可选内置 `10.7.0.1` 回环（需网络扩展权限）或外部回环，需要时还可以阻止 App Store 更新这个应用。iOS 27 起可在手机上完成配对，不需要电脑。 |
 | 📱 **本机应用** | 列出手机上已装的应用，找出 App Store 有新版本的应用一键全部更新。查不到商店资料的应用也能点开查看本机版本、Bundle ID 等信息，并区分当前地区未查到资料与查询失败，可单独重试商店查询。 |
 | 💻 **Wi‑Fi 传输** | 在同一 Wi‑Fi 下的电脑浏览器中直接下载已完成的安装包，只在页面打开时运行。 |
 | 💻 **Mac 应用** | 下载 Mac App Store 应用的 PKG 安装包，传到 Mac 上安装。 |
-| 🛍️ **已购项目** | 同步你获取过的所有应用，按名称或时间查找，可多选批量下载；一键找出已下架但仍可下载的应用并全部备份，已购清单可以导出成表格。 |
+| 🛍️ **已购项目** | 同步你获取过的所有应用，按名称或时间查找，可筛选仅在其他地区在售的应用与多选批量下载；免费应用支持「仅添加到已购」不下载；一键找出已下架但仍可下载的应用并全部备份，已购清单可以导出成表格。 |
 | 📦 **已下架应用** | 只要你曾经获取过，下架应用不仅能通过 App ID 找到并下载，用名称或别名关键词搜索时也会结合目录与本机记录匹配，并可在设置开启优先排在前排显示。 |
-| 👥 **多个账号** | 保存多个 Apple 账号（邮箱或手机号），一键切换。 |
-| 🎮 **Apple Arcade** | 订阅了 Apple Arcade 的账号可以下载 Arcade 游戏。 |
+| 👥 **多个账号** | 保存多个 Apple 账号（邮箱或手机号），一键切换，支持一键并发检查全部账号商店余额。 |
+| 🎮 **Apple Arcade** | 持有有效 Apple Arcade 订阅的账号可一键领取许可、查看历史版本并下载安装 Arcade 游戏。 |
 | 🔒 **应用锁** | 用面容 ID、触控 ID 或密码锁住 iPadn，多任务界面中也会隐藏内容。 |
 | 🧭 **小组件与快捷指令** | 主屏幕和锁屏小组件快速打开搜索、下载、已购和更新检查；快捷指令可以下载应用、检查更新、查看下载进度、关注应用等。 |
 | 🧰 **专业模式与解码** | 启用「专业模式」后解锁「应用包」页、下载安装包内容浏览与提取、双版本对比、账号令牌/设备标识管理，以及本机 FairPlay SINF IPA 解密与逐架构校验（默认关闭）。 |
 | 🛡️ **备份与维护** | 支持明文与 AES-256-GCM 密码加密的完整导出及导入预览（设置、关注、版本来源、Apple 会话凭证与 StoreProof），含存储清理与无敏诊断导出。 |
+| 📮 **应用内问题反馈** | 在「设置 › 问题反馈」一键向开发者提交 Bug 或建议，支持提交前完整预览并按需附带已自动脱敏的环境摘要与最近运行日志，亦可通过 [`@ipadnbug_bot`](https://t.me/ipadnbug_bot) 补充截图或录屏。 |
 
-界面参考 App Store 设计，外观默认跟随系统、图标默认深色（都可在设置中更改），支持动态字体和 iPad 侧栏，还可以在设置中更换应用图标。
+界面参考 App Store 设计，外观默认跟随系统、默认使用扁平深色图标（均可在设置中切换），支持动态字体、iPad 顶部胶囊/侧栏、外接键盘快捷键与触控板悬停。
 
 **界面语言**：简体中文、繁體中文、English、日本語、한국어、Русский、Español、Français、Deutsch、Português (Brasil)、العربية，阿拉伯语使用从右到左的排版。iPadn 跟随系统语言，也可以在「设置 › iPadn › 语言」中单独设置。英文由社区贡献者完善，其他语言为机器辅助翻译，欢迎在 [官方 Telegram 频道](https://t.me/ipadn_official) 或 Pull Request 中纠错。
 
@@ -128,21 +222,21 @@
 
 > 需要 **iOS / iPadOS 16** 或更新版本。
 
-1. 在 [Releases](https://github.com/mengangs/ipadn/releases/latest) 下载最新的 `iPadn-版本号-unsigned.ipa`。签名工具或免费账号的 App ID 数量有限时，可以改用精简版 `iPadn-版本号-lite-unsigned.ipa`：只需 1 个 App ID，但没有灵动岛进度和小组件。
+1. 通过 [爱发电](https://afdian.com/a/mengangs) 一次性赞助后私聊 `@ipadn_bot` 验证订单加入赞助群（海外用户亦可通过 `@ipadn_bot` 提交 USDT BEP20 凭证审核），在赞助群或通过 `/latest` 获取最新官方未签名完整版 `iPadn-版本号-unsigned.ipa`（含灵动岛、小组件与可选内置回环；证书签 / TrollStore / LiveContainer 直接导入安装即可；免费个人 Apple ID 自签若每周 App ID 名额紧张，在签名工具中移除不需要的扩展即可仅占 1 个名额——自 `v2.4.4` 起不再单独发布 Lite 精简版）。历史归档版（`v2.3.5` 及更早）仍可在 [GitHub Releases](https://github.com/mengangs/ipadn/releases) 查看。
 2. 用你常用的签名工具签名后安装到设备上。
 3. 打开 iPadn，在「账号」中登录 Apple 账号。需要双重认证时，输入受信任设备上显示的 6 位验证码。
 
 > iPadn 不在 App Store 上架，发布的安装包未签名，需要自行签名。
 
-### 在签名工具中添加源
+### 历史归档 AltStore 源（仅含 v2.3.5 归档）
 
-SideStore、AltStore、Feather 等支持 AltStore 源的签名工具，可以添加下面的地址。添加后在工具里就能安装 iPadn，有新版本时也能直接在工具里更新，不用再手动下载安装包。
+SideStore、AltStore、Feather 等支持 AltStore 源的签名工具仍可订阅归档源（停留在公开库 `v2.3.5` 归档，不再推送 `v2.3.6+`）：
 
 ```
 https://raw.githubusercontent.com/mengangs/ipadn/main/altstore-source.json
 ```
 
-源文件在每次发布后自动更新，只列出本仓库 Releases 中的安装包。
+`v2.3.6+` 新版会在应用内「设置 › 检查更新」自动提示更新，随后可在赞助群或 `@ipadn_bot`（`/latest`）直接获取最新安装包与同版本源码归档。
 
 ## 下载一个应用
 
@@ -164,14 +258,14 @@ https://raw.githubusercontent.com/mengangs/ipadn/main/altstore-source.json
 
 手动安装时，点下载卡片上的「安装」，按所选安装方式完成操作；网页安装方式需要在系统弹窗中确认，完成前请保持 iPadn 打开。
 
-开启「下载完成后自动安装」并选择「原生安装」后，完成的任务会依次直接安装，无需再次确认；需事先完成配对并保持 LocalDevVPN 连接。下载到安装期间使用静音音频维持后台运行，锁屏和灵动岛可显示下载、处理和安装状态（标准版，需开启实时活动）。后台运行仍受 iOS 限制，不能保证被系统终止后继续；未完成的任务会在重新打开 iPadn 后恢复处理。其他安装方式仍需回到 iPadn，由安装页和系统提示完成。
+开启「下载完成后自动安装」并选择「原生安装」后，完成的任务会依次直接安装，无需再次确认；需事先完成配对并保持本机回环通道连接（LocalDevVPN，或已开启 `10.7.0.1` 回环的日常代理工具）。下载到安装期间使用静音音频维持后台运行，锁屏和灵动岛可显示下载、处理和安装状态（标准版，需开启实时活动）。后台运行仍受 iOS 限制，不能保证被系统终止后继续；未完成的任务会在重新打开 iPadn 后恢复处理。其他安装方式仍需回到 iPadn，由安装页和系统提示完成。
 
 在「账号 › 设置 › 安装设置」中可以选择安装方式：
 
 | 方式 | 适合谁 | 需要准备 |
 | --- | --- | --- |
 | **一键安装**（推荐） | 所有人 | 无需任何设置，安装时联网即可 |
-| **原生安装** | 希望 App Store 能识别、更新安装的应用，或要覆盖 App Store 已装版本 | LocalDevVPN 和一次配对，见下文 |
+| **原生安装** | 希望 App Store 能识别、更新安装的应用，或要覆盖 App Store 已装版本 | 一次配对 + LocalDevVPN（或支持 `10.7.0.1` 回环的代理工具），见下文 |
 | **本机证书** | 一键安装没有弹出安装窗口时（例如在 LiveContainer 中运行） | 在安装设置中创建证书，安装描述文件，并在「设置 › 通用 › 关于本机 › 证书信任设置」中开启信任 |
 | **代理服务** | 已在使用 Surge、Loon 等工具 | 自己的清单服务地址与代理规则 |
 
@@ -185,9 +279,76 @@ https://raw.githubusercontent.com/mengangs/ipadn/main/altstore-source.json
 
 一键安装、本机证书和代理服务都通过系统的网页安装通道完成。这样装的应用，App Store 不会显示为已安装，也不能更新；爱思助手等工具会显示为「共享正版」；也不能覆盖 App Store 已装的同一应用。原生安装改用电脑安装软件所用的系统安装服务，安装结果与用电脑安装相同：App Store 能识别和更新，可以直接覆盖 App Store 版本并保留数据。安装包不会离开这台设备。
 
-**1. 安装 LocalDevVPN**
+**1. 准备本机回环通道（三选一）**
 
-从 App Store 安装 [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044)。它只在本机内部转发连接，不经过外部服务器。每次原生安装前先在 LocalDevVPN 中点按连接。
+原生安装需要把本机发往 `10.7.0.1` 的连接回环到系统安装服务。按你的日常使用习惯三选一即可：
+
+- **方式 A（iPadn 内置回环，适合平时不开代理）**：自 `v2.4.3` 起，签名包含网络扩展权限时可在「安装设置 › 原生安装」一键开启内置回环（仅处理本机 `10.7.0.1` 连接，开启会断开当前 VPN，已有外部回环请保持关闭）。
+- **方式 B（LocalDevVPN，免费个人自签或移除扩展时适用）**：从 App Store 安装免费的 [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044)。它只在本机内部转发连接，不经过外部服务器；每次原生安装前先点按连接。
+- **方式 C（平时常开代理工具，免切回环无感使用）**：由于 iOS 同一时间只能开启一个 VPN，如果你的代理工具版本支持 `10.7.0.1` 本机回环（注：部分代理软件新版已移除回环功能，如需此方式请保留支持回环的版本），按下方对应路径开启并重连一次即可：
+
+| 代理工具 | 版本要求 | 开启方式 / 配置路径 |
+| --- | --- | --- |
+| **Shadowrocket（小火箭）** | 最新版 | `设置 › 其它 › 开启「包含路由 10.7.0.1/32」`（英文：`Settings › Other › Include Route 10.7.0.1/32`），重连即可 |
+| **Egern** | 新版 | `设置 › 虚拟接口 › 回流地址` 添加 `10.7.0.1` 保存并重连（YAML 对应 `vif_hairpin_addresses: [10.7.0.1]`） |
+| **Karing** | `1.2.4.862+` | `设置 › TUN › 回环地址（Loopback Address）` 填入 `10.7.0.1`，重连即可 |
+| **Loon** | `3.5.3 (Build 1007)+` | `配置 › 插件 › +` 导入 [`dev-loopback.lpx`](https://raw.githubusercontent.com/ios151/Rewrite/refs/heads/main/dev-loopback/modules/dev-loopback.lpx)（或见下方自建插件），启用并重连 |
+| **Surge** | iOS `5.23.0+` | 开启增强模式（VIF），合并下方 `[General]` 与 `[IP Rewrite]` 配置（或新建 `.sgmodule` 模块）并重连 |
+| **Quantumult X（圈 X）** | 新版 | `右下角风车图标 › 配置文件 › 编辑`，在 `[general]` 下添加 `reflected_routes = 10.7.0.1/32`，保存并重连 |
+| **Stash / Clash Mi** | mihomo 内核 | Stash `设置 › 覆写` / Clash Mi `核心设置 › 覆写` 加入 `tun.loopback-address: [10.7.0.1]`，启用并重连 |
+| **sing-box** | `1.12.0+` | 在现有 `tun` 入站中添加 `"loopback_address": ["10.7.0.1"]`（建议仅保留 IPv4），重载并重连 |
+
+<details>
+<summary><b>展开查看 Loon / Surge / Egern / Quantumult X / Stash / Clash Mi / sing-box 完整配置片段</b></summary>
+
+**Loon（需作为 `.lpx` 插件启用，`3.5.3 / Build 1007+`）：**
+```ini
+#!name=本机开发服务回环
+#!loon_version=3.5.3(1007)
+
+[General]
+ipv6-vif = off
+include-tun = 10.7.0.1/32
+
+[IP Rewrite]
+10.7.0.1 = reflect
+```
+
+**Surge（需 iOS `5.23.0+` 且开启增强模式 / VIF，旧版 `5.22.x` 不支持 `reflect`）：**
+```ini
+[General]
+ipv6-vif = disabled
+tun-included-routes = %INSERT% 10.7.0.1/32
+
+[IP Rewrite]
+10.7.0.1 = reflect
+```
+
+**Egern（YAML 顶层通用配置区，若开启 IPv6 异常可关闭 `ipv6`）：**
+```yaml
+vif_hairpin_addresses:
+  - 10.7.0.1
+```
+
+**Quantumult X（`[general]` 区段）：**
+```ini
+[general]
+reflected_routes = 10.7.0.1/32
+```
+
+**Stash / Clash Mi（覆写配置）：**
+```yaml
+tun:
+  loopback-address:
+    - 10.7.0.1
+```
+
+**sing-box（`1.12.0+`，合并到现有 `type: "tun"` 入站）：**
+```json
+"loopback_address": ["10.7.0.1"]
+```
+
+</details>
 
 **2. 配对（只需一次）**
 
@@ -196,7 +357,9 @@ https://raw.githubusercontent.com/mengangs/ipadn/main/altstore-source.json
 
 **3. 检查连接**
 
-在 LocalDevVPN 中连接后，回到 iPadn 点「检查连接」，显示连接正常即可安装。
+保持 LocalDevVPN 或已配置 `10.7.0.1` 回环的代理工具处于连接状态，回到 iPadn 点「检查连接」，显示连接正常即可无感安装。
+
+> 💡 **无 Wi‑Fi 离线安装小技巧**：出门没有 Wi‑Fi、仅用蜂窝数据导致无法连接本机安装服务时，可在下完安装包后临时开启 **✈️ 飞行模式** → 连接 LocalDevVPN（或已开启 `10.7.0.1` 回环的代理工具）→ 回到 iPadn 点「原生安装」即可离线完成安装，装完关闭飞行模式恢复网络即可。
 
 修改锁屏密码、系统还原或在电脑上取消信任后，配对会失效，需要重新配对。配对文件相当于这台设备的连接凭据，不要分享给他人。
 
@@ -255,7 +418,7 @@ Apple 只允许下载你的账号拥有许可的应用。版本也可能已经�
 <details>
 <summary><b>在 LiveContainer 中无法导入导出文件，或一键安装没有反应？</b></summary>
 
-在 LiveContainer 里长按 iPadn，打开设置中的「修复文件导入」（Fix File Picker）。之后就能导入导出安装包和诊断信息，一键安装也能弹出系统安装窗口。
+在 LiveContainer 里长按 iPadn，打开设置中的「修复文件导入」（Fix File Picker）。若一键安装或系统安装窗口仍无响应，可在 LiveContainer 中同时开启「不注入 / 不加载」后重试，或在安装设置中改用「本机证书」。
 </details>
 
 <details>
@@ -281,8 +444,9 @@ Apple 只允许下载你的账号拥有许可的应用。版本也可能已经�
 <details>
 <summary><b>原生安装提示无法连接本机安装服务？</b></summary>
 
-- 先在 LocalDevVPN 中点按连接，并保持 Wi-Fi 开启。
-- LocalDevVPN 与其他代理或 VPN 不能同时开启。Surge、Shadowrocket、Egern 等工具需要把 `10.7.0.1/32` 加入路由才可能代替 LocalDevVPN，这种用法尚未测试。
+- 请确认已连接 LocalDevVPN，**或**已按上文「[原生安装 › 准备本机回环通道](#原生安装)」在 Shadowrocket、Egern、Surge、Loon、Quantumult X、Karing、Stash / Clash Mi 或 sing-box 中开启 `10.7.0.1` 回环并重连，同时保持 Wi-Fi 开启。
+- **没有 Wi‑Fi 时**：下完安装包后先开启 **✈️ 飞行模式**，再连接 LocalDevVPN 或已配回环的代理工具即可原生安装，装完关闭飞行模式恢复网络。
+- 若使用代理工具回环后仍连不上：先检查是否开启了「包括所有网络（`include-all-networks`）」（建议关闭）或 IPv6 虚拟网卡冲突。
 - 提示配对文件失效时，重新配对一次（iOS 27 及更新版本可直接点「在本机配对」）。
 </details>
 
@@ -297,7 +461,7 @@ Apple 只允许下载你的账号拥有许可的应用。版本也可能已经�
 <details>
 <summary><b>下载或获取应用时要求输入验证码，但没有收到？</b></summary>
 
-- iPadn 会先替你向 Apple 请求验证码，验证码只发到登录了同一 Apple 账户的 iPhone、iPad 或 Mac，不发短信。设备上出现「Apple 账户登录请求」时点「允许」。
+- iPadn 会先在后台尝试静默验证，仅在 Apple 确实要求 6 位验证码时才弹出验证页并向受信任设备请求发码。验证码只发到登录了同一 Apple 账户的 iPhone、iPad 或 Mac，不发短信；设备上出现「Apple 账户登录请求」时点「允许」。
 - 没有出现时，可以在那台设备的「设置 › [你的姓名] › 登录与安全 › 获取验证码」中手动获取，同样可用。
 - 可以点「重新发送验证码」，频繁请求时 Apple 可能会暂时不发送。
 - 获取免费应用也要求验证，通常是 Apple 账户开启了免费下载需要密码。可以在登录了该账户的设备上打开「设置 › 媒体与购买项目 › 密码设置」关闭；开着「使用面容 ID 购买」时没有这个选项。
@@ -375,7 +539,7 @@ iPadn **免费、开源、没有广告**。<br>
 
 | 爱发电（支付宝、微信） | USDT（BNB Smart Chain / BEP20） |
 | :---: | :---: |
-| [**afdian.com/a/mengangs**](https://afdian.com/a/mengangs)<br><sub>可按月赞助，也可一次性支持</sub> | <img src="docs/images/usdt-bep20.png" width="180" alt="USDT 收款二维码"><br><code>0x5f0cff7587b9fc305f9fa626135789bd5100818e</code> |
+| [**afdian.com/a/mengangs**](https://afdian.com/a/mengangs)<br><sub>一次性赞助（非强制按月，仅因平台限制显示为「月」）<br>也欢迎多选月份多多支持，更有更新动力；后续新项目优先向高赞助用户开放</sub> | <img src="docs/images/usdt-bep20.png" width="180" alt="USDT 收款二维码"><br><code>0x5f0cff7587b9fc305f9fa626135789bd5100818e</code> |
 
 <sub>转账 USDT 前请核对网络为 BEP20、地址完全一致，其他网络或币种转入可能无法找回。<br>在 iPadn「账号 › 设置 › 支持 iPadn」中也可以扫码或复制地址。<br>点个 Star、加入官方 Telegram 频道或帮忙改进翻译，同样是很大的支持。</sub>
 
@@ -383,14 +547,15 @@ iPadn **免费、开源、没有广告**。<br>
 
 ## 官方频道与反馈说明
 
-- **官方 Telegram 频道**：👉 [**https://t.me/ipadn_official**](https://t.me/ipadn_official)
-- **开源与发布节奏**：iPadn 继续保持**免费开源**，GitHub 仍会同步更新与发布源码；新版本安装包与源码归档会优先发布在官方 Telegram 频道（GitHub 同步略慢一步）。
-- **为什么关闭 GitHub Issues（仅保留历史归档）**：由于作者个人维护精力有限，分散在 GitHub Issues 与社区之间回复容易遗漏，也较难实时核对网络/配对/账号上下文。因此 **GitHub Issues 已停止受理新提交，原有历史 Issues（#1–#106）完整保留为只读归档以便检索参考**；所有新版本交流、TestFlight 问题排查与 BUG 反馈请前往官方 Telegram 频道**对应版本贴文评论区**提交（反馈时建议附上设备型号、系统版本、复现步骤，以及「账号 › 设置 › 备份与维护 › 导出诊断信息」生成的文件——内含严格脱敏处理，不含密码与凭据）。
-- **参与翻译与自编译**：界面文字位于 [`Localizable.xcstrings`](iPadn-iOS/iPadn/Resources/Localizable.xcstrings)，欢迎提交 Pull Request 改进翻译；自行编译步骤见 [BUILDING.md](iPadn-iOS/BUILDING.md)。
+- **官方 Telegram 公告频道**：👉 [**https://t.me/ipadn_official**](https://t.me/ipadn_official)（仅发布版本更新公告与指引，不附带安装包文件）。
+- **开源协议与分发方式**：iPadn 继续严格遵循 **GPL-2.0-or-later** 开源协议；公开 GitHub 仓库归档保留至 `v2.3.5`，`v2.3.6+` 官方编译版未签名 IPA 与同版本主仓库 GPL-2.0 源码归档统一在赞助群及 `@ipadn_bot` 向赞助用户提供。
+- **问题排查与反馈**：GitHub Issues 已归档只读（保留历史 #1–#106 检索参考）。赞助用户可直接在赞助群内交流或通过 `@ipadn_bot` 发送 `/support` 留言；反馈问题时建议附上设备型号、系统版本、复现步骤，以及「账号 › 设置 › 备份与维护 › 导出诊断信息」生成的脱敏文件（不含密码与凭据）。
+- **参与翻译与自编译**：界面文字位于 [`Localizable.xcstrings`](iPadn-iOS/iPadn/Resources/Localizable.xcstrings)；自行编译步骤见 [BUILDING.md](iPadn-iOS/BUILDING.md)。
 
 ## 致谢
 
 - [kylefmohr](https://github.com/kylefmohr) 贡献了英文翻译（[#35](https://github.com/mengangs/ipadn/pull/35)）。
+- `@tageniu` / `unfairplay#32` 提供了无损 SINF 账号授权转移技术思路参考。
 - 感谢所有提交问题和建议的用户，以及 iPadn 使用的开源项目，详见[第三方组件与许可](iPadn-iOS/THIRD_PARTY_NOTICES.md)。
 
 ## 更多

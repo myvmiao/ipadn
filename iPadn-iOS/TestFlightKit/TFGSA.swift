@@ -33,35 +33,35 @@ public struct TFGSAProbe: Sendable {
         self.sanityStatus = sanityStatus
     }
 
-    /// Reachability is judged by a plain Apple HTTPS fetch, not by the GSA lookup:
-    /// Apple answers a bare `GET …/GsService2/lookup` with `404 · 0 B` even on a
-    /// perfectly working network, because the provisioning call must carry the
-    /// Store identity's User-Agent. Only a broken network fails `sanity`.
+    /// Reachability is judged by a plain Apple HTTPS fetch (`sanityURL`), not by
+    /// the bare GSA lookup (`GET …/GsService2/lookup` always returns `404 · 0 B`
+    /// even on a healthy network), and NOT failed merely because a TUN proxy uses
+    /// fake-IP (`198.18.0.0/15`) when Apple HTTPS actually succeeds (`200`).
     public var reachable: Bool {
-        guard fakeIP == nil else { return false }
         if let sanityStatus { return sanityStatus == 200 }
         return false
     }
 
     public var verdict: String {
-        if fakeIP != nil { return "被代理接管（命中 fake-IP）" }
         if reachable {
-            return status == 404 ? "网络正常；裸 GET 404 属正常（需要 Store UA）" : "网络正常"
+            return fakeIP != nil ? "网络正常（代理 fake-IP 模式）" : "网络正常"
         }
-        if status == nil { return "无 HTTP 响应（\(failure ?? "连接失败")）" }
+        if fakeIP != nil { return "网络异常（命中代理 fake-IP）" }
+        if sanityStatus == nil && status == nil { return "无 HTTP 响应（\(failure ?? "连接失败")）" }
         return "网络异常"
     }
 
     /// Exactly one line so it reads well in the log next to the login steps.
     public var summary: String {
-        let dns = addresses.isEmpty ? "解析失败" : addresses.joined(separator: ",")
-        let fake = fakeIP == nil ? "" : " fake-ip✓"
+        let dns = addresses.isEmpty ? "0" : "\(addresses.count)"
+        let fake = fakeIP == nil ? "no" : "yes"
+        let sanity = sanityStatus.map(String.init) ?? "—"
         let http = status.map(String.init) ?? "—"
-        return "gsa: dns=\(dns)\(fake) http=\(http) bytes=\(bytes) \(elapsedMS)ms attempts=\(attempts) → \(verdict)"
+        return "gsa: dns=\(dns) fake-ip=\(fake) sanity=\(sanity) gsa-get=\(http) \(elapsedMS)ms attempts=\(attempts) → \(verdict)"
     }
 
     public var advice: String? {
-        reachable ? nil : "GSA 不可达：疑似代理/VPN 拦截，请关闭手机上的 VPN 或在代理里放行 gsa.apple.com。"
+        reachable ? nil : "Apple 服务连通性异常：疑似代理/VPN 拦截，请关闭手机上的 VPN 或在代理里放行 *.apple.com。"
     }
 }
 
@@ -102,21 +102,38 @@ public enum TFGSA {
         return parts.joined(separator: " ")
     }
 
-    /// The A/B control the investigation calls for: `URLSession.shared`, a literal
-    /// URL, no custom headers, no proxy, no cache policy.
-    static func control() async -> Attempt {
-        await attempt(label: "control(shared,literal)", session: .shared, extraHeaders: false)
+    private static func makeProbeSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
     }
 
-    /// The real path after the fix: shared session, our headers.
+    /// The A/B control the investigation calls for: ephemeral isolated session, a literal
+    /// URL, no custom headers, no cookies, no cache.
+    static func control() async -> Attempt {
+        let session = makeProbeSession()
+        defer { session.finishTasksAndInvalidate() }
+        return await attempt(label: "control(ephemeral,literal)", session: session, extraHeaders: false)
+    }
+
+    /// The real path after the fix: ephemeral isolated session, our headers.
     static func probeRequest() async -> Attempt {
-        await attempt(label: "probe(shared+headers)", session: .shared, extraHeaders: true)
+        let session = makeProbeSession()
+        defer { session.finishTasksAndInvalidate() }
+        return await attempt(label: "probe(ephemeral+headers)", session: session, extraHeaders: true)
     }
 
     /// Kept as a regression marker only: this is what used to run, and it answers
     /// `404 · 0 B` on this device while the shared session answers `200`.
     static func ephemeralWithHeaders() async -> Attempt {
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let session = URLSession(configuration: configuration)
         defer { session.finishTasksAndInvalidate() }
@@ -130,7 +147,7 @@ public enum TFGSA {
         request.timeoutInterval = 10
         if extraHeaders {
             request.setValue("application/x-bml+plist", forHTTPHeaderField: "Accept")
-            request.setValue(TFConstants.agent, forHTTPHeaderField: "User-Agent")
+            request.setValue(TFConstants.effectiveUserAgent, forHTTPHeaderField: "User-Agent")
         }
         let names = (request.allHTTPHeaderFields ?? [:]).keys.sorted()
         do {
@@ -159,38 +176,63 @@ public enum TFGSA {
     static let sanityURL = URL(string: "https://www.apple.com/library/test/success.html")!
 
     static func sanity() async -> Attempt {
-        await attempt(label: "sanity(apple.com)", session: .shared, extraHeaders: false, url: sanityURL)
+        let session = TFNet.session()
+        defer { session.finishTasksAndInvalidate() }
+        return await attempt(label: "sanity(apple.com)", session: session, extraHeaders: false, url: sanityURL)
     }
 
-    /// Probe once, and retry at most once, and only when nothing answered at all.
+    /// Probe Apple HTTPS reachability first (`success.html`). Only fire bare GSA
+    /// diagnostic requests when `success.html` fails, avoiding false-positive `404`
+    /// noise from Apple's bare-GET rejection on healthy networks.
     public static func probe(log: @escaping @Sendable (String) -> Void) async -> TFGSAProbe {
+        do {
+            try TFInvariants.check(log: log)
+        } catch {
+            let message = TFRedaction.clean((error as? LocalizedError)?.errorDescription ?? String(describing: error))
+            log("gsa: " + message)
+            return TFGSAProbe(
+                host: "gsa.apple.com",
+                addresses: [],
+                fakeIP: nil,
+                status: nil,
+                bytes: 0,
+                elapsedMS: 0,
+                attempts: 0,
+                failure: message,
+                controlLine: "",
+                sanityStatus: nil
+            )
+        }
         let started = Date()
         let addresses = resolve("gsa.apple.com")
         let fake = addresses.first(where: isFakeIP)
 
-        // Reference requests. A bare GET on the GSA lookup is expected to 404; the
-        // network verdict comes from the plain Apple fetch instead.
-        let control = await control()
-        log(control.line)
         let sanity = await sanity()
         log(sanity.line)
+
+        var controlLine = ""
+        var attempts = 1
+        var status = sanity.status
+        var bytes = sanity.bytes
+        var failure = sanity.failure
+
         if sanity.status != 200 {
+            let control = await control()
+            controlLine = control.line
+            log(control.line)
             let ephemeral = await ephemeralWithHeaders()
             log(ephemeral.line)
-        }
 
-        var attempts = 0
-        var status: Int?
-        var bytes = 0
-        var failure: String?
-
-        while attempts < 2 {
-            attempts += 1
-            let result = await probeRequest()
-            status = result.status
-            bytes = result.bytes
-            failure = result.failure
-            if result.status != nil { break }
+            var gsaAttempts = 0
+            while gsaAttempts < 2 {
+                gsaAttempts += 1
+                let result = await probeRequest()
+                status = result.status ?? status
+                bytes = result.bytes
+                failure = result.failure ?? failure
+                if result.status != nil { break }
+            }
+            attempts += gsaAttempts
         }
 
         let probe = TFGSAProbe(
@@ -202,11 +244,11 @@ public enum TFGSA {
             elapsedMS: Int(Date().timeIntervalSince(started) * 1000),
             attempts: attempts,
             failure: failure,
-            controlLine: control.line,
+            controlLine: controlLine,
             sanityStatus: sanity.status
         )
         log(probe.summary)
-        log("gsa: fake-ip 段 \(fakeRange)：" + (fake.map { "命中 \($0)" } ?? "未命中"))
+        log("gsa: fake-ip=\(fake == nil ? "no" : "yes") (addrs=\(addresses.count))")
         if let advice = probe.advice { log("gsa: \(advice)") }
         return probe
     }

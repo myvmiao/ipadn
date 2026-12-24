@@ -152,7 +152,7 @@ enum PurchaseExport {
         var rows = [[AppText.text("名称", in: locale), AppText.text("App ID", in: locale), AppText.text("Bundle ID", in: locale),
                      AppText.text("版本", in: locale), AppText.text("购买日期", in: locale), AppText.text("商店状态", in: locale),
                      AppText.text("已下载", in: locale)]]
-        let date = Date.FormatStyle().year().month(.twoDigits).day(.twoDigits)
+        let date = Date.FormatStyle(locale: locale).year().month(.twoDigits).day(.twoDigits)
         for app in apps {
             let status = listed[app.id].map { $0 ? AppText.text("在售", in: locale) : AppText.text("已下架", in: locale) } ?? AppText.text("未检查", in: locale)
             rows.append([app.name, app.id, app.bundleID, app.version, app.purchaseDate.map { $0.formatted(date) } ?? "",
@@ -161,9 +161,21 @@ enum PurchaseExport {
         return rows.map { $0.map(field).joined(separator: ",") }.joined(separator: "\r\n") + "\r\n"
     }
 
-    /// Quoted when it holds a comma, quote or line break; quotes doubled.
+    /// Quoted when it holds a comma, quote, line break, or formula prefix; quotes doubled.
     static func field(_ value: String) -> String {
-        guard value.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else { return value }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let neutralized: String
+        let formulaDangerous: Bool
+        if let first = value.first,
+           first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+            neutralized = "'" + value
+            formulaDangerous = true
+        } else {
+            neutralized = value
+            formulaDangerous = false
+        }
+        guard formulaDangerous || neutralized.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else {
+            return neutralized
+        }
+        return "\"" + neutralized.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }

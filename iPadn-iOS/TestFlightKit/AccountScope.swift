@@ -8,7 +8,7 @@ import Foundation
 /// written from the auth response's own `Set-Cookie` pairs, never re-read from the shared
 /// jar, and `cookies(for:)` is the only read point.
 public enum AccountScope {
-    private static let lock = NSLock()
+    private static let swapLock = NSRecursiveLock()
 
     /// Group container when the signing grants one, otherwise the app's own
     /// Application Support (never Documents: a downgraded jar must not sit next to
@@ -72,11 +72,11 @@ public enum AccountScope {
         }
         let cookies = try StoreContextBuilder.whitelist(wireCookies, dsid: safe, log: log)
         try StoreContextBuilder.assertSigned(cookies, dsid: safe)
-        lock.lock()
-        defer { lock.unlock() }
+        swapLock.lock()
+        defer { swapLock.unlock() }
         let data = try JSONSerialization.data(withJSONObject: cookies, options: [.sortedKeys])
         let target = snapshotURL(dsid: safe)
-        try data.write(to: target, options: .atomic)
+        try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         try? setProtection(target)
         log("jar: 写入 …" + String(safe.suffix(4)) + " 快照 " + String(data.count) + " B（" + String(cookies.count) + " 个 cookie）")
     }
@@ -84,8 +84,8 @@ public enum AccountScope {
     /// The only read point. Missing snapshot means "this account never logged in here".
     public static func cookies(for dsid: String) -> [String: String]? {
         guard let safe = safeDsid(dsid) else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
+        swapLock.lock()
+        defer { swapLock.unlock() }
         guard let data = try? Data(contentsOf: snapshotURL(dsid: safe)),
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
             return nil
@@ -93,16 +93,51 @@ public enum AccountScope {
         return payload
     }
 
+    /// Returns a fresh, isolated in-memory cookie storage populated with this account's
+    /// persisted 10-cookie snapshot without touching `HTTPCookieStorage.shared`.
+    public static func isolatedCookieStorage(for dsid: String) -> HTTPCookieStorage? {
+        guard let snapshot = cookies(for: dsid), !snapshot.isEmpty else { return nil }
+        guard let storage = URLSessionConfiguration.ephemeral.httpCookieStorage else { return nil }
+        for existing in storage.cookies ?? [] {
+            storage.deleteCookie(existing)
+        }
+        let expires = Date().addingTimeInterval(86_400)
+        for (name, value) in snapshot {
+            let properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name, .value: value, .domain: ".apple.com", .path: "/",
+                .secure: "TRUE", .expires: expires,
+            ]
+            if let cookie = HTTPCookie(properties: properties) {
+                storage.setCookie(cookie)
+            }
+        }
+        return storage
+    }
+
+    /// Returns the numeric `X-Dsid` currently loaded in `HTTPCookieStorage.shared`, if any.
+    public static func currentSharedDsid() -> String? {
+        swapLock.lock()
+        defer { swapLock.unlock() }
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.domain.contains("apple.com") {
+            if cookie.name == "X-Dsid", let safe = safeDsid(cookie.value) {
+                return safe
+            }
+        }
+        return nil
+    }
+
     /// Deletes a persisted jar snapshot when an account or TestFlight session is removed.
     public static func remove(dsid: String) {
         guard let safe = safeDsid(dsid) else { return }
-        lock.lock()
-        defer { lock.unlock() }
+        swapLock.lock()
+        defer { swapLock.unlock() }
         try? FileManager.default.removeItem(at: snapshotURL(dsid: safe))
     }
 
     /// Clears all Apple cookies from `HTTPCookieStorage.shared` to prevent cross-account leakage.
     public static func clearSharedCookies() {
+        swapLock.lock()
+        defer { swapLock.unlock() }
         clearAppleCookies()
     }
 
@@ -110,6 +145,8 @@ public enum AccountScope {
     /// load the target account's snapshot into it.
     public static func activate(dsid: String, currentDsid: String? = nil,
                                 log: @escaping @Sendable (String) -> Void) {
+        swapLock.lock()
+        defer { swapLock.unlock() }
         if let currentDsid, currentDsid != dsid {
             writeBack(dsid: currentDsid)
         }
@@ -126,6 +163,8 @@ public enum AccountScope {
     /// Snapshot of whatever the shared jar holds right now, for this dsid only.
     public static func writeBack(dsid: String) {
         guard let safe = safeDsid(dsid) else { return }
+        swapLock.lock()
+        defer { swapLock.unlock() }
         var cookies: [String: String] = [:]
         for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.domain.contains("apple.com") {
             let isOurs = cookie.name == "X-Dsid"
@@ -135,11 +174,9 @@ public enum AccountScope {
         }
         guard !cookies.isEmpty,
               let filtered = try? StoreContextBuilder.whitelist(cookies, dsid: safe, log: { _ in }) else { return }
-        lock.lock()
-        defer { lock.unlock() }
         if let data = try? JSONSerialization.data(withJSONObject: filtered, options: [.sortedKeys]) {
             let target = snapshotURL(dsid: safe)
-            try? data.write(to: target, options: .atomic)
+            try? data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             try? setProtection(target)
         }
     }

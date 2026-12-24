@@ -171,9 +171,105 @@ enum FairPlayVerifier {
 
     private struct EnoughData: Error {}
 
-    /// Reads an entry, stopping once `limit` bytes are in memory. Verification
-    /// only needs the header plus the crypt range, so a very large executable
-    /// does not have to be materialised completely.
+    /// O(1)-memory streaming accumulator for Shannon entropy and ARM64 code landmark counts
+    /// across chunked `ZIPFoundation` extraction, eliminating 256–512 MiB transient RAM spikes.
+    private struct StreamingSliceMetrics {
+        let start: Int
+        let end: Int
+        let cryptid: UInt32
+        let requestedCryptSize: Int
+        var histogram = [Int](repeating: 0, count: 256)
+        var bytesSeen: Int = 0
+        var codeWords: Int = 0
+        private var carry: (UInt8, UInt8, UInt8) = (0, 0, 0)
+        private var carryCount: Int = 0
+
+        init(info: SliceCryptInfo, cap: Int) {
+            self.cryptid = info.cryptid
+            self.requestedCryptSize = max(0, info.cryptsize)
+            let (rawStart, startOverflow) = info.sliceOffset.addingReportingOverflow(info.cryptoff)
+            if startOverflow || rawStart < 0 || rawStart >= cap {
+                self.start = cap
+                self.end = cap
+            } else {
+                self.start = rawStart
+                let (rawEnd, endOverflow) = rawStart.addingReportingOverflow(self.requestedCryptSize)
+                let clampedEnd = endOverflow ? cap : min(rawEnd, cap)
+                self.end = max(self.start, clampedEnd)
+            }
+        }
+
+        mutating func consume(chunk: Data, chunkStart: Int) {
+            let chunkEnd = chunkStart + chunk.count
+            let lo = max(start, chunkStart)
+            let hi = min(end, chunkEnd)
+            guard hi > lo else { return }
+
+            let relStart = lo - chunkStart
+            let relCount = hi - lo
+            chunk.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let ptr = base.advanced(by: relStart)
+                // Histogram pass
+                for i in 0..<relCount {
+                    histogram[Int(ptr[i])] += 1
+                }
+                bytesSeen += relCount
+
+                // 4-byte aligned ARM64 instruction word pass (matching `codeWords(_:)` bit-for-bit)
+                var pos = 0
+                if carryCount > 0 {
+                    var wordBytes: [UInt8] = [carry.0, carry.1, carry.2, 0]
+                    while carryCount < 4 && pos < relCount {
+                        wordBytes[carryCount] = ptr[pos]
+                        carryCount += 1
+                        pos += 1
+                    }
+                    if carryCount == 4 {
+                        let word = UInt32(wordBytes[0])
+                            | (UInt32(wordBytes[1]) << 8)
+                            | (UInt32(wordBytes[2]) << 16)
+                            | (UInt32(wordBytes[3]) << 24)
+                        if word == 0xd65f03c0 || word == 0xd503237f || word == 0xd65f0fff {
+                            codeWords += 1
+                        }
+                        carryCount = 0
+                    }
+                }
+                while pos + 4 <= relCount {
+                    let word = UInt32(ptr[pos])
+                        | (UInt32(ptr[pos + 1]) << 8)
+                        | (UInt32(ptr[pos + 2]) << 16)
+                        | (UInt32(ptr[pos + 3]) << 24)
+                    if word == 0xd65f03c0 || word == 0xd503237f || word == 0xd65f0fff {
+                        codeWords += 1
+                    }
+                    pos += 4
+                }
+                if pos < relCount {
+                    let rem = relCount - pos
+                    carryCount = rem
+                    carry.0 = ptr[pos]
+                    carry.1 = rem > 1 ? ptr[pos + 1] : 0
+                    carry.2 = rem > 2 ? ptr[pos + 2] : 0
+                }
+            }
+        }
+
+        var entropyValue: Double {
+            guard bytesSeen > 0 else { return 0 }
+            let total = Double(bytesSeen)
+            var value = 0.0
+            for count in histogram where count > 0 {
+                let q = Double(count) / total
+                value -= q * log2(q)
+            }
+            return value
+        }
+    }
+
+    /// Reads an entry, stopping once `limit` bytes are in memory. Used only for
+    /// small Mach-O / FAT header prefixes.
     private static func read(_ archive: Archive, _ entry: Entry, limit: Int) -> Data {
         var data = Data()
         let cappedLimit = max(limit, 64 << 10)
@@ -190,9 +286,9 @@ enum FairPlayVerifier {
         return data
     }
 
-    /// Verifies the packaged IPA entry by entry: every 64-bit Mach-O slice must
-    /// have `cryptid == 0`, and every slice that was encrypted before must now
-    /// look like real code.
+    /// Verifies the packaged IPA entry by entry using O(1)-memory streaming for
+    /// encrypted Mach-O code ranges: every 64-bit Mach-O slice must have `cryptid == 0`,
+    /// and every slice that was encrypted before must now look like real code.
     static func verify(ipa url: URL, wasEncrypted: [String: Int]) throws -> FairPlayVerification {
         guard let archive = try? Archive(url: url, accessMode: .read, pathEncoding: nil) else {
             throw ToolError.message(AppText.text("无法打开导出的安装包"))
@@ -213,15 +309,48 @@ enum FairPlayVerifier {
                maxOffset < maxVerifySliceCap,
                maxOffset + (64 << 10) > head.count {
                 head = read(archive, entry, limit: min(maxOffset + (64 << 10), maxVerifySliceCap))
+            } else if head.count >= 32 {
+                let thinMeta = head.withUnsafeBytes { raw -> (UInt32, UInt32) in
+                    (raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self),
+                     raw.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
+                }
+                if thinMeta.0 == 0xfeedfacf {
+                    let sizeofcmds = thinMeta.1
+                    let maxHeaderLimit: UInt32 = 16 << 20
+                    if sizeofcmds > 0, sizeofcmds <= maxHeaderLimit {
+                        let headerNeeded = 32 + Int(sizeofcmds)
+                        if headerNeeded > head.count {
+                            head = read(archive, entry, limit: headerNeeded)
+                        }
+                    }
+                }
             }
             let inspectedSlices = slices(head)
             guard !inspectedSlices.isEmpty else { continue }
-            let maxNeededU64 = inspectedSlices.map { info -> UInt64 in
-                UInt64(max(0, info.sliceOffset)) &+ UInt64(max(0, info.cryptoff)) &+ UInt64(max(0, info.cryptsize))
-            }.max() ?? 0
-            let cappedNeeded = Int(min(maxNeededU64, UInt64(maxVerifySliceCap)))
-            let needed = min(max(64 << 10, cappedNeeded), maxVerifySliceCap)
-            let data = needed <= head.count ? head : read(archive, entry, limit: needed)
+
+            var metrics = inspectedSlices.map { StreamingSliceMetrics(info: $0, cap: maxVerifySliceCap) }
+            let maxNeeded = metrics.map(\.end).max() ?? 0
+
+            if maxNeeded <= head.count {
+                for idx in metrics.indices {
+                    metrics[idx].consume(chunk: head, chunkStart: 0)
+                }
+            } else {
+                // Stream the archive entry in 64 KiB chunks directly into per-slice accumulators.
+                var offset = 0
+                do {
+                    _ = try archive.extract(entry, bufferSize: 1 << 16, skipCRC32: true) { chunk in
+                        for idx in metrics.indices {
+                            metrics[idx].consume(chunk: chunk, chunkStart: offset)
+                        }
+                        offset += chunk.count
+                        if offset >= maxNeeded { throw EnoughData() }
+                    }
+                } catch {
+                    // EnoughData or truncated entry: evaluate whatever bytes were streamed.
+                }
+            }
+
             let relative = entry.path.hasPrefix("Payload/")
                 ? String(entry.path.dropFirst("Payload/".count))
                 : entry.path
@@ -233,22 +362,24 @@ enum FairPlayVerifier {
             var worstEntropy = 0.0
             var minCodeWords = Int.max
             var inspectedSize = 0
-            for info in inspectedSlices {
-                let (rawStart, startOverflow) = info.sliceOffset.addingReportingOverflow(info.cryptoff)
-                let start = startOverflow ? data.count : rawStart
-                let available = (start >= 0 && start <= data.count) ? (data.count - start) : 0
-                let size = min(max(0, info.cryptsize), available)
-                let crypt = (start >= 0 && start <= data.count && size > 0)
-                    ? data.subdata(in: start..<(start + size))
-                    : Data()
-                let sliceEntropy = entropy(crypt)
-                let sliceWords = codeWords(crypt)
-                if info.cryptid != 0 { worstCryptID = info.cryptid }
+            var unreadableCryptRange = false
+            for slice in metrics {
+                if slice.cryptid != 0 { worstCryptID = slice.cryptid }
+                if slice.requestedCryptSize > 0 && slice.bytesSeen == 0 {
+                    unreadableCryptRange = true
+                    continue
+                }
+                let sliceEntropy = slice.entropyValue
+                let sliceWords = slice.codeWords
                 if sliceEntropy > worstEntropy { worstEntropy = sliceEntropy }
                 if sliceWords < minCodeWords { minCodeWords = sliceWords }
-                if size > inspectedSize { inspectedSize = size }
+                if slice.bytesSeen > inspectedSize { inspectedSize = slice.bytesSeen }
             }
             if minCodeWords == Int.max { minCodeWords = 0 }
+            if unreadableCryptRange {
+                worstEntropy = max(worstEntropy, 8.0)
+                minCodeWords = 0
+            }
 
             let report = FairPlayFileReport(path: relative,
                                             cryptsize: inspectedSize,
@@ -260,7 +391,7 @@ enum FairPlayVerifier {
             let (nextTotal, totalOverflow) = total.addingReportingOverflow(Int64(clamping: entry.uncompressedSize))
             total = totalOverflow ? .max : nextTotal
             if worstCryptID != 0 { remaining += 1 }
-            if !report.ok { failures.append(report.path) }
+            if !report.ok || unreadableCryptRange { failures.append(report.path) }
         }
 
         return FairPlayVerification(files: files, machOCount: files.count,

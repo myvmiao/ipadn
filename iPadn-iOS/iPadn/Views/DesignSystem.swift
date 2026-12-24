@@ -5,6 +5,66 @@ import QuartzCore
 // Visual language modeled on the App Store with the iPadn monochrome accent:
 // grouped backgrounds, capsule action buttons, ring progress, large titles.
 enum UX {
+    enum Radius {
+        static var card: CGFloat {
+            if #available(iOS 26, *) { return 26 }
+            return 10
+        }
+        static let control: CGFloat = 14
+        static let inset: CGFloat = 12
+        static let hud: CGFloat = 20
+        static let skeleton: CGFloat = 4
+    }
+
+    enum Semantic {
+        static let positiveText = Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? .systemGreen
+                : UIColor(red: 0.078, green: 0.478, blue: 0.212, alpha: 1)
+        })
+        static let warningText = Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? .systemOrange
+                : UIColor(red: 0.722, green: 0.353, blue: 0.0, alpha: 1)
+        })
+        static let dangerText = Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? .systemRed
+                : UIColor(red: 0.765, green: 0.133, blue: 0.122, alpha: 1)
+        })
+
+        static func badgeText(for tint: Color) -> Color {
+            if tint == .green { return positiveText }
+            if tint == .orange { return warningText }
+            if tint == .red { return dangerText }
+            return tint
+        }
+    }
+
+    enum Motion {
+        /// Crisp tactile spring for press highlights, chevron rotations and toggle feedback.
+        static func interactive(_ reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)
+        }
+        /// Smooth layout spring for expand/collapse, selection bars and card reveals.
+        static func layout(_ reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.88)
+        }
+        /// Subtle crossfade for toolbar principal icon and status swaps.
+        static func gentle(_ reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : .easeInOut(duration: 0.18)
+        }
+        /// Restrained pop-in spring for blocking HUDs and floating surfaces.
+        static func hud(_ reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)
+        }
+    }
+
+    static var toolbarMoreSymbol: String {
+        if #available(iOS 26, *) { return "ellipsis" }
+        return "ellipsis.circle"
+    }
+
     static func motion(_ reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.9)
     }
@@ -45,26 +105,263 @@ enum UX {
         notificationGenerator.notificationOccurred(.warning)
         notificationGenerator.prepare()
     }
+    @MainActor static func error() {
+        notificationGenerator.notificationOccurred(.error)
+        notificationGenerator.prepare()
+    }
+    @MainActor static func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+/// Opens Apple's `resetAndRedirect` App Store URL (`itms-apps://`) to refresh the local
+/// App Store / `appstored` storefront view cache without changing the Apple ID country
+/// or cancelling active subscriptions. Note: this only refreshes client-side storefront cache
+/// and cannot bypass Apple's server-side account-country territory checks on TestFlight.
+enum SystemStorefrontSwitcher {
+    struct Option: Identifiable {
+        let code: String
+        let storefrontID: String
+        let titleKey: LocalizedStringKey
+        var id: String { code }
+        var url: URL? {
+            let cc = code.lowercased()
+            return URL(string: "itms-apps://itunes.apple.com/WebObjects/MZStore.woa/wa/resetAndRedirect?dsf=\(storefrontID)&mt=8&url=/WebObjects/MZStore.woa/wa/viewSoftware?mt=8&id=1108187390&cc=\(cc)&urlDesc=")
+        }
+    }
+
+    static let presets: [Option] = [
+        Option(code: "US", storefrontID: "143441", titleKey: "美区（US）"),
+        Option(code: "HK", storefrontID: "143463", titleKey: "港区（HK）"),
+        Option(code: "JP", storefrontID: "143462", titleKey: "日区（JP）"),
+        Option(code: "TW", storefrontID: "143470", titleKey: "台区（TW）"),
+        Option(code: "CN", storefrontID: "143465", titleKey: "切回国区（CN）")
+    ]
 }
 
 /// Full-width primary action (App Store sign-in "继续" style).
 struct PrimaryButtonStyle: ButtonStyle {
+    var isLoading = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && !isLoading
+        let baseColor = configuration.role == .destructive ? Color.red : UX.buttonTint
+        let bgOpacity: Double = isLoading ? 0.82 : (pressed ? 0.8 : 1)
         configuration.label
             .font(.body.weight(.semibold))
             .foregroundStyle(configuration.role == .destructive ? Color.white : UX.onAccent)
             .padding(.horizontal, 16).padding(.vertical, 14)
-            .background((configuration.role == .destructive ? Color.red : UX.buttonTint).opacity(configuration.isPressed ? 0.8 : 1),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .opacity(enabled ? 1 : 0.35)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-            .animation(reduceMotion ? nil : .compatibleSnappy(duration: 0.15), value: configuration.isPressed)
-            .compatibleOnChange(of: configuration.isPressed) { down in if down { UX.prepare() } }
+            .background(baseColor.opacity(bgOpacity),
+                        in: RoundedRectangle(cornerRadius: UX.Radius.control, style: .continuous))
+            .opacity(isLoading ? 1 : (enabled ? 1 : 0.35))
+            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .animation(UX.Motion.interactive(reduceMotion), value: pressed)
+            .hoverEffect(.lift)
+            .compatibleOnChange(of: pressed) { down in if down { UX.prepare() } }
+            .allowsHitTesting(!isLoading)
     }
 }
 typealias MonochromeButtonStyle = PrimaryButtonStyle
+
+/// Crisp tactile press feedback (`0.97` spring scale + light dim) for capsule filter pills and menus.
+struct TactilePillButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.80 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .animation(UX.Motion.interactive(reduceMotion), value: configuration.isPressed)
+            .hoverEffect(.highlight)
+            .compatibleOnChange(of: configuration.isPressed) { down in if down { UX.prepare() } }
+    }
+}
+
+/// Subtle full-row press highlight for interactive rows inside `CardSection`.
+struct CardRowButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(Color.primary.opacity(configuration.isPressed ? 0.06 : 0))
+            .animation(UX.Motion.interactive(reduceMotion), value: configuration.isPressed)
+            .hoverEffect(.highlight)
+            .compatibleOnChange(of: configuration.isPressed) { down in if down { UX.prepare() } }
+    }
+}
+
+/// RTL-safe disclosure indicator with fixed horizontal footprint and smooth optional rotation.
+struct DisclosureChevron: View {
+    var rotated = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        Image(systemName: "chevron.forward")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.tertiary)
+            .frame(width: 12, alignment: .center)
+            .rotationEffect(.degrees(rotated ? 90 : 0))
+            .animation(UX.Motion.interactive(reduceMotion), value: rotated)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Unified blocking progress HUD with continuous corners, dark/light hairline border,
+/// tap-through prevention, and subtle spring entrance.
+struct BlockingHUD: View {
+    var title: LocalizedStringKey? = nil
+    var cancelTitle: LocalizedStringKey = "取消"
+    var onCancel: (() -> Void)? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.10)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+            VStack(spacing: 12) {
+                if let title {
+                    ProgressView(title)
+                } else {
+                    ProgressView()
+                }
+                if let onCancel {
+                    Button(cancelTitle, action: onCancel)
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 32)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .background(
+                Color(.secondarySystemGroupedBackground).opacity(0.96),
+                in: RoundedRectangle(cornerRadius: UX.Radius.hud, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: UX.Radius.hud, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.14), radius: 16, y: 6)
+            .scaleEffect(appeared || reduceMotion ? 1 : 0.96)
+            .opacity(appeared || reduceMotion ? 1 : 0)
+            .onAppear {
+                withAnimation(UX.Motion.hud(reduceMotion)) { appeared = true }
+            }
+        }
+    }
+}
+
+/// Unified bottom batch-selection bar: floating Liquid Glass capsule pill on iOS 26+,
+/// hairline-bordered material bar on iOS 16–18, capped to readable width on iPad.
+struct BatchSelectionBar<Content: View>: View {
+    @ViewBuilder var content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if #available(iOS 26, *) {
+                HStack(spacing: 14) {
+                    content
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .frame(maxWidth: 560)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack(spacing: 14) {
+                        content
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: 560)
+                    .frame(maxWidth: .infinity)
+                }
+                .background(.regularMaterial)
+            }
+        }
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+    }
+}
+
+/// Constrains page content to a comfortable reading width on regular-width iPad canvases.
+private struct ReadablePageWidthModifier: ViewModifier {
+    let maxWidth: CGFloat
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    func body(content: Content) -> some View {
+        if sizeClass == .regular {
+            content
+                .frame(maxWidth: maxWidth)
+                .frame(maxWidth: .infinity)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func readablePageWidth(_ maxWidth: CGFloat = 720) -> some View {
+        modifier(ReadablePageWidthModifier(maxWidth: maxWidth))
+    }
+}
+
+/// A titled group of rows on a rounded card, like an inset grouped list
+/// section, or (plain) content straight on the page.
+struct CardSection<Content: View, Header: View>: View {
+    static var pageMargin: CGFloat { 16 }
+    static var cornerRadius: CGFloat { UX.Radius.card }
+    var plain = false
+    @ViewBuilder var content: Content
+    @ViewBuilder var header: Header
+    init(plain: Bool = false, @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Header) {
+        self.plain = plain; self.content = content(); self.header = header()
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header.padding(.horizontal, Self.pageMargin + 20)
+            if plain { content } else {
+                _VariadicView.Tree(CardRows()) { content }
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+                    .padding(.horizontal, Self.pageMargin)
+            }
+        }
+    }
+}
+extension CardSection where Header == EmptyView {
+    init(plain: Bool = false, @ViewBuilder content: () -> Content) {
+        self.init(plain: plain, content: content) { EmptyView() }
+    }
+}
+
+private struct CardRowInsetsKey: _ViewTraitKey {
+    static var defaultValue: EdgeInsets? { nil }
+}
+extension View {
+    /// Padding of this row inside a card (default: as in a list row).
+    func cardRowInsets(_ insets: EdgeInsets) -> some View { _trait(CardRowInsetsKey.self, insets) }
+}
+
+/// Rows of a card with hairlines between them.
+private struct CardRows: _VariadicView_UnaryViewRoot {
+    func body(children: _VariadicView.Children) -> some View {
+        let last = children.last?.id
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(children) { child in
+                child
+                    .padding(child[CardRowInsetsKey.self] ?? EdgeInsets(top: 11, leading: 20, bottom: 11, trailing: 20))
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                if child.id != last { Divider().padding(.leading, 20) }
+            }
+        }
+    }
+}
 
 /// System switch with a tint that stays legible in both appearances (see `UX.switchTint`).
 struct TintedSwitchToggleStyle: ToggleStyle {
@@ -184,6 +481,7 @@ private struct TactileNavigationTapModifier: ViewModifier {
     let enabled: Bool
     let pressScale: CGFloat
     let pressOpacity: Double
+    let suppressPostTapPulse: Bool
     let onTap: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.revealSuppressesPress) private var suppressesPress
@@ -213,7 +511,7 @@ private struct TactileNavigationTapModifier: ViewModifier {
                     onTap: {
                         let elapsed = downAt > 0 ? CACurrentMediaTime() - downAt : 0
                         downAt = 0
-                        if !reduceMotion && elapsed < 0.06 {
+                        if !suppressPostTapPulse && !reduceMotion && elapsed < 0.06 {
                             pulseClearWork?.cancel()
                             pressed = true
                             let work = DispatchWorkItem {
@@ -223,6 +521,8 @@ private struct TactileNavigationTapModifier: ViewModifier {
                             pulseClearWork = work
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
                         } else {
+                            pulseClearWork?.cancel()
+                            pulseClearWork = nil
                             pressed = false
                         }
                         onTap()
@@ -235,8 +535,10 @@ private struct TactileNavigationTapModifier: ViewModifier {
 extension View {
     /// Scroll-safe, swipe-safe tap control for buttons nested inside a List `NavigationLink`.
     func tactileNavigationTap(enabled: Bool = true, pressScale: CGFloat = 0.94, pressOpacity: Double = 0.72,
+                              suppressPostTapPulse: Bool = false,
                               onTap: @escaping () -> Void) -> some View {
-        modifier(TactileNavigationTapModifier(enabled: enabled, pressScale: pressScale, pressOpacity: pressOpacity, onTap: onTap))
+        modifier(TactileNavigationTapModifier(enabled: enabled, pressScale: pressScale, pressOpacity: pressOpacity,
+                                              suppressPostTapPulse: suppressPostTapPulse, onTap: onTap))
     }
 }
 
@@ -250,6 +552,7 @@ struct CapsuleButtonStyle: ButtonStyle {
         configuration.label
             .modifier(CapsuleAppearanceModifier(filled: filled, pressed: pressed, enabled: enabled,
                                               suppressesPress: suppressesPress, pressScale: 0.94, pressOpacity: 0.72))
+            .hoverEffect(.lift)
             .compatibleOnChange(of: pressed) { down in if down { UX.prepare() } }
     }
 }
@@ -358,6 +661,7 @@ struct PillButtonPressStyle: ButtonStyle {
 struct AppStoreActionButton: View {
     let phase: AppStoreActionPhase
     var alignment: Alignment = .center
+    var minSlotHeight: CGFloat = 36
     var insideNavigationLink = false
     var showsStopSquare = true
     var ringSymbol = "pause.fill"
@@ -430,10 +734,10 @@ struct AppStoreActionButton: View {
                 Text(LocalizedStringKey(activeTitle))
                     .font(.subheadline.weight(.bold))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 0.75 : 1.0)
+                    .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 0.75 : 0.85)
                     .foregroundStyle(activeFilled ? UX.onAccent : UX.tint)
                     .padding(.horizontal, 16)
+                    .frame(width: max(74, pillWidth), height: max(30, pillHeight))
                     .opacity(showPill ? 1 : 0)
                     .scaleEffect(showPill || reduceMotion ? 1 : 0.72)
                     .animation(
@@ -446,8 +750,6 @@ struct AppStoreActionButton: View {
             }
             .frame(width: targetWidth, height: targetHeight)
             .clipShape(Capsule())
-            .animation(morphAnimation, value: circular)
-            .animation(morphAnimation, value: cloud)
 
             Image(systemName: "icloud.and.arrow.down")
                 .font(.title3.weight(.medium))
@@ -492,6 +794,8 @@ struct AppStoreActionButton: View {
             }
         }
         .frame(width: targetWidth, height: targetHeight)
+        .animation(morphAnimation, value: targetWidth)
+        .animation(morphAnimation, value: targetHeight)
         .animation(morphAnimation, value: circular)
         .animation(morphAnimation, value: cloud)
         .animation(morphAnimation, value: completedCheck)
@@ -500,20 +804,19 @@ struct AppStoreActionButton: View {
             Text(LocalizedStringKey(activeTitle))
                 .font(.subheadline.weight(.bold))
                 .lineLimit(1)
-                .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 0.75 : 1.0)
-                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 16)
-                .frame(minWidth: 74, minHeight: 30)
+                .fixedSize()
                 .hidden()
                 .accessibilityHidden(true)
                 .compatibleOnGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                    let nextWidth = max(74, size.width.rounded(.up))
+                    let maxWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 240 : 200
+                    let nextWidth = min(maxWidth, max(74, size.width.rounded(.up)))
                     let nextHeight = max(30, size.height.rounded(.up))
                     if size.width > 0, abs(nextWidth - pillWidth) > 0.5 { pillWidth = nextWidth }
                     if size.height > 0, abs(nextHeight - pillHeight) > 0.5 { pillHeight = nextHeight }
                 }
         }
-        .frame(minWidth: slotMinWidth, minHeight: 36, alignment: alignment)
+        .frame(minWidth: slotMinWidth, minHeight: minSlotHeight, alignment: alignment)
         .animation(morphAnimation, value: slotMinWidth)
         .contentShape(Rectangle())
         .onAppear { syncCachedCapsule(phase) }
@@ -538,7 +841,8 @@ struct AppStoreActionButton: View {
                 .tactileNavigationTap(
                     enabled: enabled && !suppressesPress,
                     pressScale: isCircular ? 0.90 : 0.94,
-                    pressOpacity: isCircular ? 0.65 : 0.72
+                    pressOpacity: isCircular ? 0.65 : 0.72,
+                    suppressPostTapPulse: true
                 ) {
                     UX.tapLight()
                     action()
@@ -560,10 +864,195 @@ struct AppStoreActionButton: View {
                 morphBody
             }
             .buttonStyle(PillButtonPressStyle(scale: isCircular ? 0.90 : 0.94, opacity: isCircular ? 0.65 : 0.72))
+            .hoverEffect(.lift)
             .disabled(!enabled)
             .accessibilityLabel(accessibleLabel)
             .accessibilityValue(Text(accessibilityValueText ?? ""))
         }
+    }
+}
+
+/// RenderServer GPU-driven 120Hz spinning arc backed by `CAShapeLayer` + `CABasicAnimation`,
+/// keeping loading rings locked at 120Hz with zero per-frame main-thread SwiftUI diffing.
+struct SpinningArcLayerView: UIViewRepresentable {
+    var arcFraction: CGFloat = 0.78
+    var lineWidth: CGFloat = 3.0
+    var strokeInset: CGFloat = 1.5
+    var duration: CFTimeInterval = 0.85
+    var reduceMotion: Bool = false
+
+    final class ArcUIView: UIView {
+        private static let rotationKey = "ipadn.spinning.arc.rotation"
+        private let arcLayer = CAShapeLayer()
+        private var lastBounds: CGRect = .zero
+        private var lastArcFraction: CGFloat = -1
+        private var lastLineWidth: CGFloat = -1
+        private var lastStrokeInset: CGFloat = -1
+        private var lastDuration: CFTimeInterval = -1
+        private var foregroundObserver: NSObjectProtocol?
+
+        var arcFraction: CGFloat = 0.78
+        var lineWidth: CGFloat = 3.0
+        var strokeInset: CGFloat = 1.5
+        var duration: CFTimeInterval = 0.85
+        var isReduceMotionEnabled: Bool = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            backgroundColor = .clear
+            isOpaque = false
+            arcLayer.fillColor = UIColor.clear.cgColor
+            arcLayer.lineCap = .round
+            arcLayer.strokeStart = 0
+            layer.addSublayer(arcLayer)
+            updateColor()
+            if #available(iOS 17.0, *) {
+                registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: ArcUIView, _) in
+                    self.updateColor()
+                }
+            }
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.syncAnimation(force: false) }
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { nil }
+
+        deinit {
+            if let foregroundObserver {
+                NotificationCenter.default.removeObserver(foregroundObserver)
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                arcLayer.removeAnimation(forKey: Self.rotationKey)
+            } else {
+                updateColor()
+                syncGeometryIfNeeded()
+                syncAnimation(force: true)
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            syncGeometryIfNeeded()
+            syncAnimation(force: false)
+        }
+
+        override func tintColorDidChange() {
+            super.tintColorDidChange()
+            updateColor()
+        }
+
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            if #available(iOS 17.0, *) { return }
+            if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+                updateColor()
+            }
+        }
+
+        func apply(arcFraction: CGFloat, lineWidth: CGFloat, strokeInset: CGFloat, duration: CFTimeInterval, reduceMotion: Bool) {
+            let motionChanged = self.isReduceMotionEnabled != reduceMotion
+            let durationChanged = abs(self.duration - duration) > 0.001
+            self.arcFraction = arcFraction
+            self.lineWidth = lineWidth
+            self.strokeInset = strokeInset
+            self.duration = duration
+            self.isReduceMotionEnabled = reduceMotion
+            syncGeometryIfNeeded()
+            updateColor()
+            if motionChanged || durationChanged {
+                syncAnimation(force: true)
+            } else {
+                syncAnimation(force: false)
+            }
+        }
+
+        func teardown() {
+            arcLayer.removeAnimation(forKey: Self.rotationKey)
+        }
+
+        private func updateColor() {
+            let color = (UIColor(named: "AccentColor") ?? tintColor ?? UIColor.label)
+                .resolvedColor(with: traitCollection)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            arcLayer.strokeColor = color.cgColor
+            CATransaction.commit()
+        }
+
+        private func syncGeometryIfNeeded() {
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            if lastBounds == bounds,
+               abs(lastArcFraction - arcFraction) < 0.0001,
+               abs(lastLineWidth - lineWidth) < 0.0001,
+               abs(lastStrokeInset - strokeInset) < 0.0001 {
+                return
+            }
+            lastBounds = bounds
+            lastArcFraction = arcFraction
+            lastLineWidth = lineWidth
+            lastStrokeInset = strokeInset
+            let rect = bounds.insetBy(dx: strokeInset, dy: strokeInset)
+            let radius = max(1, min(rect.width, rect.height) * 0.5)
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            let startAngle = -CGFloat.pi / 2
+            let endAngle = startAngle + CGFloat.pi * 2 * max(0.05, min(1, arcFraction))
+            let path = UIBezierPath(arcCenter: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            arcLayer.frame = bounds
+            arcLayer.lineWidth = lineWidth
+            arcLayer.path = path.cgPath
+            CATransaction.commit()
+        }
+
+        private func syncAnimation(force: Bool) {
+            guard window != nil, !isReduceMotionEnabled, !UIAccessibility.isReduceMotionEnabled, duration > 0 else {
+                arcLayer.removeAnimation(forKey: Self.rotationKey)
+                return
+            }
+            if !force, abs(lastDuration - duration) < 0.001, arcLayer.animation(forKey: Self.rotationKey) != nil {
+                return
+            }
+            lastDuration = duration
+            let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+            anim.fromValue = 0.0
+            anim.toValue = Double.pi * 2.0
+            anim.duration = duration
+            anim.repeatCount = .infinity
+            anim.isRemovedOnCompletion = false
+            anim.timingFunction = CAMediaTimingFunction(name: .linear)
+            if #available(iOS 15.0, *) {
+                anim.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            }
+            arcLayer.removeAnimation(forKey: Self.rotationKey)
+            arcLayer.add(anim, forKey: Self.rotationKey)
+        }
+    }
+
+    func makeUIView(context: Context) -> ArcUIView {
+        let view = ArcUIView()
+        view.apply(arcFraction: arcFraction, lineWidth: lineWidth, strokeInset: strokeInset, duration: duration, reduceMotion: reduceMotion)
+        return view
+    }
+
+    func updateUIView(_ uiView: ArcUIView, context: Context) {
+        uiView.apply(arcFraction: arcFraction, lineWidth: lineWidth, strokeInset: strokeInset, duration: duration, reduceMotion: reduceMotion)
+    }
+
+    static func dismantleUIView(_ uiView: ArcUIView, coordinator: ()) {
+        uiView.teardown()
     }
 }
 
@@ -603,22 +1092,18 @@ struct ProgressRing: View {
                         .fill(UX.tint)
                         .frame(width: 9, height: 9)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.6)))
-                } else {
+                } else if !symbol.isEmpty {
                     Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(UX.tint)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.6)))
                 }
             } else {
-                TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { timeline in
-                    let period = 0.85
-                    let fraction = reduceMotion
-                        ? 0.0
-                        : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
-                    Circle()
-                        .inset(by: strokeInset)
-                        .trim(from: 0, to: 0.78)
-                        .stroke(UX.tint, style: StrokeStyle(lineWidth: trackLineWidth, lineCap: .round))
-                        .rotationEffect(.degrees(fraction * 360 - 90))
-                }
+                SpinningArcLayerView(
+                    arcFraction: 0.78,
+                    lineWidth: trackLineWidth,
+                    strokeInset: strokeInset,
+                    duration: 0.85,
+                    reduceMotion: reduceMotion
+                )
                 .transition(.opacity)
             }
         }
@@ -634,18 +1119,21 @@ struct ProgressRing: View {
 struct SpinningRing: View {
     var outerPadding: CGFloat = 7
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var turning = false
     var body: some View {
         ZStack {
-            Circle().stroke(Color(.tertiarySystemFill), lineWidth: 3)
-            Circle().trim(from: 0, to: 0.28)
-                .stroke(UX.tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(turning ? 270 : -90))
-                .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: turning)
+            Circle()
+                .inset(by: 1.5)
+                .stroke(Color(.tertiarySystemFill), lineWidth: 3)
+            SpinningArcLayerView(
+                arcFraction: 0.28,
+                lineWidth: 3,
+                strokeInset: 1.5,
+                duration: 0.9,
+                reduceMotion: reduceMotion
+            )
         }
         .frame(width: 30, height: 30)
         .padding(outerPadding)
-        .onAppear { turning = true }
     }
 }
 
@@ -690,11 +1178,30 @@ struct CheckShape: Shape {
     }
 }
 
+/// Flat, high-contrast brand mark: dark flat mark on light surfaces and light flat mark
+/// on dark surfaces by default, with a crisp hairline border and zero drop shadow.
 struct BrandMark: View {
     var size: CGFloat = 40
+    var invertedContrast: Bool = true
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var effectiveScheme: ColorScheme {
+        invertedContrast ? (colorScheme == .dark ? .light : .dark) : colorScheme
+    }
+
     var body: some View {
-        Image("BrandMark").resizable().scaledToFit().frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: size * UX.iconCorner, style: .continuous)).accessibilityHidden(true)
+        let radius = size * UX.iconCorner
+        Image("FlatBrandMark")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .environment(\.colorScheme, effectiveScheme)
+            .accessibilityHidden(true)
     }
 }
 
@@ -764,8 +1271,137 @@ struct SearchInput: View {
         .padding(.leading, capsule ? 14 : 10).padding(.trailing, capsule ? 6 : 8)
         .frame(minHeight: capsule ? 44 : 40)
         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: capsule ? 22 : 10, style: .continuous))
+        .background(KeyboardDismissExclusionMarker())
         .contentShape(Rectangle())
         .onTapGesture { focused = true }
+        .onReceive(NotificationCenter.default.publisher(for: .iPadnFocusSearch)) { _ in
+            focused = true
+        }
+    }
+}
+
+/// Marks a SwiftUI subtree (such as `SearchInput`) so `dismissKeyboardOnBackgroundTap`
+/// ignores taps on the text field or its inline clear/submit buttons.
+private struct KeyboardDismissExclusionMarker: UIViewRepresentable {
+    static let markerTag = 0x5EA2C4
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.tag = Self.markerTag
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
+/// Attaches a non-interfering `UITapGestureRecognizer` (`cancelsTouchesInView = false`)
+/// to the enclosing scroll view so tapping blank space or navigating into a row
+/// dismisses the software keyboard immediately without swallowing taps or scrolling.
+private struct BackgroundTapKeyboardDismissAttachment: UIViewRepresentable {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var attachedView: UIView?
+        var recognizer: UITapGestureRecognizer?
+
+        func attach(from probe: UIView) {
+            let target = findHostView(from: probe)
+            guard let target, target !== attachedView else { return }
+            detach()
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            target.addGestureRecognizer(tap)
+            attachedView = target
+            recognizer = tap
+        }
+
+        func detach() {
+            if let recognizer, let attachedView {
+                attachedView.removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+            attachedView = nil
+        }
+
+        private func findHostView(from view: UIView) -> UIView? {
+            var responder: UIResponder? = view.next
+            while let current = responder {
+                if let vc = current as? UIViewController, let hostView = vc.view {
+                    return hostView
+                }
+                responder = current.next
+            }
+            return view.window
+        }
+
+        private func isInsideKeyboardInput(_ view: UIView?, pointInWindow: CGPoint) -> Bool {
+            var current = view
+            while let candidate = current {
+                if candidate is UITextField || candidate is UITextView || candidate is UISearchBar {
+                    return true
+                }
+                current = candidate.superview
+            }
+            if let root = attachedView,
+               let marker = root.viewWithTag(KeyboardDismissExclusionMarker.markerTag),
+               let window = marker.window {
+                let rect = marker.convert(marker.bounds, to: window)
+                if rect.contains(pointInWindow) { return true }
+            }
+            return false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            let point = touch.location(in: nil)
+            return !isInsideKeyboardInput(touch.view, pointInWindow: point)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc private func handleTap() {
+            Task { @MainActor in UX.dismissKeyboard() }
+        }
+    }
+
+    final class ProbeView: UIView {
+        weak var coordinator: Coordinator?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                coordinator?.attach(from: self)
+            } else {
+                coordinator?.detach()
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        if uiView.window != nil {
+            context.coordinator.attach(from: uiView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+}
+
+extension View {
+    func dismissKeyboardOnBackgroundTap() -> some View {
+        background(BackgroundTapKeyboardDismissAttachment().frame(width: 0, height: 0).allowsHitTesting(false))
     }
 }
 
@@ -791,6 +1427,8 @@ struct RefreshButton: View {
 /// visible (hiding it made the page jump when popping back from a pushed
 /// page); it shows the small title only once the header has scrolled away.
 struct RootTabBar: ViewModifier {
+    @Environment(\.iPadTopBarActive) private var iPadTopBarActive
+    @Environment(\.iPadNativeTopTabBar) private var iPadNativeTopTabBar
     let title: LocalizedStringKey
     let headerScrolledAway: Bool
     func body(content: Content) -> some View {
@@ -800,10 +1438,17 @@ struct RootTabBar: ViewModifier {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Text(title).font(.headline)
-                        .opacity(headerScrolledAway ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.18), value: headerScrolledAway)
-                        .accessibilityHidden(!headerScrolledAway)
+                    if iPadTopBarActive {
+                        IPadTopTabBarStrip()
+                    } else if iPadNativeTopTabBar {
+                        Color.clear.frame(width: 1, height: 1)
+                            .accessibilityHidden(true)
+                    } else {
+                        Text(title).font(.headline)
+                            .opacity(headerScrolledAway ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.18), value: headerScrolledAway)
+                            .accessibilityHidden(!headerScrolledAway)
+                    }
                 }
             }
     }
@@ -811,10 +1456,26 @@ struct RootTabBar: ViewModifier {
 private struct ScrolledUnderBarModifier: ViewModifier {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     let action: (Bool) -> Void
+
+    private var threshold: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        let safeTop = (activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first)?.safeAreaInsets.top
+            ?? (verticalSizeClass == .compact ? 0 : 47)
+        let barHeight: CGFloat = {
+            if verticalSizeClass == .compact { return 36 }
+            if #available(iOS 26, *) { return 54 }
+            return 44
+        }()
+        return safeTop + barHeight
+    }
+
     func body(content: Content) -> some View {
-        let threshold: CGFloat = verticalSizeClass == .compact ? 52 : 104
+        let cutoff = threshold
         content.compatibleOnGeometryChange(for: Bool.self) { proxy in
-            proxy.frame(in: .global).maxY < threshold
+            proxy.frame(in: .global).maxY < cutoff
         } action: { action($0) }
     }
 }
@@ -876,6 +1537,8 @@ struct TaskStatusPill: View {
         HStack(spacing: 4) {
             Image(systemName: status.symbol).imageScale(.small).accessibilityHidden(true)
             Text(status.title)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .font(.caption.weight(.semibold))
         .foregroundStyle(color)
@@ -887,55 +1550,135 @@ struct TaskStatusPill: View {
 struct TagBadge: View {
     let text: LocalizedStringKey
     var tint: Color = .secondary
+    var symbol: String? = nil
+    var flexibleWidth = false
     var body: some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .textCase(nil)
-            .foregroundStyle(tint)
-            .lineLimit(1)
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(tint.opacity(0.1), in: Capsule())
-            .overlay(Capsule().stroke(tint.opacity(0.35), lineWidth: 0.5))
-            .fixedSize()
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+            }
+            Text(text)
+                .lineLimit(1)
+                .minimumScaleFactor(flexibleWidth ? 0.8 : 1.0)
+                .truncationMode(.tail)
+        }
+        .font(.caption2.weight(.semibold).monospacedDigit())
+        .textCase(nil)
+        .foregroundStyle(UX.Semantic.badgeText(for: tint))
+        .lineLimit(1)
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(tint.opacity(0.1), in: Capsule())
+        .overlay(Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.5))
+        .fixedSize(horizontal: !flexibleWidth, vertical: true)
     }
 }
 
-/// Monochrome 3-blade TestFlight propeller glyph matching the platform icon slot on list rows.
-private struct TestFlightPropellerShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let cx = rect.midX
-        let cy = rect.midY
-        let r = min(rect.width, rect.height) * 0.5
-        var path = Path()
+/// Monochrome 3-blade TestFlight propeller squircle rendered as a single non-overlapping
+/// even-odd `Path` (squircle outer contour minus exact analytical union of hub + 3 blades),
+/// avoiding `.compositingGroup()` + `.blendMode(.destinationOut)` offscreen GPU passes.
+private struct TestFlightBadgeShape: Shape {
+    private struct UnitBladeArc {
+        let p0: CGPoint
+        let c1: CGPoint
+        let c2: CGPoint
+        let tip: CGPoint
+        let hubAngle: CGFloat // angle from -y axis where left blade edge meets hub circle
+    }
 
-        let hubR = r * 0.17
-        path.addEllipse(in: CGRect(x: cx - hubR, y: cy - hubR, width: hubR * 2, height: hubR * 2))
+    private static let hubR: CGFloat = 0.17
+    private static let unitBlade: UnitBladeArc = {
+        let baseW: CGFloat = 0.11
+        let midW: CGFloat = 0.21
+        let tipR: CGFloat = 0.96
+        let midR: CGFloat = 0.64
+        let p0 = CGPoint(x: -baseW, y: 0)
+        let p1 = CGPoint(x: -midW, y: -midR * 0.62)
+        let p2 = CGPoint(x: -midW * 0.85, y: -tipR * 0.96)
+        let p3 = CGPoint(x: 0, y: -tipR)
 
-        let angles: [Double] = [-.pi / 2, .pi / 6, 5 * .pi / 6]
-        for angle in angles {
-            var blade = Path()
-            let baseW = r * 0.11
-            let midW = r * 0.21
-            let tipR = r * 0.96
-            let midR = r * 0.64
-
-            blade.move(to: CGPoint(x: -baseW, y: 0))
-            blade.addCurve(
-                to: CGPoint(x: 0, y: -tipR),
-                control1: CGPoint(x: -midW, y: -midR * 0.62),
-                control2: CGPoint(x: -midW * 0.85, y: -tipR * 0.96)
-            )
-            blade.addCurve(
-                to: CGPoint(x: baseW, y: 0),
-                control1: CGPoint(x: midW * 0.85, y: -tipR * 0.96),
-                control2: CGPoint(x: midW, y: -midR * 0.62)
-            )
-            blade.closeSubpath()
-
-            let transform = CGAffineTransform(translationX: cx, y: cy)
-                .rotated(by: CGFloat(angle + .pi / 2))
-            path.addPath(blade, transform: transform)
+        func eval(_ t: CGFloat) -> CGPoint {
+            let u = 1 - t
+            let u2 = u * u, t2 = t * t
+            let x = u2 * u * p0.x + 3 * u2 * t * p1.x + 3 * u * t2 * p2.x + t2 * t * p3.x
+            let y = u2 * u * p0.y + 3 * u2 * t * p1.y + 3 * u * t2 * p2.y + t2 * t * p3.y
+            return CGPoint(x: x, y: y)
         }
+
+        // Binary-search exact parameter t where the blade curve exits the hub circle.
+        var lo: CGFloat = 0
+        var hi: CGFloat = 1
+        let targetSq = hubR * hubR
+        for _ in 0..<24 {
+            let mid = (lo + hi) * 0.5
+            let pt = eval(mid)
+            if pt.x * pt.x + pt.y * pt.y < targetSq { lo = mid } else { hi = mid }
+        }
+        let t = (lo + hi) * 0.5
+        // De Casteljau right sub-curve [t, 1] from hub intersection to blade tip.
+        func lerp(_ a: CGPoint, _ b: CGPoint, _ s: CGFloat) -> CGPoint {
+            CGPoint(x: a.x + (b.x - a.x) * s, y: a.y + (b.y - a.y) * s)
+        }
+        let q0 = lerp(p0, p1, t)
+        let q1 = lerp(p1, p2, t)
+        let q2 = lerp(p2, p3, t)
+        let r0 = lerp(q0, q1, t)
+        let r1 = lerp(q1, q2, t)
+        let s0 = lerp(r0, r1, t)
+        let angle = atan2(abs(s0.x), -s0.y)
+        return UnitBladeArc(p0: s0, c1: r1, c2: q2, tip: p3, hubAngle: angle)
+    }()
+
+    func path(in rect: CGRect) -> Path {
+        var path = RoundedRectangle(cornerRadius: min(rect.width, rect.height) * 0.24, style: .continuous)
+            .path(in: rect)
+
+        let inset = min(rect.width, rect.height) * 0.16
+        let inner = rect.insetBy(dx: inset, dy: inset)
+        let cx = inner.midX
+        let cy = inner.midY
+        let r = min(inner.width, inner.height) * 0.5
+        guard r > 0 else { return path }
+
+        let b = Self.unitBlade
+        let hubRadius = Self.hubR * r
+        let angles: [CGFloat] = [-.pi / 2, .pi / 6, 5 * .pi / 6]
+
+        func localPoint(_ pt: CGPoint, bladeAngle: CGFloat) -> CGPoint {
+            let theta = bladeAngle + .pi / 2
+            let cosT = cos(theta), sinT = sin(theta)
+            let sx = pt.x * r, sy = pt.y * r
+            return CGPoint(x: cx + sx * cosT - sy * sinT, y: cy + sx * sinT + sy * cosT)
+        }
+        func mirrorX(_ pt: CGPoint) -> CGPoint { CGPoint(x: -pt.x, y: pt.y) }
+
+        var union = Path()
+        for idx in 0..<angles.count {
+            let angle = angles[idx]
+            let start = localPoint(b.p0, bladeAngle: angle)
+            if idx == 0 {
+                union.move(to: start)
+            }
+            // Left edge: hub intersection -> tip
+            union.addCurve(
+                to: localPoint(b.tip, bladeAngle: angle),
+                control1: localPoint(b.c1, bladeAngle: angle),
+                control2: localPoint(b.c2, bladeAngle: angle)
+            )
+            // Right edge (mirror): tip -> hub intersection
+            union.addCurve(
+                to: localPoint(mirrorX(b.p0), bladeAngle: angle),
+                control1: localPoint(mirrorX(b.c2), bladeAngle: angle),
+                control2: localPoint(mirrorX(b.c1), bladeAngle: angle)
+            )
+            // Short clockwise hub arc to next blade's left intersection
+            let nextAngle = angles[(idx + 1) % angles.count]
+            let arcStart = Angle(radians: Double(angle + b.hubAngle))
+            let arcEnd = Angle(radians: Double(nextAngle - b.hubAngle))
+            union.addArc(center: CGPoint(x: cx, y: cy), radius: hubRadius,
+                         startAngle: arcStart, endAngle: arcEnd, clockwise: false)
+        }
+        union.closeSubpath()
+        path.addPath(union)
         return path
     }
 }
@@ -944,17 +1687,10 @@ private struct TestFlightPropellerShape: Shape {
 struct TestFlightIcon: View {
     var size: CGFloat = 15
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .fill(Color.secondary.opacity(0.85))
-            TestFlightPropellerShape()
-                .fill(.black)
-                .padding(size * 0.16)
-                .blendMode(.destinationOut)
-        }
-        .compositingGroup()
-        .frame(width: size, height: size)
-        .accessibilityLabel("TestFlight")
+        TestFlightBadgeShape()
+            .fill(Color.secondary.opacity(0.85), style: FillStyle(eoFill: true))
+            .frame(width: size, height: size)
+            .accessibilityLabel("TestFlight")
     }
 }
 
@@ -966,9 +1702,13 @@ struct PlatformGlyph: View {
     static func symbol(for platform: String) -> String {
         switch platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "appletvos", "tvos", "atv9", "apple tv": return "appletv"
-        case "xros", "visionos", "apple vision": return "visionpro"
+        case "xros", "visionos", "apple vision":
+            if #available(iOS 17, *) { return "visionpro" }
+            return "eyeglasses"
         case "ipad", "ipados": return "ipad"
-        case "osx", "macos", "mac": return "macbook"
+        case "osx", "macos", "mac":
+            if #available(iOS 17, *) { return "macbook" }
+            return "laptopcomputer"
         case "ios", "iphoneos", "iphone": return "iphone"
         default: return "shippingbox"
         }
@@ -1212,10 +1952,10 @@ extension View {
 struct AppSkeleton: View {
     var body: some View {
         HStack(spacing: 14) {
-            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(.tertiarySystemFill)).frame(width: 64, height: 64)
+            RoundedRectangle(cornerRadius: 64 * UX.iconCorner, style: .continuous).fill(Color(.tertiarySystemFill)).frame(width: 64, height: 64)
             VStack(alignment: .leading, spacing: 10) {
-                RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(width: 150, height: 13)
-                RoundedRectangle(cornerRadius: 4).fill(Color(.quaternarySystemFill)).frame(width: 100, height: 10)
+                RoundedRectangle(cornerRadius: UX.Radius.skeleton, style: .continuous).fill(Color(.tertiarySystemFill)).frame(width: 150, height: 13)
+                RoundedRectangle(cornerRadius: UX.Radius.skeleton, style: .continuous).fill(Color(.quaternarySystemFill)).frame(width: 100, height: 10)
             }
             Spacer()
             Capsule().fill(Color(.tertiarySystemFill)).frame(width: 74, height: 30)
@@ -1233,19 +1973,25 @@ struct InfoStripItem: View {
     let value: String
     var detail: String? = nil
     var symbol: String? = nil
+    var valueColor: Color = .primary
     var body: some View {
         VStack(spacing: 4) {
-            Text(caption).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
+            Text(caption)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
             Group {
                 if let symbol {
                     Image(systemName: symbol).font(.title3.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 } else {
-                    Text(value).font(.title3.weight(.bold)).lineLimit(1).minimumScaleFactor(0.6)
+                    Text(value).font(.title3.weight(.bold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
+                        .foregroundStyle(valueColor)
                 }
             }
-            .foregroundStyle(.secondary)
             .frame(height: 26)
-            Text(detail ?? (symbol == nil ? " " : value)).font(.caption).foregroundStyle(.secondary)
+            Text(detail ?? (symbol == nil ? " " : value)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 .lineLimit(1).minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
@@ -1254,59 +2000,330 @@ struct InfoStripItem: View {
     }
 }
 
-/// Six separate digit boxes like Apple's two-factor screen. Backed by one
-/// hidden one-time-code field so paste and SMS/AutoFill keep working.
+/// Six separate digit boxes like Apple's two-factor screen. Backed by a UIKit
+/// one-time-code `UITextField` so iPadOS Stage Manager / system 2FA alerts never
+/// leave SwiftUI's `@FocusState` stuck while the software keyboard stays hidden.
 struct VerificationCodeField: View {
     @Binding var code: String
     var length = 6
     var disabled = false
     var onComplete: (String) -> Void
-    @FocusState private var focused: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var focused = false
+    @State private var focusRequest = 0
+    @State private var forceKeyboardReload = false
+    @State private var userInitiatedFocus = false
+    @State private var lastActiveRecovery: TimeInterval = 0
+
     var body: some View {
         ZStack {
-            TextField("", text: $code)
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
-                .focused($focused)
-                .disabled(disabled)
-                .foregroundStyle(.clear).tint(.clear)
-                .frame(width: 1, height: 1).opacity(0.02)
-                .accessibilityIdentifier("apple.verification.code")
-                .compatibleOnChange(of: code) { value in
-                    let digits = String(value.filter { $0.isASCII && $0.isNumber }.prefix(length))
-                    if digits != value { code = digits; return }
-                    if digits.count == length { onComplete(digits) }
-                }
-            HStack(spacing: 10) {
+            VerificationCodeInputField(
+                code: $code,
+                isFocused: $focused,
+                length: length,
+                disabled: disabled,
+                focusRequest: focusRequest,
+                forceKeyboardReload: forceKeyboardReload,
+                userInitiatedFocus: userInitiatedFocus,
+                onComplete: onComplete
+            )
+            .frame(maxWidth: .infinity, minHeight: 56, maxHeight: 56)
+            .opacity(0.02)
+            .accessibilityIdentifier("apple.verification.code")
+
+            HStack(spacing: 8) {
                 ForEach(0..<length, id: \.self) { index in
                     let characters = Array(code)
-                    let current = index == characters.count && focused
+                    let current = index == characters.count && focused && !disabled
                     Text(index < characters.count ? String(characters[index]) : "")
                         .font(.title.monospacedDigit().weight(.semibold))
-                        .frame(width: 44, height: 56)
+                        .foregroundStyle(disabled ? .secondary : .primary)
+                        .frame(minWidth: 36, maxWidth: 44, minHeight: 52, maxHeight: 56)
                         .background(Color(.secondarySystemGroupedBackground),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(current ? UX.tint : Color(.separator), lineWidth: current ? 2 : 0.5))
+                            .strokeBorder(current ? UX.tint : Color(.separator), lineWidth: current ? 2 : 0.5))
                 }
             }
             .environment(\.layoutDirection, .leftToRight)
             .contentShape(Rectangle())
-            .onTapGesture { focused = true }
+            .onTapGesture { requestFocus(forceReload: true, userInitiated: true) }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("验证码，已输入 \(code.count) 位")
         }
-        .onAppear { if !disabled { focused = true } }
-        .compatibleOnChange(of: disabled) { value in if !value { focused = true } }
+        .onAppear { requestFocus(forceReload: false, userInitiated: false) }
+        .compatibleOnChange(of: disabled) { value in
+            if !value { requestFocus(forceReload: false, userInitiated: false) }
+        }
+        .compatibleOnChange(of: scenePhase) { phase in
+            // After dismissing Apple's system 2FA popup on iPadOS, the app scene
+            // transitions back to `.active`; re-assert first responder cleanly.
+            if phase == .active { requestActiveRecoveryFocus() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            requestActiveRecoveryFocus()
+        }
+    }
+
+    private func requestActiveRecoveryFocus() {
+        let now = Date().timeIntervalSinceReferenceDate
+        guard now - lastActiveRecovery > 0.4 else { return }
+        lastActiveRecovery = now
+        requestFocus(forceReload: true, userInitiated: false)
+    }
+
+    private func requestFocus(forceReload: Bool, userInitiated: Bool) {
+        guard !disabled else { return }
+        forceKeyboardReload = forceReload
+        userInitiatedFocus = userInitiated
+        focusRequest &+= 1
+    }
+}
+
+private struct VerificationCodeInputField: UIViewRepresentable {
+    @Binding var code: String
+    @Binding var isFocused: Bool
+    let length: Int
+    let disabled: Bool
+    let focusRequest: Int
+    let forceKeyboardReload: Bool
+    let userInitiatedFocus: Bool
+    let onComplete: (String) -> Void
+
+    final class HiddenCursorTextField: UITextField {
+        override func caretRect(for position: UITextPosition) -> CGRect { .zero }
+        override func selectionRects(for range: UITextRange) -> [UITextSelectionRect] { [] }
+
+        var onWindowReady: (() -> Void)?
+        private(set) var keyboardVisible = false
+
+        func invalidateKeyboardVisibility() {
+            keyboardVisible = false
+        }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(keyWindowChanged(_:)), name: UIWindow.didBecomeKeyNotification, object: nil)
+            center.addObserver(self, selector: #selector(keyWindowChanged(_:)), name: UIWindow.didResignKeyNotification, object: nil)
+            center.addObserver(self, selector: #selector(keyboardHidden(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+            center.addObserver(self, selector: #selector(keyboardHidden(_:)), name: UIResponder.keyboardDidHideNotification, object: nil)
+            center.addObserver(self, selector: #selector(keyboardMoved(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            keyboardVisible = false
+            if window?.isKeyWindow == true && traitCollection.userInterfaceIdiom == .pad { onWindowReady?() }
+        }
+
+        @objc private func keyWindowChanged(_ note: Notification) {
+            guard let window, note.object as? UIWindow === window else { return }
+            if note.name == UIWindow.didResignKeyNotification { keyboardVisible = false }
+            else if traitCollection.userInterfaceIdiom == .pad { onWindowReady?() }
+        }
+        @objc private func keyboardHidden(_ note: Notification) { keyboardVisible = false }
+        @objc private func keyboardMoved(_ note: Notification) {
+            guard isFirstResponder, let window, window.isKeyWindow,
+                  let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            // Keyboard notifications are process-wide, including other iPad windows.
+            let local = window.convert(frame, from: window.screen.coordinateSpace)
+            keyboardVisible = window.bounds.intersection(local).height > window.safeAreaInsets.bottom
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: VerificationCodeInputField
+        var lastFocusRequest = -1
+        var lastCompletedCode: String?
+        private var pendingRetry: DispatchWorkItem?
+
+        init(_ parent: VerificationCodeInputField) {
+            self.parent = parent
+        }
+
+        deinit {
+            pendingRetry?.cancel()
+        }
+
+        @objc func editingChanged(_ textField: UITextField) {
+            applyText(textField.text ?? "", to: textField)
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            if !parent.isFocused {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.isFocused = true
+                }
+            }
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            if parent.isFocused {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.isFocused = false
+                }
+            }
+        }
+
+        func textField(
+            _ textField: UITextField,
+            shouldChangeCharactersIn range: NSRange,
+            replacementString string: String
+        ) -> Bool {
+            guard !parent.disabled else { return false }
+            let current = textField.text ?? ""
+            guard let swiftRange = Range(range, in: current) else { return false }
+            let proposed = current.replacingCharacters(in: swiftRange, with: string)
+            applyText(proposed, to: textField)
+            return false
+        }
+
+        private func applyText(_ raw: String, to textField: UITextField) {
+            let digits = String(raw.filter { $0.isASCII && $0.isNumber }.prefix(parent.length))
+            if textField.text != digits {
+                textField.text = digits
+            }
+            if digits.count < parent.length {
+                lastCompletedCode = nil
+            }
+            if parent.code != digits {
+                parent.code = digits
+            }
+            if digits.count == parent.length, lastCompletedCode != digits {
+                lastCompletedCode = digits
+                parent.onComplete(digits)
+            }
+        }
+
+        func cancelPendingFocus() {
+            pendingRetry?.cancel()
+            pendingRetry = nil
+        }
+
+        func focusIfNeeded(_ textField: HiddenCursorTextField, forceReload: Bool, userInitiated: Bool) {
+            guard !parent.disabled else {
+                cancelPendingFocus()
+                if textField.isFirstResponder { textField.resignFirstResponder() }
+                return
+            }
+            cancelPendingFocus()
+            // On iPadOS, Apple's SpringBoard 2FA popup can dismiss the software keyboard
+            // without firing UIResponder.keyboardWillHideNotification in our process,
+            // leaving `keyboardVisible` stale. Clear it on iPad foreground recovery or
+            // explicit iPad tap so the keyboard can always be brought back (while avoiding
+            // unnecessary bounce on iPhone when the keyboard is already visible).
+            if textField.traitCollection.userInterfaceIdiom == .pad && (userInitiated || forceReload) {
+                textField.invalidateKeyboardVisibility()
+            }
+
+            scheduleFocus(textField, forceReload: forceReload, userInitiated: userInitiated, attempt: 0)
+        }
+
+        private func scheduleFocus(_ field: HiddenCursorTextField, forceReload: Bool, userInitiated: Bool, attempt: Int) {
+            let work = DispatchWorkItem { [weak self, weak field] in
+                guard let self, let field, field.isEnabled, !self.parent.disabled else { return }
+                if let window = field.window, window.isKeyWindow,
+                   window.windowScene?.activationState == .foregroundActive {
+                    if field.isFirstResponder {
+                        guard forceReload, !field.keyboardVisible else { return }
+                        // On explicit tap (attempt 0) or after UIKit's grace window (attempt > 0),
+                        // cycle first responder so iPadOS restores the software keyboard.
+                        if userInitiated || attempt > 0 {
+                            field.resignFirstResponder()
+                            field.invalidateKeyboardVisibility()
+                            let reassert = DispatchWorkItem { [weak self, weak field] in
+                                guard let self, let field, field.isEnabled, !self.parent.disabled else { return }
+                                _ = field.becomeFirstResponder()
+                                field.reloadInputViews()
+                            }
+                            self.pendingRetry = reassert
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: reassert)
+                            return
+                        }
+                    } else if field.becomeFirstResponder() {
+                        field.reloadInputViews()
+                        if field.traitCollection.userInterfaceIdiom == .pad && forceReload && !userInitiated {
+                            self.scheduleFocus(field, forceReload: true, userInitiated: false, attempt: 1)
+                        }
+                        return
+                    }
+                }
+                if attempt < 3 {
+                    self.scheduleFocus(field, forceReload: forceReload, userInitiated: userInitiated, attempt: attempt + 1)
+                }
+            }
+            pendingRetry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0 : 0.24), execute: work)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> HiddenCursorTextField {
+        let field = HiddenCursorTextField(frame: .zero)
+        field.onWindowReady = { [weak coordinator = context.coordinator, weak field] in
+            guard let field else { return }
+            coordinator?.focusIfNeeded(field, forceReload: true, userInitiated: false)
+        }
+        field.keyboardType = .numberPad
+        field.textContentType = .oneTimeCode
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.textColor = .clear
+        field.tintColor = .clear
+        field.backgroundColor = .clear
+        field.borderStyle = .none
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ uiView: HiddenCursorTextField, context: Context) {
+        context.coordinator.parent = self
+        uiView.isEnabled = !disabled
+        if uiView.text != code {
+            uiView.text = code
+        }
+        if code.count < length {
+            context.coordinator.lastCompletedCode = nil
+        }
+        if disabled {
+            context.coordinator.cancelPendingFocus()
+            if uiView.isFirstResponder { uiView.resignFirstResponder() }
+            return
+        }
+        if context.coordinator.lastFocusRequest != focusRequest {
+            context.coordinator.lastFocusRequest = focusRequest
+            context.coordinator.focusIfNeeded(uiView, forceReload: forceKeyboardReload, userInitiated: userInitiatedFocus)
+        }
     }
 }
 
 struct ToolPageStyle: ViewModifier {
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var extraHorizontalMargin: CGFloat = 0
+
     func body(content: Content) -> some View {
+        let activeMargin = (sizeClass == .regular && verticalSizeClass == .regular) ? extraHorizontalMargin : 0
         content.listStyle(.insetGrouped).compatHideScrollContentBackground()
-            .background(Color(.systemGroupedBackground)).compatInteractiveKeyboardDismissal()
+            .compatInteractiveKeyboardDismissal()
             .compatibleListSectionSpacing(20)
             .compatibleVerticalContentMargin(.bottom, 20)
+            .compatibleReadableScrollMargins(activeMargin)
+            .background(Color(.systemGroupedBackground))
+            .compatibleOnGeometryChange(for: CGFloat.self) { proxy in
+                let width = proxy.size.width
+                guard width.isFinite, width > 900 else { return 0 }
+                return max(0, ((width - 860) / 2).rounded())
+            } action: { margin in
+                if abs(extraHorizontalMargin - margin) > 1 {
+                    extraHorizontalMargin = margin
+                }
+            }
     }
 }
 extension View { func toolPage() -> some View { modifier(ToolPageStyle()) } }
@@ -1336,14 +2353,7 @@ struct MarqueeText: View {
                 if abs(boxWidth - nextWidth) > 0.5 { boxWidth = nextWidth }
             }
             .clipped()
-            .mask {
-                HStack(spacing: 0) {
-                    Rectangle()
-                    if overflow > 0 {
-                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 14)
-                    }
-                }
-            }
+            .modifier(ConditionalTrailingFadeMask(active: overflow > 0))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
             .accessibilityAddTraits(.isStaticText)
@@ -1357,6 +2367,22 @@ struct MarqueeText: View {
                     withAnimation(.easeInOut(duration: 0.45)) { offset = 0 }
                 } catch { offset = 0 }
             }
+    }
+}
+
+private struct ConditionalTrailingFadeMask: ViewModifier {
+    let active: Bool
+    func body(content: Content) -> some View {
+        if active {
+            content.mask {
+                HStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 14)
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -1397,26 +2423,13 @@ extension View {
         if #available(iOS 17, *) { sensoryFeedback(.selection, trigger: trigger) }
         else { onChange(of: trigger) { _ in UX.feedback() } }
     }
-    @ViewBuilder func compatiblePresentationCornerRadius(_ radius: CGFloat) -> some View {
-        if #available(iOS 26, *) {
-            // iOS 26 Liquid Glass floating sheets automatically compute display-concentric
-            // corner radii; overriding with a small fixed radius breaks concentricity.
-            self
-        } else if #available(iOS 16.4, *) {
-            presentationCornerRadius(radius)
-        } else {
-            self
-        }
-    }
     @ViewBuilder func compatibleListSectionSpacing(_ spacing: CGFloat) -> some View {
         if #available(iOS 17, *) { listSectionSpacing(spacing) }
         else { self }
     }
     @ViewBuilder func compatibleVerticalContentMargin(_ edge: Edge.Set, _ length: CGFloat) -> some View {
         if #available(iOS 17, *) { contentMargins(edge, length, for: .scrollContent) }
-        else if edge == .bottom {
-            safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: length).allowsHitTesting(false) }
-        } else { self }
+        else { self }
     }
     @ViewBuilder func compatibleScrollTargetLayout() -> some View {
         if #available(iOS 17, *) { scrollTargetLayout() }
@@ -1529,12 +2542,7 @@ extension View {
         if #available(iOS 17.0, *) {
             navigationDestination(item: item, destination: destination)
         } else {
-            compatNavigationDestination(isPresented: Binding(
-                get: { item.wrappedValue != nil },
-                set: { if !$0 { item.wrappedValue = nil } }
-            )) {
-                if let value = item.wrappedValue { destination(value) }
-            }
+            modifier(LegacyItemNavigationDestinationModifier(item: item, destination: destination))
         }
     }
 
@@ -1568,32 +2576,103 @@ extension View {
         else { self }
     }
 
+    /// Centers inset-grouped lists & forms to a comfortable reading column on 11"/13" iPad
+    /// and unfolded iPhone Duo while strictly adding onto existing safe areas (so an open
+    /// iPadOS `.sidebarAdaptable` sidebar never gets overridden or clips leading card corners).
+    @ViewBuilder func compatibleReadableScrollMargins(_ margin: CGFloat) -> some View {
+        if #available(iOS 17, *), margin > 0 {
+            safeAreaPadding(.horizontal, margin)
+        } else {
+            self
+        }
+    }
+
+    /// Uses Apple's compact `.form` sheet sizing on iPadOS 18+ so utility/input sheets
+    /// never bloat into oversized page sheets on 13" canvases.
+    @ViewBuilder func compatibleFormSheetSizing() -> some View {
+        if #available(iOS 18.0, *) {
+            presentationSizing(.form)
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder func legacyHorizontalPadding(_ margin: CGFloat) -> some View {
         if #available(iOS 17, *) { self }
         else { padding(.horizontal, margin) }
     }
 }
 
+/// Keeps the last presented item rendered during iOS 16's back-pop animation
+/// so popping a destination pushed via `compatibleNavigationDestination(item:)`
+/// never flashes blank mid-transition.
+private struct LegacyItemNavigationDestinationModifier<Item: Hashable, Destination: View>: ViewModifier {
+    @Binding var item: Item?
+    let destination: (Item) -> Destination
+    @State private var lastItem: Item?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: item) { newValue in
+                if let newValue { lastItem = newValue }
+            }
+            .compatNavigationDestination(isPresented: Binding(
+                get: { item != nil },
+                set: { if !$0 { item = nil } }
+            )) {
+                if let active = item ?? lastItem {
+                    destination(active)
+                        .onDisappear {
+                            if item == nil { lastItem = nil }
+                        }
+                }
+            }
+    }
+}
+
 /// Places views left to right and wraps to a new line when one doesn't fit,
-/// like tags (recent searches). iOS 16+ only; the one call site falls back to
-/// a horizontal scroller on iOS 15.
+/// like tags (recent searches). Caches subview measurements per layout width so
+/// `sizeThatFits` and `placeSubviews` measure each chip once instead of 3×.
 @available(iOS 16.0, *)
 struct ChipFlow: Layout {
     var spacing: CGFloat = 8
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct CacheData {
+        var width: CGFloat = -1
+        var sizes: [CGSize] = []
+        var rows: [Row] = []
+    }
+
+    struct Row {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    func makeCache(subviews: Subviews) -> CacheData { CacheData() }
+
+    func updateCache(_ cache: inout CacheData, subviews: Subviews) {
+        cache.width = -1
+        cache.sizes.removeAll(keepingCapacity: true)
+        cache.rows.removeAll(keepingCapacity: true)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) -> CGSize {
         let width = proposal.width ?? .infinity
-        let rows = arrange(subviews, width: width)
+        let rows = resolve(subviews, width: width, cache: &cache)
         let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
         return CGSize(width: proposal.width ?? rows.map(\.width).max() ?? 0, height: height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) {
+        let rows = resolve(subviews, width: bounds.width, cache: &cache)
         var y = bounds.minY
-        for row in arrange(subviews, width: bounds.width) {
+        for row in rows {
             var x = bounds.minX
             for index in row.indices {
-                let size = subviews[index].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+                let size = index < cache.sizes.count
+                    ? cache.sizes[index]
+                    : subviews[index].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
                 subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: ProposedViewSize(size))
                 x += size.width + spacing
             }
@@ -1601,13 +2680,19 @@ struct ChipFlow: Layout {
         }
     }
 
-    private struct Row { var indices: [Int] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
-
-    private func arrange(_ subviews: Subviews, width: CGFloat) -> [Row] {
+    private func resolve(_ subviews: Subviews, width: CGFloat, cache: inout CacheData) -> [Row] {
+        if cache.sizes.count == subviews.count,
+           (width == .infinity && cache.width == .infinity) || abs(cache.width - width) < 0.5 {
+            return cache.rows
+        }
+        var sizes: [CGSize] = []
+        sizes.reserveCapacity(subviews.count)
         var rows: [Row] = []
         var current = Row()
+        let itemProposal = ProposedViewSize(width: width, height: nil)
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil))
+            let size = subviews[index].sizeThatFits(itemProposal)
+            sizes.append(size)
             let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
             if needed > width, !current.indices.isEmpty {
                 rows.append(current); current = Row()
@@ -1617,7 +2702,67 @@ struct ChipFlow: Layout {
             current.indices.append(index)
         }
         if !current.indices.isEmpty { rows.append(current) }
+        cache.width = width
+        cache.sizes = sizes
+        cache.rows = rows
         return rows
+    }
+}
+
+/// App Store-style product header layout: places a square icon on the leading edge,
+/// pins the title/subtitle block to the icon's top edge, and pins the primary action row
+/// flush with the icon's bottom edge (0pt delta for 1–2 line titles), while letting large
+/// Dynamic Type text grow vertically without clipping or overlapping.
+@available(iOS 16.0, *)
+struct DetailHeaderLayout: Layout {
+    var spacing: CGFloat = 16
+    var minVerticalGap: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let icon = subviews.first else { return .zero }
+        let iconSize = icon.sizeThatFits(.unspecified)
+        let availableWidth = proposal.width ?? (iconSize.width + spacing + 200)
+        let rightWidth = max(0, availableWidth - iconSize.width - spacing)
+        let rightProposal = ProposedViewSize(width: rightWidth, height: nil)
+        let topSize = subviews.count > 1 ? subviews[1].sizeThatFits(rightProposal) : .zero
+        let bottomSize = subviews.count > 2 ? subviews[2].sizeThatFits(rightProposal) : .zero
+        let rightMinHeight = bottomSize.height > 0
+            ? topSize.height + minVerticalGap + bottomSize.height
+            : topSize.height
+        let height = max(iconSize.height, rightMinHeight)
+        return CGSize(
+            width: proposal.width ?? (iconSize.width + spacing + max(topSize.width, bottomSize.width)),
+            height: height
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let icon = subviews.first else { return }
+        let iconSize = icon.sizeThatFits(.unspecified)
+        icon.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(iconSize)
+        )
+        let rightX = bounds.minX + iconSize.width + spacing
+        let rightWidth = max(0, bounds.width - iconSize.width - spacing)
+        let rightProposal = ProposedViewSize(width: rightWidth, height: nil)
+        if subviews.count > 1 {
+            let topSize = subviews[1].sizeThatFits(rightProposal)
+            subviews[1].place(
+                at: CGPoint(x: rightX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: rightWidth, height: topSize.height)
+            )
+        }
+        if subviews.count > 2 {
+            let bottomSize = subviews[2].sizeThatFits(rightProposal)
+            subviews[2].place(
+                at: CGPoint(x: rightX, y: bounds.maxY),
+                anchor: .bottomLeading,
+                proposal: ProposedViewSize(width: rightWidth, height: bottomSize.height)
+            )
+        }
     }
 }
 
@@ -1644,9 +2789,9 @@ struct MenuChip: UIViewRepresentable {
             }
             .padding(.horizontal, 14).frame(minHeight: 38)
             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-            .opacity(pressed ? 0.72 : 1)
-            .scaleEffect(pressed && !reduceMotion ? 0.94 : 1)
-            .animation(reduceMotion ? nil : .compatibleSnappy(duration: 0.14), value: pressed)
+            .opacity(pressed ? 0.80 : 1)
+            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .animation(UX.Motion.interactive(reduceMotion), value: pressed)
         }
     }
 
@@ -1666,6 +2811,7 @@ struct MenuChip: UIViewRepresentable {
         host.view.frame = view.bounds
         view.addSubview(host.view)
         view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
+        view.addInteraction(UIPointerInteraction(delegate: context.coordinator))
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped)))
         view.isAccessibilityElement = true
         view.accessibilityTraits = .button
@@ -1674,9 +2820,25 @@ struct MenuChip: UIViewRepresentable {
     }
 
     func updateUIView(_ view: TactileContainerView, context: Context) {
-        context.coordinator.chip = self
-        context.coordinator.host?.rootView = Label(title: title, symbol: symbol, pressed: context.coordinator.pressed)
-        update(view, context: context)
+        let coordinator = context.coordinator
+        let contentChanged = coordinator.lastTitle != title
+            || coordinator.lastSymbol != symbol
+            || coordinator.lastPressed != coordinator.pressed
+        let a11yChanged = coordinator.lastTitle != title
+            || coordinator.lastIdentifier != identifier
+            || coordinator.lastDeleteTitle != deleteTitle
+        coordinator.chip = self
+        if contentChanged {
+            coordinator.lastTitle = title
+            coordinator.lastSymbol = symbol
+            coordinator.lastPressed = coordinator.pressed
+            coordinator.host?.rootView = Label(title: title, symbol: symbol, pressed: coordinator.pressed)
+        }
+        if a11yChanged {
+            coordinator.lastIdentifier = identifier
+            coordinator.lastDeleteTitle = deleteTitle
+            update(view, context: context)
+        }
     }
 
     private func update(_ view: UIView, context: Context) {
@@ -1694,15 +2856,30 @@ struct MenuChip: UIViewRepresentable {
                                                           height: .greatestFiniteMagnitude))
     }
 
-    final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+    final class Coordinator: NSObject, UIContextMenuInteractionDelegate, UIPointerInteractionDelegate {
         var chip: MenuChip
         var host: UIHostingController<Label>?
         var pressed = false
+        var lastTitle: String?
+        var lastSymbol: String?
+        var lastIdentifier: String?
+        var lastDeleteTitle: String?
+        var lastPressed: Bool?
         init(_ chip: MenuChip) { self.chip = chip }
+
+        func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+            guard let view = interaction.view else { return nil }
+            let preview = UITargetedPreview(view: view)
+            let shape = UIPointerShape.path(UIBezierPath(roundedRect: view.bounds, cornerRadius: view.bounds.height / 2))
+            return UIPointerStyle(effect: .highlight(preview), shape: shape)
+        }
 
         func setPressed(_ down: Bool) {
             guard pressed != down else { return }
             pressed = down
+            lastPressed = down
+            lastTitle = chip.title
+            lastSymbol = chip.symbol
             host?.rootView = Label(title: chip.title, symbol: chip.symbol, pressed: down)
         }
 
@@ -1755,32 +2932,401 @@ struct MenuChip: UIViewRepresentable {
     }
 }
 
-/// `MenuChip` sizes itself through `UIViewRepresentable.sizeThatFits`, which is
-/// iOS 16-only; without it the representable measures as zero on iOS 15 and the
-/// recent-search chips disappear. Use a plain SwiftUI capsule there.
-struct CompatMenuChip: View {
-    let title: String
-    let symbol: String
-    let identifier: String
-    let deleteTitle: String
-    let onTap: () -> Void
-    let onDelete: () -> Void
+/// Transient copy confirmation icon that smoothly transitions to a green checkmark
+/// for ~1.4 seconds after a copy action, with iOS 17+ symbol-replace isolation and
+/// an iOS 16 scale/opacity fallback.
+struct CopyFeedbackIcon: View {
+    let copied: Bool
+    var symbol: String = "doc.on.doc"
+    var font: Font = .caption
+    var idleColor: Color = .secondary
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if #available(iOS 16.0, *) {
-            MenuChip(title: title, symbol: symbol, identifier: identifier,
-                     deleteTitle: deleteTitle, onTap: onTap, onDelete: onDelete)
-        } else {
-            Button(action: onTap) {
-                MenuChip.Label(title: title, symbol: symbol)
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
-                Button(role: .destructive, action: onDelete) {
-                    Label(deleteTitle, systemImage: "trash")
+        Group {
+            if #available(iOS 17.0, *) {
+                CopyFeedbackSymbolView(copied: copied, symbol: symbol, font: font, idleColor: idleColor)
+            } else {
+                ZStack {
+                    if copied {
+                        Image(systemName: "checkmark")
+                            .font(font.weight(.semibold))
+                            .foregroundStyle(UX.Semantic.positiveText)
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
+                    } else {
+                        Image(systemName: symbol)
+                            .font(font)
+                            .foregroundStyle(idleColor)
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
+                    }
                 }
             }
-            .accessibilityIdentifier(identifier)
         }
+        .animation(UX.Motion.interactive(reduceMotion), value: copied)
+        .accessibilityHidden(true)
+    }
+}
+
+@available(iOS 17.0, *)
+private struct CopyFeedbackSymbolView: View {
+    let copied: Bool
+    let symbol: String
+    let font: Font
+    let idleColor: Color
+
+    var body: some View {
+        Image(systemName: copied ? "checkmark" : symbol)
+            .font(copied ? font.weight(.semibold) : font)
+            .foregroundStyle(copied ? UX.Semantic.positiveText : idleColor)
+            .contentTransition(.symbolEffect(.replace))
+    }
+}
+
+/// Tactile micro-bounce for high-frequency toggle symbols (favorite star, update bell,
+/// filter active icon, sort/edit toggle). Weak-links iOS 17+ `.symbolEffect(.bounce, value:)`
+/// behind `@available` and falls back to a crisp scale pulse on iOS 16.
+extension View {
+    @ViewBuilder
+    func compatibleSymbolBounce<Value: Equatable>(value: Value) -> some View {
+        if #available(iOS 17.0, *) {
+            modifier(SymbolBounce17Modifier(value: value))
+        } else {
+            modifier(SymbolBounce16Modifier(value: value))
+        }
+    }
+}
+
+@available(iOS 17.0, *)
+private struct SymbolBounce17Modifier<Value: Equatable>: ViewModifier {
+    let value: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content
+        } else {
+            content.symbolEffect(.bounce, value: value)
+        }
+    }
+}
+
+private struct SymbolBounce16Modifier<Value: Equatable>: ViewModifier {
+    let value: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(pulsing && !reduceMotion ? 1.15 : 1)
+            .animation(UX.Motion.interactive(reduceMotion), value: pulsing)
+            .compatibleOnChange(of: value) { _ in
+                guard !reduceMotion else { return }
+                pulsing = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    pulsing = false
+                }
+            }
+    }
+}
+
+/// Persistent, dismissible progressive micro-hints across the app.
+/// Each hint can be manually dismissed or automatically graduated once the user
+/// completes the corresponding gesture/action at least once.
+enum MicroHintID: String, CaseIterable, Identifiable {
+    case searchChipDelete
+    case searchAvatarQuickSwitch
+    case searchPlatformPicker
+    case downloadsSwipeAndMenu
+    case accountsRowGestures
+    case tfAvatarQuickSwitch
+    case tfRowSwipeStopTesting
+    case regionsDragReorder
+    case sinfModelSwipe
+    case installPairingRequired
+    case installBuiltInLoopback
+    case packageNativeInstall
+    case appDetailVersionHistory
+    case tfInviteMonitor
+    case packagesSegmentIntro
+    case sinfEmptyIntro
+
+    var id: String { rawValue }
+    var storageKey: String { "microhint.dismissed.\(rawValue)" }
+}
+
+@MainActor
+final class MicroHintStore: ObservableObject {
+    static let shared = MicroHintStore()
+    static let liveContainerDismissedKey = "liveContainerTipDismissed"
+    private static let cascadeCooldown: TimeInterval = 8.0
+
+    @Published private var dismissed: Set<MicroHintID>
+    @Published var activePresentedID: MicroHintID?
+    @Published private(set) var resetGeneration: Int = 0
+    private var lastDismissedAt: Date?
+
+    private init() {
+        let defaults = LocalResources.defaults
+        var loaded = Set<MicroHintID>()
+        for hint in MicroHintID.allCases where defaults.bool(forKey: hint.storageKey) {
+            loaded.insert(hint)
+        }
+        dismissed = loaded
+    }
+
+    var isModalBlockingHints: Bool {
+        let chrome = AppContainer.shared.chrome
+        return chrome.showingWelcome
+            || chrome.loginPrompt != nil
+            || chrome.errorMessage != nil
+            || AppLock.shared.locked
+    }
+
+    func isVisible(_ id: MicroHintID) -> Bool {
+        !dismissed.contains(id)
+    }
+
+    func requestPresent(_ id: MicroHintID) -> Bool {
+        guard isVisible(id), !isModalBlockingHints else { return false }
+        guard activePresentedID == nil || activePresentedID == id else { return false }
+        if activePresentedID == nil,
+           let last = lastDismissedAt,
+           Date().timeIntervalSince(last) < Self.cascadeCooldown {
+            return false
+        }
+        activePresentedID = id
+        return true
+    }
+
+    func relinquish(_ id: MicroHintID) {
+        if activePresentedID == id {
+            activePresentedID = nil
+        }
+    }
+
+    func dismiss(_ id: MicroHintID) {
+        let wasActive = (activePresentedID == id)
+        if wasActive {
+            activePresentedID = nil
+            lastDismissedAt = Date()
+        }
+        guard dismissed.insert(id).inserted else { return }
+        LocalResources.defaults.set(true, forKey: id.storageKey)
+    }
+
+    func complete(_ id: MicroHintID) {
+        dismiss(id)
+    }
+
+    func resetAll() {
+        let defaults = LocalResources.defaults
+        for hint in MicroHintID.allCases {
+            defaults.removeObject(forKey: hint.storageKey)
+        }
+        defaults.set(false, forKey: Self.liveContainerDismissedKey)
+        activePresentedID = nil
+        lastDismissedAt = nil
+        dismissed.removeAll()
+        resetGeneration &+= 1
+    }
+}
+
+/// Apple TipKit-style anchored popover micro-hint.
+/// On iOS 16.4+, presents a native compact popover with an arrow pointing to the anchored control
+/// (automatic Liquid Glass styling on iOS 26/27, zero layout shift, dismisses on outside tap or `×`).
+/// On iOS 16.0–16.3, passes content through untouched to avoid distorting toolbars and chips.
+extension View {
+    @ViewBuilder
+    func microHintPopover(
+        id: MicroHintID,
+        message: LocalizedStringKey,
+        symbol: String = "lightbulb",
+        arrowEdge: Edge = .top,
+        inToolbar: Bool = false,
+        when condition: Bool = true
+    ) -> some View {
+        if #available(iOS 16.4, *) {
+            modifier(MicroHintPopover164Modifier(
+                id: id,
+                message: message,
+                symbol: symbol,
+                arrowEdge: arrowEdge,
+                inToolbar: inToolbar,
+                condition: condition
+            ))
+        } else {
+            modifier(MicroHintFallback160Modifier(
+                id: id,
+                message: message,
+                symbol: symbol,
+                condition: condition
+            ))
+        }
+    }
+}
+
+@available(iOS 16.4, *)
+private struct MicroHintPopover164Modifier: ViewModifier {
+    let id: MicroHintID
+    let message: LocalizedStringKey
+    let symbol: String
+    let arrowEdge: Edge
+    let inToolbar: Bool
+    let condition: Bool
+
+    @ObservedObject private var hints = MicroHintStore.shared
+    @State private var isOnScreen = false
+    @State private var isInViewport = false
+
+    private var isPresentedBinding: Binding<Bool> {
+        Binding(
+            get: {
+                isOnScreen
+                    && isInViewport
+                    && condition
+                    && hints.activePresentedID == id
+                    && hints.isVisible(id)
+                    && !hints.isModalBlockingHints
+            },
+            set: { next in
+                if !next && hints.activePresentedID == id {
+                    if isOnScreen && isInViewport {
+                        hints.dismiss(id)
+                    } else {
+                        hints.relinquish(id)
+                    }
+                }
+            }
+        )
+    }
+
+    private var triggerKey: String {
+        "\(isOnScreen)-\(isInViewport)-\(condition)-\(hints.isVisible(id))-\(hints.resetGeneration)"
+    }
+
+    private static func activeViewportMetrics() -> (bounds: CGRect, safeTop: CGFloat, safeBottom: CGFloat) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        if let window = activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first {
+            return (window.bounds, window.safeAreaInsets.top, window.safeAreaInsets.bottom)
+        }
+        return (CGRect(x: 0, y: 0, width: 390, height: 844), 47, 34)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                if hints.isVisible(id) {
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .onAppear { isOnScreen = true }
+                        .onDisappear {
+                            isOnScreen = false
+                            isInViewport = false
+                            hints.relinquish(id)
+                        }
+                        .compatibleOnGeometryChange(for: Bool.self) { proxy in
+                            let frame = proxy.frame(in: .global)
+                            let metrics = Self.activeViewportMetrics()
+                            let viewport = metrics.bounds
+                            let topClearance: CGFloat = inToolbar
+                                ? max(metrics.safeTop - 8, 8)
+                                : (metrics.safeTop + (viewport.height < 460 ? 28 : 42))
+                            let bottomClearance: CGFloat = metrics.safeBottom + (viewport.height < 460 ? 28 : 54)
+                            return frame.width > 1
+                                && frame.height > 1
+                                && frame.maxY > viewport.minY + topClearance
+                                && frame.minY < viewport.maxY - bottomClearance
+                                && frame.maxX > viewport.minX
+                                && frame.minX < viewport.maxX
+                        } action: { visible in
+                            isInViewport = visible
+                            if !visible && hints.activePresentedID == id {
+                                hints.relinquish(id)
+                            }
+                        }
+                        .task(id: triggerKey) {
+                            guard isOnScreen, isInViewport, condition, hints.isVisible(id) else {
+                                if !condition || !isOnScreen || !isInViewport {
+                                    hints.relinquish(id)
+                                }
+                                return
+                            }
+                            // Wait for push/tab/scroll transition to settle before presenting the popover.
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            guard !Task.isCancelled, isOnScreen, isInViewport, condition, hints.isVisible(id) else { return }
+                            _ = hints.requestPresent(id)
+                        }
+                        .popover(
+                            isPresented: isPresentedBinding,
+                            attachmentAnchor: .rect(.bounds),
+                            arrowEdge: arrowEdge
+                        ) {
+                            MicroHintPopoverBubble(id: id, message: message, symbol: symbol) {
+                                UX.tapSoft()
+                                hints.dismiss(id)
+                            }
+                            .presentationCompactAdaptation(.popover)
+                        }
+                }
+            }
+    }
+}
+
+@available(iOS 16.4, *)
+private struct MicroHintPopoverBubble: View {
+    let id: MicroHintID
+    let message: LocalizedStringKey
+    let symbol: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: 18, height: 20, alignment: .center)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+            .accessibilityIdentifier("microhint.dismiss.\(id.rawValue)")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 12)
+        .frame(minWidth: 210, idealWidth: 248, maxWidth: 272, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("microhint.\(id.rawValue)")
+    }
+}
+
+/// iOS 16.0–16.3 fallback: intentionally passes content through untouched so toolbar
+/// items, filter chips, and segmented controls never distort before `.presentationCompactAdaptation`.
+private struct MicroHintFallback160Modifier: ViewModifier {
+    let id: MicroHintID
+    let message: LocalizedStringKey
+    let symbol: String
+    let condition: Bool
+
+    func body(content: Content) -> some View {
+        content
     }
 }

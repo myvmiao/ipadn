@@ -7,11 +7,15 @@ struct DecryptHistoryView: View {
     @EnvironmentObject private var manager: DownloadManager
     @EnvironmentObject private var store: ToolStore
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var filter = 0
+    @State private var isNarrowWidth = false
     @State private var selected = Set<UUID>()
     @State private var editing = false
     @State private var confirmingSelected = false
     @State private var confirmingClear = false
+    @State private var pendingRemoveRecord: DecryptRecord?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var filtered: [DecryptRecord] {
         switch filter {
@@ -36,15 +40,24 @@ struct DecryptHistoryView: View {
                 }.listRowBackground(Color.clear)
             } else {
                 Section {
-                    Picker("筛选记录", selection: $filter) {
-                        Text("全部").tag(0)
-                        Text("已完成").tag(1)
-                        Text("异常与取消").tag(2)
+                    if dynamicTypeSize.isAccessibilitySize || isNarrowWidth {
+                        Picker("筛选记录", selection: $filter) {
+                            Text("全部").tag(0)
+                            Text("已完成").tag(1)
+                            Text("异常与取消").tag(2)
+                        }
+                        .pickerStyle(.menu)
+                    } else {
+                        Picker("筛选记录", selection: $filter) {
+                            Text("全部").tag(0)
+                            Text("已完成").tag(1)
+                            Text("异常与取消").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
-                    .pickerStyle(.segmented)
                 }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
 
                 if filtered.isEmpty {
                     Section {
@@ -85,9 +98,8 @@ struct DecryptHistoryView: View {
                                 }
                                 .buttonStyle(RevealRowButtonStyle())
                                 .revealDelete(id: "history." + record.id.uuidString, enabled: !isActive, fills: true) {
-                                    records.remove(id: record.id)
-                                    ui.markFilesChanged()
                                     UX.feedback()
+                                    pendingRemoveRecord = record
                                 }
                             }
                         }
@@ -98,6 +110,9 @@ struct DecryptHistoryView: View {
             }
         }
         .toolPage()
+        .compatibleOnGeometryChange(for: Bool.self) { $0.size.width > 1 && $0.size.width < 360 } action: { narrow in
+            if isNarrowWidth != narrow { isNarrowWidth = narrow }
+        }
         .navigationTitle("处理记录")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -111,7 +126,7 @@ struct DecryptHistoryView: View {
         }
         .safeAreaInset(edge: .bottom) {
             if editing {
-                HStack(spacing: 14) {
+                BatchSelectionBar {
                     let ids = Set(removableIDs)
                     let all = !ids.isEmpty && ids.isSubset(of: selected)
                     Button(all ? "取消全选" : "全选") {
@@ -129,10 +144,6 @@ struct DecryptHistoryView: View {
                         .compatFontWeight(.semibold)
                         .disabled(selected.isEmpty)
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .background(.regularMaterial)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .actionConfirmation(
@@ -160,7 +171,25 @@ struct DecryptHistoryView: View {
             editing = false
             store.infoMessage = AppText.text("已清空处理记录")
         }
-        .compatibleOnChange(of: filter) { _ in selected.removeAll() }
+        .actionConfirmation(
+            isPresented: Binding(get: { pendingRemoveRecord != nil }, set: { if !$0 { pendingRemoveRecord = nil } }),
+            title: "移除这条处理记录？",
+            message: "只移除记录，所有 IPA 文件保留。",
+            confirmTitle: "移除记录"
+        ) {
+            if let target = pendingRemoveRecord {
+                records.remove(id: target.id)
+                ui.markFilesChanged()
+                store.infoMessage = AppText.text("已移除处理记录")
+            }
+            pendingRemoveRecord = nil
+        }
+        .compatibleOnChange(of: filter) { _ in
+            UX.feedback()
+            withAnimation(UX.Motion.interactive(reduceMotion)) {
+                selected.removeAll()
+            }
+        }
     }
 
     private func row(_ record: DecryptRecord) -> some View {

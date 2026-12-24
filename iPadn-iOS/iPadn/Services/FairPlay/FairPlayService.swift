@@ -1,5 +1,77 @@
 import Foundation
 import Combine
+import UIKit
+
+/// 4Hz-throttled FairPlay progress channel isolated from `FairPlayService` so
+/// progress ticks only re-render `DecryptLiveSummary` and `DecryptDetailView`.
+@MainActor
+final class FairPlayLiveProgress: ObservableObject {
+    @Published private(set) var fraction: Double = 0
+    @Published private(set) var detail = ""
+    private var lastPublishedAt: TimeInterval = 0
+
+    func update(fraction nextFraction: Double, detail nextDetail: String, force: Bool = false) {
+        let clamped = min(max(nextFraction, 0), 1)
+        let now = ProcessInfo.processInfo.systemUptime
+        let meaningful = abs(clamped - fraction) > 0.004 || nextDetail != detail
+        guard force || (meaningful && (clamped >= 1 || now - lastPublishedAt >= 0.25)) else { return }
+        lastPublishedAt = now
+        if fraction != clamped { fraction = clamped }
+        if detail != nextDetail { detail = nextDetail }
+    }
+
+    func reset() {
+        lastPublishedAt = 0
+        if fraction != 0 { fraction = 0 }
+        if !detail.isEmpty { detail = "" }
+    }
+}
+
+/// 200ms batched FairPlay log buffer isolated from `FairPlayService` so per-line
+/// C-core logs only invalidate `DecryptLogView`, never `PackagesView` or `DownloadsView`.
+@MainActor
+final class FairPlayLogBuffer: ObservableObject {
+    @Published private(set) var lines: [FairPlayLine] = []
+    private var pending: [FairPlayLine] = []
+    private var flushTask: Task<Void, Never>?
+
+    func enqueue(_ line: FairPlayLine) {
+        pending.append(line)
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor [weak self] in
+            try? await compatSleep(milliseconds: Double(200))
+            self?.flushNow()
+        }
+    }
+
+    func flushNow() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !pending.isEmpty else { return }
+        var next = lines
+        next.append(contentsOf: pending)
+        pending.removeAll(keepingCapacity: true)
+        if next.count > 400 { next.removeFirst(next.count - 400) }
+        lines = next
+    }
+
+    func replace(with snapshot: [FairPlayLine]) {
+        flushTask?.cancel()
+        flushTask = nil
+        pending.removeAll(keepingCapacity: true)
+        let trimmed = Array(snapshot.suffix(400))
+        if trimmed.count != lines.count || trimmed.last?.rendered != lines.last?.rendered {
+            lines = trimmed
+        }
+    }
+
+    func reset() {
+        flushTask?.cancel()
+        flushTask = nil
+        pending.removeAll(keepingCapacity: true)
+        if !lines.isEmpty { lines = [] }
+    }
+}
 
 /// Drives one "decrypt and export" run for the UI: phases, progress, log tail,
 /// cancellation and the verification report of the exported IPA.
@@ -10,11 +82,14 @@ final class FairPlayService: ObservableObject {
         case idle, running, finished, failed, cancelled
     }
 
+    let liveProgress = FairPlayLiveProgress()
+    let logBuffer = FairPlayLogBuffer()
+
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var step = ""
-    @Published private(set) var fraction: Double = 0
-    @Published private(set) var detail = ""
-    @Published private(set) var lines: [FairPlayLine] = []
+    var fraction: Double { liveProgress.fraction }
+    var detail: String { liveProgress.detail }
+    var lines: [FairPlayLine] { logBuffer.lines }
     @Published private(set) var resultURL: URL?
     @Published private(set) var verification: FairPlayVerification?
     @Published private(set) var errorText: String?
@@ -24,9 +99,21 @@ final class FairPlayService: ObservableObject {
     @Published private(set) var sourceName = ""
     @Published private(set) var elapsed: TimeInterval = 0
     @Published private(set) var counts: (decrypted: Int, plain: Int, failed: Int) = (0, 0, 0)
+    struct BatchItem: Identifiable, Sendable {
+        let id = UUID()
+        let source: URL
+        let displayName: String
+        let appName: String?
+        let jobID: UUID?
+    }
+
     /// Record of the current run, created up-front so the workbench can show it
     /// immediately even before the first progress callback arrives.
     @Published private(set) var activeRecordID: UUID?
+    @Published private(set) var batchTotalCount: Int = 0
+    @Published private(set) var batchCompletedCount: Int = 0
+    @Published private(set) var batchRemainingCount: Int = 0
+    private var batchQueue: [BatchItem] = []
 
     /// Decrypt right after a download finishes (one tap on the row is the
     /// default; this makes it automatic).
@@ -34,27 +121,100 @@ final class FairPlayService: ObservableObject {
         didSet { UserDefaults.standard.set(autoDecryptOnComplete, forKey: Self.autoKey) }
     }
 
+    /// Strip `META-INF`, `iTunesMetadata.plist` (which carries the buyer's Apple ID),
+    /// `_MASReceipt`, and (on clean decrypts) `SC_Info` when repacking decrypted IPAs.
+    @Published var stripStoreMetadata: Bool {
+        didSet { UserDefaults.standard.set(stripStoreMetadata, forKey: Self.stripMetadataKey) }
+    }
+
     private static let autoKey = "fairplay.autoDecrypt"
-    private static let logQueue = DispatchQueue(label: "iPadn.fairplay-log", qos: .utility)
+    private static let stripMetadataKey = "fairplay.stripStoreMetadata"
+    private nonisolated static let logQueue = DispatchQueue(label: "iPadn.fairplay-log", qos: .utility)
     private var cancelFlag = CancelFlag()
+    private var runID = UUID()
     private var task: Task<Void, Never>?
     /// Paths already handled automatically, so a re-render does not restart.
     private(set) var autoHandled: Set<String> = []
 
     init() {
         autoDecryptOnComplete = UserDefaults.standard.bool(forKey: Self.autoKey)
+        if UserDefaults.standard.object(forKey: Self.stripMetadataKey) == nil {
+            stripStoreMetadata = true
+        } else {
+            stripStoreMetadata = UserDefaults.standard.bool(forKey: Self.stripMetadataKey)
+        }
     }
 
     var isRunning: Bool { phase == .running }
 
     var canExport: Bool { resultURL != nil && phase != .running }
 
+    /// Enqueues multiple packages for sequential decryption. If idle, starts immediately.
+    func enqueueBatch(_ items: [BatchItem]) {
+        guard !items.isEmpty else { return }
+        if isRunning {
+            batchQueue.append(contentsOf: items)
+            if batchTotalCount == 0 {
+                batchTotalCount = 1 + batchQueue.count
+                batchCompletedCount = 0
+            } else {
+                batchTotalCount += items.count
+            }
+            batchRemainingCount = batchQueue.count
+            return
+        }
+        batchTotalCount = items.count
+        batchCompletedCount = 0
+        var remaining = items
+        let first = remaining.removeFirst()
+        batchQueue = remaining
+        batchRemainingCount = batchQueue.count
+        start(
+            source: first.source,
+            displayName: first.displayName,
+            appName: first.appName,
+            jobID: first.jobID,
+            origin: .manual,
+            preserveBatchState: true
+        )
+    }
+
+    private func advanceBatchIfNeeded(cancelled: Bool) {
+        if cancelled {
+            clearBatchState()
+            return
+        }
+        guard !batchQueue.isEmpty else {
+            clearBatchState()
+            return
+        }
+        batchCompletedCount += 1
+        let next = batchQueue.removeFirst()
+        batchRemainingCount = batchQueue.count
+        start(
+            source: next.source,
+            displayName: next.displayName,
+            appName: next.appName,
+            jobID: next.jobID,
+            origin: .manual,
+            preserveBatchState: true
+        )
+    }
+
+    private func clearBatchState() {
+        batchQueue.removeAll()
+        batchTotalCount = 0
+        batchCompletedCount = 0
+        batchRemainingCount = 0
+    }
+
     /// Starts a run; ignored while another one is in flight.
     func start(source: URL, displayName: String,
                appName: String? = nil, jobID: UUID? = nil,
-               origin: DecryptRecord.Origin = .manual) {
+               origin: DecryptRecord.Origin = .manual,
+               preserveBatchState: Bool = false) {
         guard !isRunning else { return }
-        reset()
+        reset(preserveBatchState: preserveBatchState)
         let logURL = FairPlayEnvironment.documentsDirectory.appendingPathComponent("fairplay-last.log")
         Self.logQueue.async {
             try? FileManager().removeItem(at: logURL)
@@ -62,16 +222,18 @@ final class FairPlayService: ObservableObject {
         phase = .running
         sourceName = displayName
         step = "准备中"
-        detail = source.path
+        liveProgress.update(fraction: 0, detail: source.path, force: true)
 
         // Record first: the workbench reads records, so it must exist before the
         // first progress tick, not after the run finishes.
         let bytes = (try? FileManager.default.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.intValue ?? 0
+        let shouldStripStoreMetadata = stripStoreMetadata
         let record = DecryptRecord(sourceJobID: jobID,
                                    sourceName: source.lastPathComponent,
                                    sourceBytes: bytes,
                                    appName: appName ?? displayName,
                                    isTestFlight: source.path.contains("/TestFlight/") ? true : nil,
+                                   strippedStoreMetadata: shouldStripStoreMetadata,
                                    state: .running,
                                    origin: origin)
         DecryptRecordStore.shared.upsert(record)
@@ -79,6 +241,8 @@ final class FairPlayService: ObservableObject {
 
         let flag = CancelFlag()
         cancelFlag = flag
+        let currentRunID = UUID()
+        runID = currentRunID
         let started = Date()
 
         final class LineBuffer: @unchecked Sendable {
@@ -92,22 +256,39 @@ final class FairPlayService: ObservableObject {
                 return collected
             }
         }
-        let logBuffer = LineBuffer()
+        let logBufferCollector = LineBuffer()
+
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "FairPlay decrypt") {
+            flag.cancel()
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
 
         task = Task { [weak self] in
+            defer {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
             let outcome: Result<FairPlayDecryptor.Outcome, Error> = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
                         let value = try FairPlayDecryptor.decrypt(
                             ipaURL: source,
                             allowBundleStaging: false,
+                            stripStoreMetadata: shouldStripStoreMetadata,
                             isCancelled: { flag.isCancelled },
                             report: { progress in
-                                Task { @MainActor [weak self] in self?.apply(progress) }
+                                Task { @MainActor [weak self] in self?.apply(progress, runID: currentRunID) }
                             },
                             log: { line in
-                                logBuffer.append(line)
-                                Task { @MainActor [weak self] in self?.append(line) }
+                                logBufferCollector.append(line)
+                                Self.writeRedactedLogLineAsync(line)
+                                Task { @MainActor [weak self] in self?.enqueueLogLine(line, runID: currentRunID) }
                             }
                         )
                         continuation.resume(returning: .success(value))
@@ -116,21 +297,18 @@ final class FairPlayService: ObservableObject {
                     }
                 }
             }
-            guard let self else { return }
+            guard let self, self.runID == currentRunID else { return }
             self.elapsed = Date().timeIntervalSince(started)
-            let recordedLines = logBuffer.snapshot()
-            if recordedLines.count > self.lines.count {
-                self.lines = Array(recordedLines.suffix(400))
-            }
+            let recordedLines = logBufferCollector.snapshot()
+            self.logBuffer.replace(with: recordedLines)
             let allLogTexts = recordedLines.map(\.text)
             switch outcome {
             case .success(let value):
                 self.resultURL = value.outputURL
                 self.verification = value.verification
                 self.counts = (value.decrypted, value.plain, value.failed)
-                self.fraction = 1
+                self.liveProgress.update(fraction: 1, detail: value.outputURL.lastPathComponent, force: true)
                 self.step = "完成"
-                self.detail = value.outputURL.lastPathComponent
                 let clean = value.verification?.isClean ?? false
                 let untouched = value.decrypted == 0 && value.failed == 0
                 self.phase = clean && !untouched ? .finished : (untouched ? .finished : .failed)
@@ -150,11 +328,12 @@ final class FairPlayService: ObservableObject {
                 self.append(FairPlayLine(kind: clean ? .ok : .warn,
                     text: "done: decrypted=\(value.decrypted) plain=\(value.plain) failed=\(value.failed) "
                         + "machO=\(value.machO) in \(String(format: "%.1f", value.elapsed))s"))
+                self.advanceBatchIfNeeded(cancelled: false)
             case .failure(let error):
                 if let fpError = error as? FairPlayDecryptor.Failure, case .alreadyPlain = fpError {
                     let mapped = DecryptFailureMapper.alreadyPlain(details: nil)
                     self.phase = .finished
-                    self.fraction = 1
+                    self.liveProgress.update(fraction: 1, detail: self.liveProgress.detail, force: true)
                     self.step = "完成"
                     self.failure = mapped
                     if let id = self.activeRecordID {
@@ -166,6 +345,7 @@ final class FairPlayService: ObservableObject {
                         }
                     }
                     self.append(FairPlayLine(kind: .ok, text: "done: package is already unencrypted (plain)"))
+                    self.advanceBatchIfNeeded(cancelled: false)
                     return
                 }
                 let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -183,25 +363,30 @@ final class FairPlayService: ObservableObject {
                 self.failure = mapped
                 self.failRecord(reason: mapped, cancelled: cancelled)
                 self.append(FairPlayLine(kind: .fail, text: message))
+                self.advanceBatchIfNeeded(cancelled: cancelled)
             }
         }
     }
 
     func cancel() {
+        clearBatchState()
         cancelFlag.cancel()
         step = "正在取消…"
     }
 
-    func reset() {
+    func reset(preserveBatchState: Bool = false) {
+        if !preserveBatchState {
+            clearBatchState()
+        }
         cancelFlag.cancel()
         task?.cancel()
         task = nil
         cancelFlag = CancelFlag()
+        runID = UUID()
         phase = .idle
         step = ""
-        fraction = 0
-        detail = ""
-        lines = []
+        liveProgress.reset()
+        logBuffer.reset()
         resultURL = nil
         verification = nil
         errorText = nil
@@ -253,25 +438,32 @@ final class FairPlayService: ObservableObject {
 
     // MARK: - updates
 
-    private func apply(_ progress: FairPlayProgress) {
-        guard isRunning else { return }
-        if progress.phase != step { step = progress.phase }
-        if abs(progress.fraction - fraction) > 0.004 || progress.detail != detail {
-            fraction = min(max(progress.fraction, 0), 1)
-            detail = progress.detail
-        }
+    private func apply(_ progress: FairPlayProgress, runID: UUID) {
+        guard self.runID == runID, isRunning else { return }
+        let phaseChanged = progress.phase != step
+        if phaseChanged { step = progress.phase }
+        liveProgress.update(fraction: progress.fraction, detail: progress.detail, force: phaseChanged)
     }
 
-    private func append(_ line: FairPlayLine) {
-        lines.append(line)
-        if lines.count > 400 { lines.removeFirst(lines.count - 400) }
-        // Mirror to a file so a run started by hand can be inspected afterwards
-        // without a debugger. Always sanitize and use throwing Swift FileHandle APIs
-        // so ENOSPC or file-protection locks never raise an uncatchable NSException.
-        let text = DiagnosticRedactor.sanitize(line.rendered) + "\n"
-        guard let data = text.data(using: .utf8) else { return }
+    private func enqueueLogLine(_ line: FairPlayLine, runID: UUID? = nil) {
+        if let runID, self.runID != runID { return }
+        logBuffer.enqueue(line)
+    }
+
+    private func append(_ line: FairPlayLine, runID: UUID? = nil) {
+        if let runID, self.runID != runID { return }
+        logBuffer.enqueue(line)
+        logBuffer.flushNow()
+        Self.writeRedactedLogLineAsync(line)
+    }
+
+    nonisolated private static func writeRedactedLogLineAsync(_ line: FairPlayLine) {
+        // Run regex redaction and disk append off @MainActor on the serial utility log queue.
+        let rendered = line.rendered
         let url = FairPlayEnvironment.documentsDirectory.appendingPathComponent("fairplay-last.log")
         Self.logQueue.async {
+            let text = DiagnosticRedactor.sanitize(rendered) + "\n"
+            guard let data = text.data(using: .utf8) else { return }
             if let handle = try? FileHandle(forWritingTo: url) {
                 defer { try? handle.close() }
                 if (try? handle.seekToEnd()) != nil {

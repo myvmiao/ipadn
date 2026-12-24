@@ -100,6 +100,14 @@ public enum TFDownload {
         try? data.write(to: directory.appendingPathComponent("product.json"), options: .atomic)
     }
 
+    private final class MetadataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data: Data
+        init(_ data: Data) { self.data = data }
+        func update(_ newData: Data) { lock.lock(); data = newData; lock.unlock() }
+        func current() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+    }
+
     public static func run(bundle: String, context: Data, hardware20: Data,
                            identity: [String: String] = [:], metadata: Data? = nil,
                            expect: (members: Int, encrypted: Int)? = nil,
@@ -112,15 +120,17 @@ public enum TFDownload {
                            onForegroundFallback: (@Sendable () -> Void)? = nil,
                            refresh: (@Sendable () async -> Data?)? = nil,
                            log: @escaping @Sendable (String) -> Void) async throws -> Report {
+        try TFInvariants.check()
+        TFBackgroundSessionHub.shared.beginPostProcessing()
+        defer { TFBackgroundSessionHub.shared.endPostProcessing() }
         let root = try buildDirectory(bundle: bundle, buildID: buildID)
-        let work = root.appendingPathComponent(".work", isDirectory: true)
-        try? FileManager.default.removeItem(at: work)
+        let work = root.appendingPathComponent(".work-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
 
         // 1) install metadata: supplied by the caller when the build was selected
         // explicitly (the only reliable way to pair appId with buildId).
-        let metadataData: Data
+        var metadataData: Data
         if let metadata {
             metadataData = metadata
             log("install: using supplied metadata " + String(metadata.count) + " B")
@@ -155,6 +165,15 @@ public enum TFDownload {
             + (dpInfo.map { String($0.count) + " B" } ?? "null")
             + " size=" + (declaredSize.map(String.init) ?? "-"))
 
+        if let declaredSize, declaredSize > 0 {
+            let needed = Int64(declaredSize) * 2 + (64 << 20)
+            let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+            let free = values?.volumeAvailableCapacityForImportantUsage ?? values?.volumeAvailableCapacity.map(Int64.init)
+            if let free, free > 0, free < needed {
+                throw TFError.malformed("存储空间不足")
+            }
+        }
+
         // 2) CDN download: fresh, then resume, then one full retry. A rotated URL means the
         //    accessKey expired, which only a fresh download can survive.
         if handle.isPaused {
@@ -163,6 +182,7 @@ public enum TFDownload {
             stage?("downloading")
         }
         let transportURL = work.appendingPathComponent(bundle + "-transport.bin")
+        let latestMetadata = MetadataBox(metadataData)
         let currentURL = url
         let transfer = try await TFTransfer.download(url: currentURL, to: transportURL,
                                                      handle: handle, progress: progress,
@@ -175,8 +195,24 @@ public enum TFDownload {
             var info: Data?
             var size: Int?
             walkMetadata(renewed, url: &next, dpInfo: &info, size: &size, log: nil)
+            if next != nil {
+                latestMetadata.update(renewed)
+            }
             return next.flatMap(URL.init(string:))
         }, log: log)
+        let updatedMetadata = latestMetadata.current()
+        if updatedMetadata != metadataData {
+            metadataData = updatedMetadata
+            var refreshedURL: String?
+            var refreshedDPInfo: Data?
+            var refreshedSize: Int?
+            walkMetadata(metadataData, url: &refreshedURL, dpInfo: &refreshedDPInfo, size: &refreshedSize, log: log)
+            dpInfo = refreshedDPInfo
+            declaredSize = refreshedSize
+            if let sanitized = sanitizedDisplayMetadata(from: metadataData) {
+                try? sanitized.write(to: root.appendingPathComponent("metadata.json"), options: .atomic)
+            }
+        }
         let transportBytes = transfer.bytes
         _ = currentURL
 
@@ -204,9 +240,12 @@ public enum TFDownload {
             log("transport: applezip " + String(appleZipBytes) + " B, head "
                 + first.map { String(format: "%02X", $0) }.joined() + (isZip ? " (PK ok)" : " (PK MISSING)"))
             guard isZip else { throw TFError.malformed("applezip 首块不是 PK\\x03\\x04") }
+            // Transport file is no longer needed once unwrapped; free disk immediately (~4x -> ~2x peak).
+            try? FileManager.default.removeItem(at: transportURL)
             let normalized = work.appendingPathComponent(bundle + "-base.ipa")
             let info = try StoreSupport.normalizeIPA(source: appleZip, destination: normalized,
                                                      expectedBundle: bundle)
+            try? FileManager.default.removeItem(at: appleZip)
             base = normalized
             log("applezip: base IPA " + String(fileSize(base)) + " B, members "
                 + String(info.members) + ", encrypted " + String(info.encryptedImages)
@@ -222,7 +261,7 @@ public enum TFDownload {
             guard isZip else { throw TFError.malformed("无 dpInfo 且 CDN 文件不是 zip") }
             let copy = work.appendingPathComponent(bundle + "-base.ipa")
             try? FileManager.default.removeItem(at: copy)
-            try FileManager.default.copyItem(at: transportURL, to: copy)
+            try FileManager.default.moveItem(at: transportURL, to: copy)
             appleZipBytes = 0
             base = copy
             baseMembers = TFSINF.memberCount(ipa: base)
@@ -394,7 +433,7 @@ public enum TFDownload {
     /// answers `500 {"data":null,"error":null}` with no explanation.
     static func options(headers: [String: String]) -> TestFlightOptions {
         var merged = headers
-        merged["User-Agent"] = TFConstants.storeUserAgent
+        merged["User-Agent"] = TFConstants.effectiveUserAgent
         merged["X-Apple-TestFlight-iOS"] = "0"
         merged["X-Apple-Rosetta-Available"] = "0"
         merged["X-Apple-Device-Model"] = TFConstants.macModel

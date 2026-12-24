@@ -8,14 +8,32 @@ enum PackageImportService {
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
         let stage = LocalResources.stagingURL(id)
+        func validateRegularFile(_ target: URL) throws {
+            let values = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey])
+            guard values.isSymbolicLink != true, values.isDirectory != true, values.isRegularFile == true else {
+                throw ToolError.message(AppText.text("请选择 IPA 安装包"))
+            }
+        }
         do {
             var coordinationError: NSError?
             var copyError: Error?
             // Coordinate provider access so Files and iCloud can materialize their
             // local copy before we inspect it. The original file remains untouched.
             NSFileCoordinator().coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinationError) { readable in
-                do { try FileManager.default.copyItem(at: readable, to: stage) }
-                catch { copyError = error }
+                do {
+                    try validateRegularFile(readable)
+                    try FileManager.default.copyItem(at: readable, to: stage)
+                } catch { copyError = error }
+            }
+            if !FileManager.default.fileExists(atPath: stage.path) && copyError == nil {
+                do {
+                    try validateRegularFile(source)
+                    try FileManager.default.copyItem(at: source, to: stage)
+                    coordinationError = nil
+                    copyError = nil
+                } catch {
+                    if coordinationError == nil && copyError == nil { copyError = error }
+                }
             }
             if let coordinationError { throw coordinationError }
             if let copyError { throw copyError }

@@ -4,6 +4,7 @@ import UIKit
 /// The app's price in each chosen storefront, converted for comparison.
 struct RegionPriceView: View {
     @EnvironmentObject private var store: ToolStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let app: StoreApp
     @State private var prices: [RegionPrice] = []
     @State private var rates: ExchangeRates?
@@ -13,6 +14,8 @@ struct RegionPriceView: View {
     @State private var inApps: [String: [InAppPrice]] = [:]
     @State private var inAppsLoading = false
     @State private var inAppNames: [String: String] = [:]
+    @State private var probingRegions = false
+    @State private var probedAvailableRegions: [(country: String, app: StoreApp)]?
     /// Bumped to reload: on opening, after the region list was edited, on pull to refresh.
     @State private var reload = 0
     /// The latest load; an older one that finishes late changes nothing.
@@ -24,19 +27,47 @@ struct RegionPriceView: View {
     private func cheapest(in sorted: [RegionPrice]) -> String? {
         sorted.first { item in item.price.map { $0 > 0 && rates?.convert($0, from: item.currency) != nil } == true }?.country
     }
+    /// Reference price in `base` currency for computing savings percentage badges:
+    /// prefers the user's current storefront/watch country, else the highest listed paid region.
+    private func referenceConvertedPrice(in sorted: [RegionPrice]) -> Double? {
+        guard let rates else { return nil }
+        let preferredCountries = [store.settings.store.country.uppercased(), store.watchCountry.uppercased()]
+        for code in preferredCountries {
+            if let match = sorted.first(where: { $0.country.uppercased() == code }),
+               let price = match.price, price > 0,
+               let converted = rates.convert(price, from: match.currency), converted > 0 {
+                return converted
+            }
+        }
+        return sorted.compactMap { item -> Double? in
+            guard let price = item.price, price > 0 else { return nil }
+            return rates.convert(price, from: item.currency)
+        }.max()
+    }
 
     var body: some View {
         let sorted = PriceComparison.sorted(prices, rates: rates)
         let cheapest = cheapest(in: sorted)
+        let referencePrice = referenceConvertedPrice(in: sorted)
+        let hasUnlistedRegion = !loading && prices.contains { $0.listing == nil }
         return List {
             Section {
                 if prices.isEmpty && loading {
                     ForEach(0..<min(4, max(1, store.settings.priceRegions.count)), id: \.self) { _ in RegionPriceSkeleton() }
+                        .transition(.opacity)
                 } else if prices.isEmpty {
-                    Text("暂时无法读取价格，请下拉重试。").foregroundStyle(.secondary)
+                    InlineIssue(message: AppText.text("暂时无法读取价格，请稍后重试。")) {
+                        UX.tapLight()
+                        reload += 1
+                    }
                 }
                 ForEach(sorted) { item in
-                    RegionPriceRow(item: item, rates: rates, cheapest: item.country == cheapest)
+                    RegionPriceRow(
+                        item: item,
+                        rates: rates,
+                        cheapest: item.country == cheapest,
+                        referenceConvertedPrice: referencePrice
+                    )
                 }
             } header: {
                 HStack {
@@ -45,8 +76,13 @@ struct RegionPriceView: View {
                     if showSpinner { ProgressView().controlSize(.small) }
                 }
             } footer: { Text(footnote) }
+            if hasUnlistedRegion {
+                availableRegionsProbeSection
+            }
             inAppSection
         }
+        .compatibleOnChange(of: store.settings.baseCurrency) { _ in UX.feedback() }
+        .toolPage()
         .navigationTitle("多地区价格")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -55,16 +91,16 @@ struct RegionPriceView: View {
                     Picker("换算货币", selection: $store.settings.baseCurrency) {
                         ForEach(Self.currencies, id: \.self) { Text(currencyName($0)).tag($0) }
                     }
-                    Button("选择对比地区", systemImage: "globe") { editingRegions = true }
+                    Button("选择对比地区", systemImage: "globe") { UX.feedback(); editingRegions = true }
                 } label: {
-                    Image(systemName: "slider.horizontal.3").frame(minWidth: 44, minHeight: 44)
+                    Image(systemName: "slider.horizontal.3")
                 }
                 .accessibilityLabel("比价设置")
             }
         }
-        // Reloads once the region list is closed, not on every tap in it.
+        // Reloads only when the set of regions changes; pure reordering applies instantly.
         .sheet(isPresented: $editingRegions, onDismiss: {
-            if store.settings.priceRegions != loadedRegions { reload += 1 }
+            if Set(store.settings.priceRegions) != Set(loadedRegions) { reload += 1 }
         }) {
             CompatStack { RegionSelectionView(selection: $store.settings.priceRegions) }
         }
@@ -88,6 +124,69 @@ struct RegionPriceView: View {
         return InAppPriceService.groups(regions, rates: rates)
     }
 
+    @ViewBuilder private var availableRegionsProbeSection: some View {
+        Section {
+            if probingRegions {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在探测全球主要地区上架情况…").foregroundStyle(.secondary)
+                }
+            } else if let found = probedAvailableRegions {
+                if found.isEmpty {
+                    Text("未在其余主要商店地区找到此应用。").foregroundStyle(.secondary)
+                } else {
+                    ForEach(found, id: \.country) { entry in
+                        HStack(spacing: 12) {
+                            Text(StoreRegions.flag(entry.country)).font(.title3).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(StoreRegions.name(entry.country)).font(.body)
+                                Text(verbatim: entry.app.priceLabel)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button("加入对比") {
+                                UX.feedback()
+                                if !store.settings.priceRegions.contains(entry.country) {
+                                    store.settings.priceRegions.append(entry.country)
+                                    probedAvailableRegions?.removeAll { $0.country == entry.country }
+                                    reload += 1
+                                }
+                            }
+                            .buttonStyle(CapsuleButtonStyle())
+                        }
+                    }
+                }
+            } else {
+                Button {
+                    probeOtherRegions()
+                } label: {
+                    Label("探测其他地区上架情况", systemImage: "globe")
+                }
+                .accessibilityIdentifier("price.probe-regions")
+            }
+        } header: {
+            Text("全球上架探测")
+        } footer: {
+            Text("并发检查美、港、台、日、韩、英、新、土、印等主要商店地区，方便快速找到可下载或更优惠的地区。")
+        }
+    }
+
+    private func probeOtherRegions() {
+        guard !probingRegions else { return }
+        probingRegions = true
+        UX.tapLight()
+        let listedAlready = Set(prices.filter { $0.listing != nil }.map(\.country))
+        let appID = app.id
+        Task {
+            let discovered = await StoreService.probeAvailableRegions(appID: appID, excluding: listedAlready)
+            await MainActor.run {
+                probedAvailableRegions = discovered
+                probingRegions = false
+            }
+        }
+    }
+
     @ViewBuilder private var inAppSection: some View {
         let list = groups
         if !list.isEmpty || inAppsLoading || !prices.isEmpty {
@@ -95,17 +194,20 @@ struct RegionPriceView: View {
                 if list.isEmpty {
                     if inAppsLoading {
                         HStack(spacing: 10) { ProgressView(); Text("正在读取内购项目…").foregroundStyle(.secondary) }
+                    } else if inApps.isEmpty {
+                        InlineIssue(message: AppText.text("暂无法获取内购项目，请稍后重试。")) {
+                            UX.tapLight()
+                            reload += 1
+                        }
                     } else {
-                        Text(blocked.isEmpty || !inApps.isEmpty ? (inApps.isEmpty ? "暂时无法读取内购项目，请下拉重试。" : "App Store 没有列出这个应用的内购项目。")
-                             : "没有读到内购项目。")
+                        Text(blocked.isEmpty ? "App Store 没有列出这个应用的内购项目。" : "暂无法获取内购项目。")
                             .foregroundStyle(.secondary)
-
                     }
                 }
                 ForEach(list) { group in InAppGroupRow(group: group, rates: rates, name: inAppNames[group.name] ?? group.name) }
                 if !blocked.isEmpty && !inAppsLoading {
                     Label {
-                        Text("当前网络打开\(blocked.map { StoreRegions.name($0) }.joined(separator: AppText.text("、")))的 App Store 页面时会被转到中国区，所以读不到这些地区的内购价格。可以在代理工具中让 apps.apple.com 走代理，再下拉刷新。")
+                        Text("当前网络打开\(blocked.map { StoreRegions.name($0) }.joined(separator: AppText.text("、")))的 App Store 页面时会被跳转至中国区，因此无法获取这些地区的内购价格。可在代理工具中让 apps.apple.com 走代理后重试。")
                             .font(.subheadline).foregroundStyle(.secondary)
                     } icon: {
                         Image(systemName: "info.circle").foregroundStyle(.secondary)
@@ -118,10 +220,8 @@ struct RegionPriceView: View {
                     if inAppsLoading && !list.isEmpty { ProgressView().controlSize(.small) }
                 }
             } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !list.isEmpty {
-                        Text("App Store 每个地区最多列出 10 个热门内购项目。同名项目按价格分档，通常对应月度、年度等不同订阅。")
-                    }
+                if !list.isEmpty {
+                    Text("App Store 每个地区最多列出 10 个热门内购项目。同名项目按价格分档，通常对应月度、年度等不同订阅。")
                 }
             }
         }
@@ -172,6 +272,7 @@ struct RegionPriceRow: View {
     let item: RegionPrice
     let rates: ExchangeRates?
     var cheapest = false
+    var referenceConvertedPrice: Double? = nil
     var body: some View {
         HStack(spacing: 12) {
             Text(StoreRegions.flag(item.country)).font(.title2).accessibilityHidden(true)
@@ -179,8 +280,16 @@ struct RegionPriceRow: View {
                 HStack(spacing: 6) {
                     Text(StoreRegions.name(item.country)).font(.body)
                     if cheapest { TagBadge(text: "最低", tint: .green) }
+                    if let savingsLabel {
+                        Text(verbatim: savingsLabel)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(UX.Semantic.positiveText)
+                    }
                 }
-                Text(local).font(.subheadline).foregroundStyle(.secondary)
+                Text(local).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
             if let converted {
@@ -188,6 +297,16 @@ struct RegionPriceRow: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+    private var savingsLabel: String? {
+        guard let price = item.price, price > 0,
+              let rates,
+              let value = rates.convert(price, from: item.currency),
+              let reference = referenceConvertedPrice, reference > 0,
+              value < reference * 0.97 else { return nil }
+        let percent = Int(((reference - value) / reference * 100).rounded())
+        guard percent >= 3, percent < 100 else { return nil }
+        return "-\(percent)%"
     }
     private var local: String {
         guard item.listing != nil else { return AppText.text("未在该地区上架") }
@@ -208,19 +327,48 @@ struct InAppGroupRow: View {
     /// The purchase's name in the system language when known.
     var name: String
     var body: some View {
+        let highestConverted: Double? = {
+            guard let rates else { return nil }
+            return group.entries.compactMap { entry -> Double? in
+                guard let price = entry.item.price, price > 0 else { return nil }
+                return rates.convert(price, from: entry.currency)
+            }.max()
+        }()
         DisclosureGroup {
             ForEach(Array(group.entries.enumerated()), id: \.offset) { index, entry in
+                let entrySavings: String? = {
+                    guard let highestConverted, highestConverted > 0,
+                          let rates,
+                          let price = entry.item.price, price > 0,
+                          let val = rates.convert(price, from: entry.currency),
+                          val < highestConverted * 0.97 else { return nil }
+                    let pct = Int(((highestConverted - val) / highestConverted * 100).rounded())
+                    return (pct >= 3 && pct < 100) ? "-\(pct)%" : nil
+                }()
                 HStack(spacing: 12) {
                     Text(StoreRegions.flag(entry.country)).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(StoreRegions.name(entry.country))
                             if index == 0 && group.entries.count > 1 && converted(entry) != nil { TagBadge(text: "最低", tint: .green) }
+                            if let entrySavings {
+                                Text(verbatim: entrySavings)
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(UX.Semantic.positiveText)
+                            }
                         }
-                        Text(entry.item.text).font(.subheadline).foregroundStyle(.secondary)
+                        Text(entry.item.text).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
-                    if let converted = converted(entry) { Text(converted).font(.body.monospacedDigit()) }
+                    if let converted = converted(entry) {
+                        Text(converted)
+                            .font(.body.monospacedDigit().weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -229,7 +377,7 @@ struct InAppGroupRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).foregroundStyle(.primary).lineLimit(2)
                     Text(group.tiers > 1 ? "第 \(group.tier + 1) 档 · \(group.entries.count) 个地区" : "\(group.entries.count) 个地区")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 if let cheapest = group.entries.first {
@@ -253,8 +401,8 @@ private struct RegionPriceSkeleton: View {
         HStack(spacing: 12) {
             Circle().fill(Color(.tertiarySystemFill)).frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 6) {
-                RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(width: 90, height: 14)
-                RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(width: 60, height: 12)
+                RoundedRectangle(cornerRadius: UX.Radius.skeleton, style: .continuous).fill(Color(.tertiarySystemFill)).frame(width: 90, height: 14)
+                RoundedRectangle(cornerRadius: UX.Radius.skeleton, style: .continuous).fill(Color(.tertiarySystemFill)).frame(width: 60, height: 12)
             }
             Spacer()
         }
@@ -268,56 +416,135 @@ private struct RegionPriceSkeleton: View {
 struct RegionSelectionView: View {
     @Binding var selection: [String]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var search = ""
-    private var others: [String] {
-        StoreRegions.byName().filter { !selection.contains($0) && StoreRegions.matches($0, query: search) }
+    @State private var editMode: EditMode = .inactive
+
+    private var otherMatches: [String] {
+        let chosen = Set(selection)
+        return StoreRegions.byName().filter { !chosen.contains($0) && StoreRegions.matches($0, query: search) }
     }
+    private var searchMatches: [String] {
+        let chosen = Set(selection)
+        let ranked: [(code: String, rank: Int, isSelected: Bool, name: String)] = StoreRegions.codes.compactMap { code in
+            guard let rank = StoreRegions.matchRank(code, query: search) else { return nil }
+            return (code, rank, chosen.contains(code), StoreRegions.name(code))
+        }
+        return ranked.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            if lhs.isSelected != rhs.isSelected { return lhs.isSelected && !rhs.isSelected }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }.map(\.code)
+    }
+    private var isDefault: Bool { selection == StoreRegions.defaultComparison }
+
     var body: some View {
         List {
-            if search.isEmpty {
+            if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Section {
                     ForEach(selection, id: \.self) { code in row(code, selected: true) }
-                        .onMove { selection.move(fromOffsets: $0, toOffset: $1) }
-                } header: { Text("已选 \(selection.count) 个地区") } footer: {
+                        .onMove { offsets, destination in
+                            selection.move(fromOffsets: offsets, toOffset: destination)
+                            MicroHintStore.shared.complete(.regionsDragReorder)
+                            UX.feedback()
+                        }
+                } header: {
+                    HStack {
+                        Text("已选 \(selection.count) 个地区").monospacedDigit()
+                        Spacer()
+                        if selection.count >= 2 {
+                            Button(editMode == .active ? "完成" : "排序") {
+                                UX.feedback()
+                                withAnimation(UX.Motion.interactive(reduceMotion)) {
+                                    editMode = editMode == .active ? .inactive : .active
+                                }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .textCase(nil)
+                            .buttonStyle(.borderless)
+                            .microHintPopover(
+                                id: .regionsDragReorder,
+                                message: "点按排序后可拖动调整地区顺序",
+                                symbol: "arrow.up.arrow.down",
+                                arrowEdge: .top,
+                                when: selection.count >= 2 && editMode != .active
+                            )
+                        }
+                    }
+                } footer: {
                     Text("关注的应用也会记录这些地区的价格变化。")
                 }
-            }
-            Section(search.isEmpty ? "其他地区" : "搜索结果") {
-                ForEach(search.isEmpty ? others : selection.filter { StoreRegions.matches($0, query: search) } + others,
-                        id: \.self) { code in row(code, selected: selection.contains(code)) }
+                Section {
+                    ForEach(otherMatches, id: \.self) { code in row(code, selected: false) }
+                } header: {
+                    Text("其他地区（\(otherMatches.count)）").monospacedDigit()
+                }
+            } else {
+                Section {
+                    if searchMatches.isEmpty {
+                        Text("无匹配地区").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(searchMatches, id: \.self) { code in
+                            row(code, selected: selection.contains(code))
+                        }
+                    }
+                } header: {
+                    Text("搜索结果（\(searchMatches.count)）").monospacedDigit()
+                }
             }
         }
-        .searchable(text: $search, prompt: "搜索地区")
+        .environment(\.editMode, $editMode)
+        .toolPage()
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索地区名称或代码")
         .navigationTitle("对比地区")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        .toolbar {
+            ToolbarItem(placement: .compatibleTopBarLeading) {
+                Button("恢复默认") {
+                    selection = StoreRegions.defaultComparison
+                    UX.feedback()
+                }
+                .disabled(isDefault)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成") { dismiss() }
+            }
+        }
     }
     private func row(_ code: String, selected: Bool) -> some View {
         Button {
             if selected {
-                guard selection.count > 1 else { return }
+                guard selection.count > 1 else { UX.warning(); return }
                 selection.removeAll { $0 == code }
+                UX.feedback()
             } else {
-                selection.append(code)
+                if !selection.contains(code) { selection.append(code) }
+                UX.feedback()
             }
         } label: {
             HStack(spacing: 12) {
                 Text(StoreRegions.flag(code)).accessibilityHidden(true)
                 Text(StoreRegions.name(code)).foregroundStyle(.primary)
+                Text(verbatim: code)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
                 Spacer()
-                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                if selected { Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(.tint) }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityRemoveTraits(selected ? [] : .isSelected)
     }
 }
 
 /// Manages which App Store regions appear in the Search page's storefront picker.
 struct SearchRegionsView: View {
     @EnvironmentObject private var store: ToolStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var search = ""
+    @State private var editMode: EditMode = .inactive
 
     private var selection: [String] { store.settings.searchRegions }
     private var selectedMatches: [String] {
@@ -350,20 +577,45 @@ struct SearchRegionsView: View {
                     }
                     .onMove { offsets, destination in
                         store.settings.searchRegions.move(fromOffsets: offsets, toOffset: destination)
+                        MicroHintStore.shared.complete(.regionsDragReorder)
+                        UX.feedback()
                     }
                 } header: {
-                    Text("已显示 \(selection.count) 个地区")
+                    HStack {
+                        Text("已显示 \(selection.count) 个地区").monospacedDigit()
+                        Spacer()
+                        if selection.count >= 2 {
+                            Button(editMode == .active ? "完成" : "排序") {
+                                UX.feedback()
+                                withAnimation(UX.Motion.interactive(reduceMotion)) {
+                                    editMode = editMode == .active ? .inactive : .active
+                                }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .textCase(nil)
+                            .buttonStyle(.borderless)
+                            .microHintPopover(
+                                id: .regionsDragReorder,
+                                message: "点按排序后可拖动调整地区顺序",
+                                symbol: "arrow.up.arrow.down",
+                                arrowEdge: .top,
+                                when: selection.count >= 2 && editMode != .active
+                            )
+                        }
+                    }
                 } footer: {
                     Text("勾选后将在搜索页的商店地区菜单中显示，至少保留 1 个地区。")
                 }
 
-                Section("全部地区（\(otherMatches.count)）") {
+                Section {
                     ForEach(otherMatches, id: \.self) { code in
                         regionRow(code, selected: false)
                     }
+                } header: {
+                    Text("其他地区（\(otherMatches.count)）").monospacedDigit()
                 }
             } else {
-                Section("搜索结果（\(searchMatches.count)）") {
+                Section {
                     if searchMatches.isEmpty {
                         Text("无匹配地区")
                             .foregroundStyle(.secondary)
@@ -372,9 +624,12 @@ struct SearchRegionsView: View {
                             regionRow(code, selected: selection.contains(code))
                         }
                     }
+                } header: {
+                    Text("搜索结果（\(searchMatches.count)）").monospacedDigit()
                 }
             }
         }
+        .environment(\.editMode, $editMode)
         .toolPage()
         .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索地区名称或代码")
         .navigationTitle("商店地区")
@@ -406,7 +661,7 @@ struct SearchRegionsView: View {
                     .foregroundStyle(.primary)
                 Text(verbatim: code)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 if selected {
                     Image(systemName: "checkmark")

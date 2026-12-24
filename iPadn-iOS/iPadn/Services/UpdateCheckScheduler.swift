@@ -9,6 +9,7 @@ enum UpdateCheckScheduler {
 
     /// Must run before the app finishes launching.
     static func register() {
+        guard !InstallLog.insideLiveContainer else { return }
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
             schedule()
             let work = Task { @MainActor in
@@ -24,6 +25,7 @@ enum UpdateCheckScheduler {
                     }
                     if store.settings.updateNotifications {
                         group.addTask { @MainActor in
+                            await store.downloads.loaded()
                             await store.checkForUpdates(force: true)
                             if !Task.isCancelled { store.notifyNewUpdates() }
                         }
@@ -34,6 +36,16 @@ enum UpdateCheckScheduler {
                             if !Task.isCancelled { store.notifyAppUpdate() }
                         }
                     }
+                    if TFInviteBackgroundRunner.hasActiveMonitors {
+                        group.addTask { @MainActor in
+                            await TFInviteBackgroundRunner.runBackgroundCheck()
+                        }
+                    }
+                    if TFUpdateBackgroundRunner.hasWatchedApps {
+                        group.addTask { @MainActor in
+                            await TFUpdateBackgroundRunner.runBackgroundCheck()
+                        }
+                    }
                 }
                 task.setTaskCompleted(success: !Task.isCancelled)
             }
@@ -42,6 +54,7 @@ enum UpdateCheckScheduler {
     }
 
     static func schedule() {
+        guard !InstallLog.insideLiveContainer else { return }
         let request = BGAppRefreshTaskRequest(identifier: identifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 2 * 3600)
         try? BGTaskScheduler.shared.submit(request)

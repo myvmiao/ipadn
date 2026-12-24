@@ -74,6 +74,7 @@ enum MacPackageDecryptor {
     private static let queue = DispatchQueue(label: "iPadn.mac-package", qos: .userInitiated)
     private static let lock = NSLock()
     private static var current: UUID?
+    private static var currentGeneration: UInt64 = 0
     private static var cancelled = Set<UUID>()
     // Resolves the running job's caller early when it is cancelled.
     private static var finishCurrent: ((Error?) -> Void)?
@@ -99,25 +100,49 @@ enum MacPackageDecryptor {
     /// Queues the job and waits for its turn; throws CancellationError if it
     /// is cancelled while waiting or while being processed.
     static func process(job: UUID, hardwareID: String, dpInfo: Data, from source: URL, to destination: URL) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let once = Once(continuation)
-            lock.lock(); waiting[job] = once; lock.unlock()
-            queue.async {
+        try Task.checkCancellation()
+        lock.lock()
+        cancelled.remove(job)
+        lock.unlock()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let once = Once(continuation)
                 lock.lock()
-                waiting[job] = nil
-                let skip = cancelled.remove(job) != nil
-                if !skip { current = job; finishCurrent = { once.finish($0) } }
+                if Task.isCancelled {
+                    lock.unlock()
+                    once.finish(CancellationError())
+                    return
+                }
+                waiting[job] = once
                 lock.unlock()
-                if skip { once.finish(CancellationError()); return }
-                var result: Error?
-                do { try decrypt(hardwareID: hardwareID, dpInfo: dpInfo, from: source, to: destination) }
-                catch { result = error }
-                // Publish idle before waking the caller. A resumed task may
-                // immediately inspect currentJob or enqueue its next package.
-                lock.lock(); current = nil; finishCurrent = nil; cancelled.remove(job); lock.unlock()
-                // A cancelled caller has already moved on: discard any output.
-                if !once.finish(result) { try? FileManager.default.removeItem(at: destination) }
+                queue.async {
+                    lock.lock()
+                    waiting[job] = nil
+                    let skip = cancelled.remove(job) != nil
+                    if !skip {
+                        current = job
+                        currentGeneration &+= 1
+                        finishCurrent = { once.finish($0) }
+                    }
+                    lock.unlock()
+                    if skip { once.finish(CancellationError()); return }
+                    var result: Error?
+                    do { try decrypt(hardwareID: hardwareID, dpInfo: dpInfo, from: source, to: destination) }
+                    catch { result = error }
+                    // Publish idle before waking the caller. A resumed task may
+                    // immediately inspect currentJob or enqueue its next package.
+                    lock.lock()
+                    current = nil
+                    currentGeneration &+= 1
+                    finishCurrent = nil
+                    cancelled.remove(job)
+                    lock.unlock()
+                    // A cancelled caller has already moved on: discard any output.
+                    if !once.finish(result) { try? FileManager.default.removeItem(at: destination) }
+                }
             }
+        } onCancel: {
+            cancel(job: job)
         }
     }
 
@@ -128,9 +153,10 @@ enum MacPackageDecryptor {
     static func cancel(job: UUID) {
         lock.lock()
         let running = current == job
+        let generation = currentGeneration
         let finish = running ? finishCurrent : nil
         let queued = running ? nil : waiting.removeValue(forKey: job)
-        if !running { cancelled.insert(job) }
+        if queued != nil { cancelled.insert(job) }
         lock.unlock()
         // Release the caller first. Calling into the bridge can block until its
         // current step (Apple's component starting up) returns, so it must
@@ -138,7 +164,12 @@ enum MacPackageDecryptor {
         finish?(CancellationError())
         queued?.finish(CancellationError())
         if running, let cancelFunction {
-            DispatchQueue.global(qos: .userInitiated).async { cancelFunction() }
+            DispatchQueue.global(qos: .userInitiated).async {
+                lock.lock()
+                let stillSameRun = current == job && currentGeneration == generation
+                lock.unlock()
+                if stillSameRun { cancelFunction() }
+            }
         }
     }
 }

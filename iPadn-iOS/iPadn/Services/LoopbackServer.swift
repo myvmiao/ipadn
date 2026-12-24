@@ -77,18 +77,23 @@ final class LoopbackServer: @unchecked Sendable {
     private var starters: [CheckedContinuation<Void, Error>] = []
     private var registeredFiles: [String: URL] = [:]
     private var registeredData: [String: (Data, String)] = [:]
-    private var compatibilityFiles: [String: URL] = [:]
+    private var compatibilityFiles: [String: (url: URL, expiresAt: Date)] = [:]
     private let identity: SecIdentity?
     private let chain: [SecCertificate]
     private let publicHost: String
     private let port: UInt16?
     private let compatibilityMode: Bool
+    private let enableSAPRuntime: Bool
     private let token = UUID().uuidString
     private var readyURL: URL?
-    // Last read/write per connection; confined to queue. Idle connections are
-    // closed, while an actively streaming multi-GB IPA is never cut off.
+    // Active connections, deadlines, and last activity; all confined to queue.
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var headerDeadlines: [ObjectIdentifier: DispatchWorkItem] = [:]
     private var lastActivity: [ObjectIdentifier: DispatchTime] = [:]
     private let idleTimeout: UInt64 = 120
+    private static let maxConnections = 32
+    private static let headerTimeoutSeconds: TimeInterval = 30
+    private static let compatibilityTTL: TimeInterval = 600
     var baseURL: URL? {
         lock.lock(); defer { lock.unlock() }; return readyURL
     }
@@ -98,9 +103,9 @@ final class LoopbackServer: @unchecked Sendable {
         "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
     ]
 
-    init(port: UInt16? = nil, compatibilityMode: Bool = false, identity: SecIdentity? = nil,
-         certificates: [SecCertificate] = [], publicHost: String = "127.0.0.1") {
-        self.port = port; self.compatibilityMode = compatibilityMode
+    init(port: UInt16? = nil, compatibilityMode: Bool = false, enableSAPRuntime: Bool = false,
+         identity: SecIdentity? = nil, certificates: [SecCertificate] = [], publicHost: String = "127.0.0.1") {
+        self.port = port; self.compatibilityMode = compatibilityMode; self.enableSAPRuntime = enableSAPRuntime
         self.identity = identity; self.chain = certificates; self.publicHost = publicHost
     }
 
@@ -145,7 +150,18 @@ final class LoopbackServer: @unchecked Sendable {
             queue.async {
                 let old = self.listener
                 self.listener = nil
-                self.lock.lock(); self.readyURL = nil; self.lock.unlock()
+                self.lock.lock()
+                self.readyURL = nil
+                self.registeredFiles.removeAll()
+                self.compatibilityFiles.removeAll()
+                self.registeredData.removeAll()
+                self.lock.unlock()
+                for deadline in self.headerDeadlines.values { deadline.cancel() }
+                self.headerDeadlines.removeAll()
+                let connections = Array(self.activeConnections.values)
+                self.activeConnections.removeAll()
+                self.lastActivity.removeAll()
+                for connection in connections { connection.cancel() }
                 old?.newConnectionHandler = nil
                 old?.stateUpdateHandler = nil
                 old?.cancel()
@@ -251,7 +267,12 @@ final class LoopbackServer: @unchecked Sendable {
                     }
                     listener.newConnectionHandler = { [weak self] connection in
                         guard let self else { connection.cancel(); return }
+                        guard self.activeConnections.count < Self.maxConnections else {
+                            connection.cancel()
+                            return
+                        }
                         let id = ObjectIdentifier(connection)
+                        self.activeConnections[id] = connection
                         let secure = self.identity != nil
                         let kind = secure ? "https" : "http"
                         if secure { InstallLog.shared.add("https connection accepted") }
@@ -261,13 +282,23 @@ final class LoopbackServer: @unchecked Sendable {
                             case .waiting(let error): InstallLog.shared.add(kind + " connection waiting: \(error)")
                             case .failed(let error):
                                 InstallLog.shared.add(kind + " connection failed: \(error)")
-                                self?.lastActivity.removeValue(forKey: id)
-                            case .cancelled: self?.lastActivity.removeValue(forKey: id)
+                                self?.cleanupConnection(id)
+                            case .cancelled:
+                                self?.cleanupConnection(id)
                             default: break
                             }
                         }
                         connection.start(queue: self.queue)
                         self.touch(connection)
+                        let deadline = DispatchWorkItem { [weak self, weak connection] in
+                            guard let self, let connection else { return }
+                            self.headerDeadlines.removeValue(forKey: id)
+                            if connection.state != .cancelled {
+                                connection.cancel()
+                            }
+                        }
+                        self.headerDeadlines[id] = deadline
+                        self.queue.asyncAfter(deadline: .now() + Self.headerTimeoutSeconds, execute: deadline)
                         self.read(connection, accumulated: Data())
                         self.watchIdle(connection)
                     }
@@ -276,6 +307,14 @@ final class LoopbackServer: @unchecked Sendable {
             }
         }
     }
+    private func cleanupConnection(_ id: ObjectIdentifier) {
+        activeConnections.removeValue(forKey: id)
+        lastActivity.removeValue(forKey: id)
+        headerDeadlines.removeValue(forKey: id)?.cancel()
+    }
+    private func cancelHeaderDeadline(_ connection: NWConnection) {
+        headerDeadlines.removeValue(forKey: ObjectIdentifier(connection))?.cancel()
+    }
     private func touch(_ connection: NWConnection) {
         lastActivity[ObjectIdentifier(connection)] = .now()
     }
@@ -283,7 +322,7 @@ final class LoopbackServer: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 15) { [weak self] in
             guard let self, let last = self.lastActivity[ObjectIdentifier(connection)] else { return }
             if DispatchTime.now().uptimeNanoseconds - last.uptimeNanoseconds >= self.idleTimeout * 1_000_000_000 {
-                self.lastActivity.removeValue(forKey: ObjectIdentifier(connection))
+                self.cleanupConnection(ObjectIdentifier(connection))
                 connection.cancel()
             } else { self.watchIdle(connection) }
         }
@@ -292,13 +331,23 @@ final class LoopbackServer: @unchecked Sendable {
         let pending = starters; starters.removeAll()
         for continuation in pending { continuation.resume(with: result) }
     }
-    deinit { listener?.cancel() }
+    deinit {
+        listener?.cancel()
+        for deadline in headerDeadlines.values { deadline.cancel() }
+        for connection in activeConnections.values { connection.cancel() }
+    }
 
     func register(_ url: URL) throws -> URL {
         guard let baseURL = baseURL, url.isFileURL else { throw ToolError.message(AppText.text("安装服务未就绪，请重试")) }
         let key = UUID().uuidString
-        lock.lock(); registeredFiles[key] = url
-        if compatibilityMode { compatibilityFiles[url.lastPathComponent] = url }
+        let now = Date()
+        lock.lock()
+        registeredFiles[key] = url
+        if compatibilityMode {
+            let nowRef = now.timeIntervalSinceReferenceDate
+            compatibilityFiles = compatibilityFiles.filter { $0.value.expiresAt.timeIntervalSinceReferenceDate > nowRef }
+            compatibilityFiles[url.lastPathComponent] = (url: url, expiresAt: now.addingTimeInterval(Self.compatibilityTTL))
+        }
         lock.unlock()
         return baseURL.appendingPathComponent("files").appendingPathComponent(key).appendingPathComponent(url.lastPathComponent)
     }
@@ -311,7 +360,8 @@ final class LoopbackServer: @unchecked Sendable {
     }
 
     private func read(_ connection: NWConnection, accumulated: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, ended, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, ended, error in
+            guard let self else { connection.cancel(); return }
             if let error {
                 InstallLog.shared.add((self.identity == nil ? "http" : "https") + " receive error: \(error)")
                 connection.cancel(); return
@@ -320,8 +370,11 @@ final class LoopbackServer: @unchecked Sendable {
             var buffer = accumulated; if let data = data { buffer.append(data) }
             guard buffer.count <= 2 * 1024 * 1024 else { self.reply(connection, status: 413); return }
             let separator = Data("\r\n\r\n".utf8)
-            if let boundary = buffer.range(of: separator),
-               let header = String(data: buffer[..<boundary.lowerBound], encoding: .utf8) {
+            if let boundary = buffer.range(of: separator) {
+                self.cancelHeaderDeadline(connection)
+                guard let header = String(data: buffer[..<boundary.lowerBound], encoding: .utf8) else {
+                    self.reply(connection, status: 400); return
+                }
                 let lines = header.components(separatedBy: "\r\n")
                 let first = (lines.first ?? "").split(separator: " ")
                 guard first.count == 3 else { self.reply(connection, status: 400); return }
@@ -340,15 +393,61 @@ final class LoopbackServer: @unchecked Sendable {
                     return
                 }
             }
-            if ended { connection.cancel() } else { self.read(connection, accumulated: buffer) }
+            if ended {
+                self.cancelHeaderDeadline(connection)
+                connection.cancel()
+            } else {
+                self.read(connection, accumulated: buffer)
+            }
         }
     }
 
+    private var allowedHosts: Set<String> {
+        ["127.0.0.1", "localhost", publicHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    }
+
+    private func isAllowedHostHeader(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        let hostPart: String
+        if let colon = trimmed.firstIndex(of: ":") {
+            hostPart = String(trimmed[..<colon])
+            let portPart = trimmed[trimmed.index(after: colon)...]
+            guard !portPart.isEmpty, let portValue = UInt16(portPart), portValue > 0 else { return false }
+        } else {
+            hostPart = trimmed
+        }
+        return allowedHosts.contains(hostPart)
+    }
+
     private func route(_ connection: NWConnection, method: String, target: String, headers: [String: String], body: Data) {
+        guard let hostHeader = headers["host"], isAllowedHostHeader(hostHeader) else {
+            reply(connection, status: 403); return
+        }
+        if let origin = headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines), !origin.isEmpty {
+            guard let originURL = URL(string: origin),
+                  let originHost = originURL.host?.lowercased(),
+                  allowedHosts.contains(originHost) else {
+                reply(connection, status: 403); return
+            }
+        }
         guard let components = URLComponents(string: "http://localhost" + target) else { reply(connection, status: 400); return }
         if compatibilityMode, ["GET", "HEAD"].contains(method), components.path.split(separator: "/").count == 1 {
             let name = String(components.path.dropFirst())
-            lock.lock(); let file = compatibilityFiles[name]; lock.unlock()
+            let nowRef = Date().timeIntervalSinceReferenceDate
+            lock.lock()
+            let file: URL?
+            if let entry = compatibilityFiles[name] {
+                if entry.expiresAt.timeIntervalSinceReferenceDate > nowRef {
+                    file = entry.url
+                } else {
+                    compatibilityFiles.removeValue(forKey: name)
+                    file = nil
+                }
+            } else {
+                file = nil
+            }
+            lock.unlock()
             if let file = file {
                 sendFile(connection, url: file, range: headers["range"], head: method == "HEAD", package: true); return
             }
@@ -357,12 +456,15 @@ final class LoopbackServer: @unchecked Sendable {
         let path = String(components.path.dropFirst(token.count + 2))
         if method == "OPTIONS" { reply(connection, status: 204); return }
         if path == "proxy" {
-            let isFinish = components.queryItems?.first(where: { $0.name == "url" })?.value?.hasSuffix("/finish") == true
+            guard enableSAPRuntime else { reply(connection, status: 404); return }
             guard let address = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                  upstreams.contains(address), let url = URL(string: address),
-                  (method == "GET" && address.hasSuffix("setupCert.plist")) ||
+                  upstreams.contains(address), let url = URL(string: address) else { reply(connection, status: 403); return }
+            let isCert = address.hasSuffix("setupCert.plist")
+            let isFinish = address.hasSuffix("/finish")
+            guard (method == "GET" && isCert) ||
                   (method == "POST" && (address.hasSuffix("/legacy") || isFinish)) else { reply(connection, status: 403); return }
-            Task {
+            Task { [weak self] in
+                guard let self else { connection.cancel(); return }
                 do {
                     let proxyHeaders = isFinish
                         ? ["Content-Type": "application/x-apple-plist", "Accept": "*/*"]
@@ -374,13 +476,12 @@ final class LoopbackServer: @unchecked Sendable {
                         allowRedirects: !isFinish
                     )
                     var outData = rawData
-                    var outType = response.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
                     if isFinish,
                        let dict = try? ApplePropertyList.dictionary(rawData),
                        let xmlData = try? HTTPClient.encodePlist(dict) {
                         outData = xmlData
-                        outType = "application/x-apple-plist"
                     }
+                    let outType = (isFinish || isCert) ? "application/x-apple-plist" : "application/octet-stream"
                     self.reply(connection, status: response.statusCode, body: outData, contentType: outType)
                 } catch let statusError as HTTPStatusError {
                     self.reply(connection, status: statusError.code, body: Data("上游状态异常".utf8))
@@ -401,7 +502,7 @@ final class LoopbackServer: @unchecked Sendable {
             var response = header
             if method != "HEAD" { response.append(resource.0) }
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
-        } else if parts.count == 2, parts[0] == "runtime", !parts[1].contains(".."),
+        } else if enableSAPRuntime, parts.count == 2, parts[0] == "runtime", !parts[1].contains(".."),
            let root = Bundle.main.url(forResource: "SAPRuntime", withExtension: nil),
            ["index.html", "sap-signer.js", "wasm_exec.js", "unicorn_x86.js", "sap.wasm", "libCoreADI.so", "libstoreservicescore.so"].contains(parts[1]) {
             sendFile(connection, url: root.appendingPathComponent(parts[1]), range: headers["range"], head: method == "HEAD")
@@ -428,8 +529,8 @@ final class LoopbackServer: @unchecked Sendable {
             let file = try FileHandle(forReadingFrom: url)
             try file.seek(toOffset: selected?.start ?? 0)
             if package && !head { InstallLog.shared.packageRequested(size: size, from: selected?.start ?? 0) }
-            connection.send(content: header, completion: .contentProcessed { error in
-                if error != nil || head { try? file.close(); connection.cancel(); return }
+            connection.send(content: header, completion: .contentProcessed { [weak self] error in
+                guard let self, error == nil, !head else { try? file.close(); connection.cancel(); return }
                 self.sendChunk(connection, file: file, remaining: length, package: package)
             })
         } catch { reply(connection, status: 404) }
@@ -439,20 +540,23 @@ final class LoopbackServer: @unchecked Sendable {
         do {
             let chunk = try file.read(upToCount: Int(min(remaining, 262_144))) ?? Data()
             guard !chunk.isEmpty else { try? file.close(); connection.cancel(); return }
-            connection.send(content: chunk, completion: .contentProcessed { error in
-                if error != nil { try? file.close(); connection.cancel() }
-                else {
-                    self.touch(connection)
-                    if package { InstallLog.shared.packageSent(chunk.count) }
-                    self.sendChunk(connection, file: file, remaining: remaining - UInt64(chunk.count), package: package)
-                }
+            connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+                guard let self, error == nil else { try? file.close(); connection.cancel(); return }
+                self.touch(connection)
+                if package { InstallLog.shared.packageSent(chunk.count) }
+                self.sendChunk(connection, file: file, remaining: remaining - UInt64(chunk.count), package: package)
             })
         } catch { try? file.close(); connection.cancel() }
     }
     private func responseHeader(status: Int, length: UInt64, contentType: String, extra: [String: String]) -> Data {
         let phrases = [200: "OK", 204: "No Content", 206: "Partial Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large", 416: "Range Not Satisfiable", 502: "Bad Gateway"]
-        var header = "HTTP/1.1 \(status) \(phrases[status] ?? "Error")\r\nContent-Length: \(length)\r\nContent-Type: \(contentType)\r\nConnection: close\r\nCache-Control: no-store\r\n"
-        extra.forEach { header += "\($0.key): \($0.value)\r\n" }
+        let safeType = contentType.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+        var header = "HTTP/1.1 \(status) \(phrases[status] ?? "Error")\r\nContent-Length: \(length)\r\nContent-Type: \(safeType)\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        extra.forEach {
+            let k = $0.key.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            let v = $0.value.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            header += "\(k): \(v)\r\n"
+        }
         header += "\r\n"
         return Data(header.utf8)
     }

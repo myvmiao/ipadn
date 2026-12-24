@@ -20,6 +20,47 @@ enum StoreService {
         return storefrontCountries[identifier]
     }
 
+    private static let countryStorefronts: [String: String] = Dictionary(
+        storefrontCountries.map { ($0.value, $0.key) },
+        uniquingKeysWith: { first, _ in first }
+    )
+
+    static func storefront(forCountry country: String) -> String {
+        countryStorefronts[country.uppercased()] ?? "143441"
+    }
+
+    /// Official App Store autocomplete hints (`MZSearchHints.woa/wa/hints`), scoped to storefront.
+    /// Fails silently (returns empty) on network or cancellation issues so typing is never blocked.
+    static func searchHints(term: String, country: String, limit: Int = 6) async -> [String] {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 80 else { return [] }
+        guard let url = try? endpoint("https://search.itunes.apple.com/WebObjects/MZSearchHints.woa/wa/hints", items: [
+            URLQueryItem(name: "clientApplication", value: "Software"),
+            URLQueryItem(name: "term", value: trimmed)
+        ]) else { return [] }
+        let storefrontID = storefront(forCountry: country)
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.setValue("\(storefrontID)-1,29", forHTTPHeaderField: "X-Apple-Store-Front")
+        request.setValue("AppStore/3.0 iOS/18.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              !Task.isCancelled else { return [] }
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let rawHints = plist["hints"] as? [[String: Any]] else { return [] }
+        var seen = Set<String>()
+        var out: [String] = []
+        for entry in rawHints {
+            guard let text = (entry["term"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            let key = text.lowercased()
+            if seen.insert(key).inserted {
+                out.append(text)
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+
     // Storefront ID -> ISO country, from ipatool's storefront table (MIT).
     private static let storefrontCountries: [String: String] = [
         "143441": "US", "143442": "FR", "143443": "DE", "143444": "GB", "143445": "AT", "143446": "BE",
@@ -98,29 +139,13 @@ enum StoreService {
     static func search(_ query: SearchQuery, store: StoreContext, limit: Int,
                        accountCountry: String? = nil) async throws -> [StoreApp] {
         if case .appID = query {
-            var tried = Set<String>()
-            var firstError: Error?
-            var answered = false
-            for country in searchCountries(selected: store.country, accountCountry: accountCountry) + fallbackCountries
-            where tried.insert(country).inserted {
-                try Task.checkCancellation()
-                var regional = store
-                regional.country = country
-                do {
-                    let apps = try await searchInCountry(query, store: regional, limit: limit)
-                    answered = true
-                    if !apps.isEmpty { return apps }
-                } catch is CancellationError { throw CancellationError() }
-                catch {
-                    if firstError == nil { firstError = error }
-                    // Offline: every other region would fail the same way, slowly.
-                    if (error as NSError).domain == NSURLErrorDomain { break }
-                }
-            }
-            // "Not found anywhere" only when the stores actually answered;
-            // otherwise report the error instead of calling the app delisted.
-            if !answered, let firstError { throw firstError }
-            return []
+            return try await lookupAcrossCountries(query, store: store, limit: limit, accountCountry: accountCountry)
+        }
+        if case .bundleID(let bundleID) = query {
+            let found = try await lookupAcrossCountries(query, store: store, limit: limit, accountCountry: accountCountry)
+            if !found.isEmpty { return found }
+            // Fallback to normal keyword search if a dot-separated product name was not a real bundle ID.
+            return try await search(.keyword(bundleID), store: store, limit: limit, accountCountry: accountCountry)
         }
         let primary = deduplicatingResults(try await searchInCountry(query, store: store, limit: limit), limit: limit)
         let countries = searchCountries(selected: store.country, accountCountry: accountCountry)
@@ -134,6 +159,30 @@ enum StoreService {
             // A secondary regional lookup must not hide otherwise valid results.
             return primary
         }
+    }
+
+    private static func lookupAcrossCountries(_ query: SearchQuery, store: StoreContext, limit: Int,
+                                              accountCountry: String?) async throws -> [StoreApp] {
+        var tried = Set<String>()
+        var firstError: Error?
+        var answered = false
+        for country in searchCountries(selected: store.country, accountCountry: accountCountry) + fallbackCountries
+        where tried.insert(country).inserted {
+            try Task.checkCancellation()
+            var regional = store
+            regional.country = country
+            do {
+                let apps = try await searchInCountry(query, store: regional, limit: limit)
+                answered = true
+                if !apps.isEmpty { return apps }
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                if firstError == nil { firstError = error }
+                if (error as NSError).domain == NSURLErrorDomain { break }
+            }
+        }
+        if !answered, let firstError { throw firstError }
+        return []
     }
 
     private static func searchInCountry(_ query: SearchQuery, store: StoreContext, limit: Int) async throws -> [StoreApp] {
@@ -186,6 +235,17 @@ enum StoreService {
                 .map(store.platform == .macOS ? mapMacLookup : mapLookup)
             if !apps.isEmpty { return apps }
             return try await platformApp(id, store: store).map { [$0] } ?? []
+        case .bundleID(let bundleID):
+            let url = try endpoint("https://itunes.apple.com/lookup", items: [
+                URLQueryItem(name: "bundleId", value: bundleID), URLQueryItem(name: "country", value: store.country)
+            ])
+            let rows = (try await HTTPClient.shared.json(url) as? [String: Any])?["results"] as? [[String: Any]] ?? []
+            let matching = rows.filter { plistString($0["wrapperType"]) == "software" || !plistString($0["trackId"]).isEmpty }
+                .filter { store.platform != .macOS || supportsNativeMac($0) }
+                .filter { store.platform != .tvOS || supportsAppleTV($0) }
+                .map(store.platform == .macOS ? mapMacLookup : mapLookup)
+                .filter { !$0.id.isEmpty }
+            return deduplicatingResults(matching, limit: limit)
         }
     }
 
@@ -258,21 +318,94 @@ enum StoreService {
             if let version = platformExternalVersionID(version: offer["version"] as? [String: Any] ?? [:],
                                                        buyParams: plistString(offer["buyParams"])) { return version }
         }
-        let family = platform == .iPadOS ? "ipad" : "iphone"
-        guard let url = URL(string: "https://apps.apple.com/api/apps/v1/catalog/\(country.lowercased())/apps/\(id)?platform=\(family)"),
-              let data = try? await HTTPClient.shared.json(url) as? [String: Any] else { return nil }
-        return catalogVersionID(data, id: id, bundleID: bundleID, family: family)
+        return await catalogVersion(id, bundleID: bundleID, country: country, platform: platform)
     }
 
-    static func catalogVersionID(_ data: [String: Any], id: String, bundleID: String, family: String) -> String? {
+    static func catalogVersion(_ id: String, bundleID: String, country: String, platform: AppPlatform,
+                               arcadeOnly: Bool = false) async -> String? {
+        let family = platform == .iPadOS ? "ipad" : "iphone"
+        guard let url = URL(string: "https://apps.apple.com/api/apps/v1/catalog/\(country.lowercased())/apps/\(id)?platform=\(family)"),
+              let data = try? await HTTPClient.shared.json(url, timeoutInterval: arcadeOnly ? 5 : nil,
+                                                           retryTransient: arcadeOnly ? false : nil) as? [String: Any] else { return nil }
+        return catalogVersionID(data, id: id, bundleID: bundleID, family: family, arcadeOnly: arcadeOnly)
+    }
+
+    static func catalogVersionID(_ data: [String: Any], id: String, bundleID: String, family: String,
+                                 arcadeOnly: Bool = false) -> String? {
         guard let items = data["data"] as? [[String: Any]], items.count == 1, let item = items.first,
               plistString(item["id"]) == id, plistString(item["type"]) == "apps",
               let attributes = item["attributes"] as? [String: Any],
+              !arcadeOnly || attributes["supportsArcade"] as? Bool == true,
               (attributes["deviceFamilies"] as? [String] ?? []).contains(family),
               let ios = (attributes["platformAttributes"] as? [String: Any])?["ios"] as? [String: Any],
               bundleID.isEmpty || plistString(ios["bundleId"]) == bundleID else { return nil }
         let version = plistString(ios["externalVersionId"])
         return UInt64(version).map { $0 > 0 } == true ? version : nil
+    }
+
+    /// Batch-fetches current App Store `externalVersionID`s via Apple's MDM platform lookup
+    /// so installed-app update checks can compare authoritative version IDs even when an app's
+    /// `CFBundleShortVersionString` (e.g. `3.1.60`) differs from its App Store version (`11.1.1.1.0`).
+    static func latestExternalVersionIDs(
+        ids: [String],
+        country: String,
+        platform: AppPlatform = .iOS
+    ) async -> [String: String] {
+        let validIDs = Array(Set(ids.filter { UInt64($0).map { $0 > 0 } == true })).sorted()
+        guard !validIDs.isEmpty else { return [:] }
+        let cc = country.lowercased()
+        let catalogPlatform = platform == .iPadOS ? "ipad" : "iphone"
+        let chunks = stride(from: 0, to: validIDs.count, by: 50).map {
+            Array(validIDs[$0..<min($0 + 50, validIDs.count)])
+        }
+        return await withTaskGroup(of: [String: String].self) { group in
+            var pending = chunks.makeIterator()
+            for _ in 0..<2 {
+                if let chunk = pending.next() {
+                    group.addTask { await latestExternalVersionIDChunk(chunk, cc: cc, platform: catalogPlatform) }
+                }
+            }
+            var resolved: [String: String] = [:]
+            while let part = await group.next() {
+                resolved.merge(part) { current, _ in current }
+                if let chunk = pending.next() {
+                    group.addTask { await latestExternalVersionIDChunk(chunk, cc: cc, platform: catalogPlatform) }
+                }
+            }
+            return resolved
+        }
+    }
+
+    private static func latestExternalVersionIDChunk(
+        _ ids: [String],
+        cc: String,
+        platform: String
+    ) async -> [String: String] {
+        guard !ids.isEmpty,
+              let url = try? endpoint("https://uclient-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup", items: [
+                  URLQueryItem(name: "version", value: "2"),
+                  URLQueryItem(name: "id", value: ids.joined(separator: ",")),
+                  URLQueryItem(name: "p", value: "mdm-lockup"),
+                  URLQueryItem(name: "caller", value: "MDM"),
+                  URLQueryItem(name: "platform", value: platform),
+                  URLQueryItem(name: "cc", value: cc),
+                  URLQueryItem(name: "l", value: "en")
+              ]),
+              let data = try? await HTTPClient.shared.json(url, timeoutInterval: 10, retryTransient: false) as? [String: Any],
+              let results = data["results"] as? [String: Any] else {
+            return [:]
+        }
+        var found: [String: String] = [:]
+        for id in ids {
+            guard let raw = results[id] as? [String: Any],
+                  let offer = (raw["offers"] as? [[String: Any]])?.first,
+                  let versionID = platformExternalVersionID(
+                      version: offer["version"] as? [String: Any] ?? [:],
+                      buyParams: plistString(offer["buyParams"])
+                  ) else { continue }
+            found[id] = versionID
+        }
+        return found
     }
 
     static func platformExternalVersionID(version: [String: Any], buyParams: String) -> String? {
@@ -313,34 +446,234 @@ enum StoreService {
         return countries
     }
 
-    static func artwork(_ ids: [String], store: StoreContext, accountCountry: String? = nil) async throws -> [String: URL] {
-        var missing = Array(Set(ids.filter { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } })).sorted()
-        guard !missing.isEmpty else { return [:] }
-        var icons: [String: URL] = [:]
-        var firstError: Error?
-        for country in artworkCountries(selected: store.country, accountCountry: accountCountry) {
-            guard !missing.isEmpty else { break }
-            do {
-                let url = try endpoint("https://itunes.apple.com/lookup", items: [
-                    URLQueryItem(name: "id", value: missing.joined(separator: ",")),
-                    URLQueryItem(name: "country", value: country)
-                ])
-                let response = try await HTTPClient.shared.json(url) as? [String: Any]
-                for raw in response?["results"] as? [[String: Any]] ?? [] {
-                    let app = mapLookup(raw)
-                    if missing.contains(app.id), let icon = app.iconURL { icons[app.id] = icon }
+    /// Persists App IDs confirmed missing across all public App Store storefronts
+    /// for 24 hours so repeated searches or purchase refreshes do not re-scan all
+    /// 14 countries and stall healthy icons behind a delisted app.
+    actor ArtworkNegativeCache {
+        static let shared = ArtworkNegativeCache()
+        private static let ttl: TimeInterval = 24 * 3600
+        private static let maxEntries = 2000
+        private var entries: [String: TimeInterval] = [:]
+        private var loaded = false
+        private var saveTask: Task<Void, Never>?
+
+        private nonisolated static var fileURL: URL {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            return base.appendingPathComponent("artwork-negative-cache.json")
+        }
+
+        private func ensureLoaded() {
+            guard !loaded else { return }
+            loaded = true
+            guard let data = try? Data(contentsOf: Self.fileURL),
+                  let decoded = try? JSONDecoder().decode([String: TimeInterval].self, from: data) else { return }
+            let now = Date().timeIntervalSinceReferenceDate
+            entries = decoded.filter { now - $0.value < Self.ttl }
+        }
+
+        func activeMissing(in ids: [String]) -> Set<String> {
+            ensureLoaded()
+            let now = Date().timeIntervalSinceReferenceDate
+            var hit = Set<String>()
+            for id in ids {
+                if let ts = entries[id], now - ts < Self.ttl {
+                    hit.insert(id)
                 }
-                missing.removeAll { icons[$0] != nil }
-            } catch {
-                if firstError == nil { firstError = error }
+            }
+            return hit
+        }
+
+        func recordMissing(_ ids: [String]) {
+            guard !ids.isEmpty else { return }
+            ensureLoaded()
+            let now = Date().timeIntervalSinceReferenceDate
+            for id in ids { entries[id] = now }
+            if entries.count > Self.maxEntries {
+                let sorted = entries.sorted { $0.value > $1.value }
+                entries = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.maxEntries).map { ($0.key, $0.value) })
+            }
+            scheduleSave()
+        }
+
+        func clearFound(_ ids: [String]) {
+            guard !ids.isEmpty else { return }
+            ensureLoaded()
+            var changed = false
+            for id in ids where entries.removeValue(forKey: id) != nil {
+                changed = true
+            }
+            if changed { scheduleSave() }
+        }
+
+        func clear() {
+            saveTask?.cancel()
+            saveTask = nil
+            loaded = true
+            entries.removeAll()
+            try? FileManager.default.removeItem(at: Self.fileURL)
+        }
+
+        private func scheduleSave() {
+            saveTask?.cancel()
+            saveTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.flush()
             }
         }
-        guard !icons.isEmpty || firstError == nil else {
-            if let firstError { throw firstError }
-            return [:]
+
+        private func flush() {
+            let snapshot = entries
+            let url = Self.fileURL
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
-        if icons.isEmpty, let firstError { throw firstError }
-        return icons
+    }
+
+    struct ArtworkStreamingResult: Sendable {
+        var found: [String: URL]
+        var exhaustedMissing: Set<String>
+        var rateLimited: Bool
+    }
+
+    static func artwork(_ ids: [String], store: StoreContext, accountCountry: String? = nil) async throws -> [String: URL] {
+        let outcome = try await artworkStreaming(ids, store: store, accountCountry: accountCountry)
+        return outcome.found
+    }
+
+    /// Tiered-concurrency, incremental artwork lookup across public storefronts:
+    /// - Skips App IDs already confirmed missing globally within the last 24 hours.
+    /// - Tier 1 (top 4 storefronts) queries up to 3 regions in parallel, streaming hits
+    ///   to `onBatch` immediately so 1 delisted app never stalls 49 healthy icons.
+    /// - Tier 2 queries remaining storefronts only for still-missing IDs (2-way parallel),
+    ///   backing off immediately on HTTP 429 without poisoning the negative cache.
+    static func artworkStreaming(
+        _ ids: [String],
+        store: StoreContext,
+        accountCountry: String? = nil,
+        fastCountriesOnly: Bool = false,
+        onBatch: (@Sendable ([String: URL]) async -> Void)? = nil,
+        onFastTierExhausted: (@Sendable (Set<String>) async -> Void)? = nil
+    ) async throws -> ArtworkStreamingResult {
+        let validIDs = Array(Set(ids.filter { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } })).sorted()
+        guard !validIDs.isEmpty else {
+            return ArtworkStreamingResult(found: [:], exhaustedMissing: [], rateLimited: false)
+        }
+        let cachedNegative = await ArtworkNegativeCache.shared.activeMissing(in: validIDs)
+        var remaining = Set(validIDs.filter { !cachedNegative.contains($0) })
+        if remaining.isEmpty {
+            if !cachedNegative.isEmpty { await onFastTierExhausted?(cachedNegative) }
+            return ArtworkStreamingResult(found: [:], exhaustedMissing: cachedNegative, rateLimited: false)
+        }
+
+        let countries = artworkCountries(selected: store.country, accountCountry: accountCountry)
+        let tier1 = Array(countries.prefix(4))
+        let tier2 = fastCountriesOnly ? [] : Array(countries.dropFirst(4))
+
+        var icons: [String: URL] = [:]
+        var firstError: Error?
+        var hadIncompleteError = false
+        var rateLimited = false
+
+        func runTier(_ tierCountries: [String], maxConcurrency: Int) async throws {
+            guard !tierCountries.isEmpty, !remaining.isEmpty else { return }
+            let queryIDs = Array(remaining).sorted()
+            let limit = max(1, min(maxConcurrency, tierCountries.count))
+            var iterator = tierCountries.makeIterator()
+
+            enum CountryOutcome: Sendable {
+                case success([String: URL])
+                case rateLimited(Error)
+                case failed(Error)
+            }
+
+            func fetchCountry(_ country: String, ids snapshot: [String]) async -> CountryOutcome {
+                do {
+                    let url = try endpoint("https://itunes.apple.com/lookup", items: [
+                        URLQueryItem(name: "id", value: snapshot.joined(separator: ",")),
+                        URLQueryItem(name: "country", value: country)
+                    ])
+                    let response = try await HTTPClient.shared.json(url) as? [String: Any]
+                    let idSet = Set(snapshot)
+                    var hits: [String: URL] = [:]
+                    for raw in response?["results"] as? [[String: Any]] ?? [] {
+                        let app = mapLookup(raw)
+                        if idSet.contains(app.id), let icon = app.iconURL {
+                            hits[app.id] = icon
+                        }
+                    }
+                    return .success(hits)
+                } catch let status as HTTPStatusError where status.code == 429 {
+                    return .rateLimited(status)
+                } catch {
+                    return .failed(error)
+                }
+            }
+
+            try await withThrowingTaskGroup(of: CountryOutcome.self) { group in
+                for _ in 0..<limit {
+                    if let country = iterator.next() {
+                        group.addTask { await fetchCountry(country, ids: queryIDs) }
+                    }
+                }
+                while let outcome = try await group.next() {
+                    try Task.checkCancellation()
+                    switch outcome {
+                    case .success(let hits):
+                        var delta: [String: URL] = [:]
+                        for (appID, url) in hits where icons[appID] == nil {
+                            icons[appID] = url
+                            delta[appID] = url
+                            remaining.remove(appID)
+                        }
+                        if !delta.isEmpty {
+                            await onBatch?(delta)
+                        }
+                    case .rateLimited(let error):
+                        rateLimited = true
+                        hadIncompleteError = true
+                        if firstError == nil { firstError = error }
+                        group.cancelAll()
+                        return
+                    case .failed(let error):
+                        hadIncompleteError = true
+                        if firstError == nil { firstError = error }
+                    }
+                    if remaining.isEmpty {
+                        group.cancelAll()
+                        return
+                    }
+                    if let country = iterator.next() {
+                        let nextIDs = Array(remaining).sorted()
+                        group.addTask { await fetchCountry(country, ids: nextIDs) }
+                    }
+                }
+            }
+        }
+
+        try await runTier(tier1, maxConcurrency: 3)
+        let afterFastMissing = cachedNegative.union(remaining)
+        if !afterFastMissing.isEmpty, !rateLimited {
+            await onFastTierExhausted?(afterFastMissing)
+        }
+        if !remaining.isEmpty, !rateLimited, !tier2.isEmpty {
+            try await runTier(tier2, maxConcurrency: 2)
+        }
+
+        if !icons.isEmpty {
+            await ArtworkNegativeCache.shared.clearFound(Array(icons.keys))
+        }
+        var exhausted = cachedNegative
+        if !fastCountriesOnly, !hadIncompleteError, !rateLimited, !remaining.isEmpty {
+            await ArtworkNegativeCache.shared.recordMissing(Array(remaining))
+            exhausted.formUnion(remaining)
+        }
+        if icons.isEmpty, cachedNegative.isEmpty, let firstError {
+            throw firstError
+        }
+        return ArtworkStreamingResult(found: icons, exhaustedMissing: exhausted, rateLimited: rateLimited)
     }
 
     /// Current listings for many App IDs at once: the lookup API takes a list.
@@ -349,16 +682,20 @@ enum StoreService {
         ids: [String],
         country: String,
         timeoutInterval: TimeInterval? = nil,
-        retryTransient: Bool? = nil
+        retryTransient: Bool? = nil,
+        chunkSize: Int = 100,
+        maxConcurrency: Int = 4
     ) async throws -> (apps: [String: StoreApp], nativeMac: Set<String>) {
         let ids = ids.filter { UInt64($0).map { $0 > 0 } == true }
-        let chunks = stride(from: 0, to: ids.count, by: 100).map { Array(ids[$0..<min($0 + 100, ids.count)]) }
+        let safeChunkSize = max(1, min(chunkSize, 100))
+        let safeConcurrency = max(1, min(maxConcurrency, 4))
+        let chunks = stride(from: 0, to: ids.count, by: safeChunkSize).map { Array(ids[$0..<min($0 + safeChunkSize, ids.count)]) }
         var found: [String: StoreApp] = [:]
         var nativeMac = Set<String>()
         // Large purchase lists: a few chunks at a time instead of one after another.
         try await withThrowingTaskGroup(of: [(app: StoreApp, mac: Bool)].self) { group in
             var pending = chunks.makeIterator()
-            for _ in 0..<4 {
+            for _ in 0..<safeConcurrency {
                 if let chunk = pending.next() {
                     group.addTask { try await lookupChunk(chunk, country: country, timeoutInterval: timeoutInterval, retryTransient: retryTransient) }
                 }
@@ -374,6 +711,163 @@ enum StoreService {
             }
         }
         return (found, nativeMac)
+    }
+
+    /// Verifies listing status for a user's full purchase library across storefronts.
+    /// Checks the account's primary storefront first, then sweeps major storefronts for
+    /// missing IDs so cross-region purchases (after switching Apple ID regions) or
+    /// region-exclusive apps are never misclassified as delisted. Chunks that fail due
+    /// to transient rate-limiting/network errors remain `.inconclusive` rather than
+    /// being falsely flagged `.delisted`.
+    struct OwnedListingsVerification: Sendable {
+        let statuses: [String: DelistedVerification]
+        let listedCountries: [String: String]
+        let primaryCleanlyProbed: Bool
+        let anySucceeded: Bool
+    }
+
+    static func verifyOwnedListings(
+        ids: [String],
+        primaryCountry: String,
+        secondaryCountry: String? = nil
+    ) async -> OwnedListingsVerification {
+        let validIDs = Array(Set(ids.filter { UInt64($0).map { $0 > 0 } == true })).sorted()
+        guard !validIDs.isEmpty else {
+            return OwnedListingsVerification(statuses: [:], listedCountries: [:], primaryCleanlyProbed: true, anySucceeded: true)
+        }
+
+        let normalizedPrimary = primaryCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var seenCountry = Set<String>()
+        let candidateCountries = ([normalizedPrimary, secondaryCountry ?? ""] + fallbackCountries + ["TR", "MO"])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+            .filter { !$0.isEmpty && seenCountry.insert($0).inserted }
+
+        var remaining = Set(validIDs)
+        var statuses: [String: DelistedVerification] = [:]
+        var listedCountries: [String: String] = [:]
+        var anySucceeded = false
+        var primaryCleanlyProbed = false
+        var hadUnrecoveredFailure = false
+
+        func probeCountry(_ country: String, targetIDs: [String]) async -> Bool {
+            let chunks = stride(from: 0, to: targetIDs.count, by: 50).map { Array(targetIDs[$0..<min($0 + 50, targetIDs.count)]) }
+            var countryHadFailure = false
+            // Process 2 chunks at a time to stay well below Apple's lookup rate limits.
+            var index = 0
+            while index < chunks.count {
+                guard !Task.isCancelled else { return false }
+                let batchEnd = min(index + 2, chunks.count)
+                let slice = Array(chunks[index..<batchEnd])
+                index = batchEnd
+                await withTaskGroup(of: (chunk: [String], rows: [(app: StoreApp, mac: Bool)]?, failed: Bool).self) { group in
+                    for chunk in slice {
+                        group.addTask {
+                            do {
+                                let rows = try await lookupChunk(chunk, country: country, timeoutInterval: 10, retryTransient: true)
+                                return (chunk, rows, false)
+                            } catch {
+                                if Task.isCancelled { return (chunk, nil, true) }
+                                // One extra gentle retry after a short pause for HTTP 429 bursts.
+                                try? await Task.sleep(nanoseconds: 700_000_000)
+                                guard !Task.isCancelled else { return (chunk, nil, true) }
+                                do {
+                                    let rows = try await lookupChunk(chunk, country: country, timeoutInterval: 10, retryTransient: true)
+                                    return (chunk, rows, false)
+                                } catch {
+                                    return (chunk, nil, true)
+                                }
+                            }
+                        }
+                    }
+                    for await result in group {
+                        if result.failed {
+                            countryHadFailure = true
+                        } else {
+                            anySucceeded = true
+                            for row in result.rows ?? [] {
+                                if remaining.remove(row.app.id) != nil {
+                                    statuses[row.app.id] = .listed
+                                    listedCountries[row.app.id] = country
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return !countryHadFailure
+        }
+
+        var failedCountries: [String] = []
+        for (index, country) in candidateCountries.enumerated() {
+            guard !remaining.isEmpty, !Task.isCancelled else { break }
+            var ok = await probeCountry(country, targetIDs: Array(remaining).sorted())
+            // Retry the account's primary storefront immediately before probing
+            // fallback storefronts so current-region apps are never mislabeled
+            // as other-region due to a transient rate-limit burst.
+            if index == 0 && !ok && !remaining.isEmpty && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if !Task.isCancelled {
+                    ok = await probeCountry(country, targetIDs: Array(remaining).sorted())
+                }
+            }
+            if index == 0 && ok {
+                primaryCleanlyProbed = true
+            }
+            if !ok, !Task.isCancelled {
+                failedCountries.append(country)
+            }
+        }
+        if candidateCountries.first == normalizedPrimary && remaining.isEmpty && !failedCountries.contains(normalizedPrimary) {
+            primaryCleanlyProbed = true
+        }
+
+        // Second pass only for storefronts that failed on the first sweep.
+        if !remaining.isEmpty, !failedCountries.isEmpty, !Task.isCancelled {
+            for country in failedCountries {
+                guard !remaining.isEmpty, !Task.isCancelled else { break }
+                let ok = await probeCountry(country, targetIDs: Array(remaining).sorted())
+                if !ok, !Task.isCancelled {
+                    hadUnrecoveredFailure = true
+                }
+            }
+        }
+
+        // Pure Apple TV listings are omitted by default iTunes lookup unless entity=tvSoftware is queried.
+        if !remaining.isEmpty, !Task.isCancelled {
+            let tvCountries = Array(candidateCountries.prefix(3))
+            for country in tvCountries where !remaining.isEmpty && !Task.isCancelled {
+                let tvChunks = stride(from: 0, to: remaining.count, by: 50).map { offset -> [String] in
+                    let sorted = Array(remaining).sorted()
+                    return Array(sorted[offset..<min(offset + 50, sorted.count)])
+                }
+                for chunk in tvChunks where !Task.isCancelled {
+                    if let tvURL = try? endpoint("https://itunes.apple.com/lookup", items: [
+                        URLQueryItem(name: "id", value: chunk.joined(separator: ",")),
+                        URLQueryItem(name: "country", value: country),
+                        URLQueryItem(name: "entity", value: "tvSoftware")
+                    ]), let tvRows = (try? await HTTPClient.shared.json(tvURL, timeoutInterval: 8, retryTransient: true) as? [String: Any])?["results"] as? [[String: Any]] {
+                        anySucceeded = true
+                        for row in tvRows {
+                            let id = plistString(row["trackId"])
+                            if remaining.remove(id) != nil {
+                                statuses[id] = .listed
+                                listedCountries[id] = country
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for id in remaining {
+            statuses[id] = (anySucceeded && !hadUnrecoveredFailure && !Task.isCancelled) ? .delisted : .inconclusive
+        }
+        return OwnedListingsVerification(
+            statuses: statuses,
+            listedCountries: listedCountries,
+            primaryCleanlyProbed: primaryCleanlyProbed,
+            anySucceeded: anySucceeded
+        )
     }
 
     enum DelistedVerification: Equatable, Sendable {
@@ -485,12 +979,50 @@ enum StoreService {
         var id: URL { url }
     }
 
+    /// Probes major global App Store storefronts to find where `appID` is currently listed.
+    static func probeAvailableRegions(
+        appID: String,
+        excluding: Set<String> = []
+    ) async -> [(country: String, app: StoreApp)] {
+        guard UInt64(appID).map({ $0 > 0 }) == true else { return [] }
+        let excluded = Set(excluding.map { $0.uppercased() })
+        let majorRegions = ["US", "CN", "HK", "TW", "JP", "KR", "GB", "SG", "CA", "AU", "DE", "FR", "TR", "IN", "NG", "BR"]
+            .filter { !excluded.contains($0) }
+        guard !majorRegions.isEmpty else { return [] }
+
+        var found: [String: StoreApp] = [:]
+        // Batch with bounded concurrency of 4 to avoid rate limiting.
+        let batchSize = 4
+        var index = 0
+        while index < majorRegions.count && !Task.isCancelled {
+            let slice = Array(majorRegions[index..<min(index + batchSize, majorRegions.count)])
+            index += batchSize
+            await withTaskGroup(of: (String, StoreApp?).self) { group in
+                for country in slice {
+                    group.addTask {
+                        let rows = (try? await lookupChunk([appID], country: country, timeoutInterval: 5, retryTransient: false)) ?? []
+                        return (country, rows.first?.app)
+                    }
+                }
+                for await (country, app) in group {
+                    if let app { found[country] = app }
+                }
+            }
+        }
+        return majorRegions.compactMap { code in
+            found[code].map { (country: code, app: $0) }
+        }
+    }
+
     /// Store page extras the detail page shows: screenshots for the chosen
     /// platform and the developer behind the app.
     struct ListingExtras {
         var screenshots: [Screenshot] = []
         var developerID: String?
         var developer = ""
+        var releaseNotes: String? = nil
+        var currentVersionReleaseDate: Date? = nil
+        var iconURL: URL? = nil
     }
 
     static func listingExtras(id: String, country: String, platform: AppPlatform) async throws -> ListingExtras? {
@@ -518,9 +1050,23 @@ enum StoreService {
         let developerID = plistString(row["artistId"])
         var seenShotURLs = Set<URL>()
         let uniqueShots = preferred.compactMap(screenshot).filter { seenShotURLs.insert($0.url).inserted }
+        let releaseNotesRaw = plistString(row["releaseNotes"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let releaseDate: Date? = {
+            let raw = plistString(row["currentVersionReleaseDate"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return nil }
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let parsed = iso.date(from: raw) { return parsed }
+            iso.formatOptions = [.withInternetDateTime]
+            return iso.date(from: raw)
+        }()
+        let artwork = icon(plistString(row["artworkUrl512"] ?? row["artworkUrl100"]))
         return ListingExtras(screenshots: Array(uniqueShots.prefix(10)),
                              developerID: developerID.isEmpty ? nil : developerID,
-                             developer: plistString(row["artistName"] ?? row["sellerName"]))
+                             developer: plistString(row["artistName"] ?? row["sellerName"]),
+                             releaseNotes: releaseNotesRaw.isEmpty ? nil : releaseNotesRaw,
+                             currentVersionReleaseDate: releaseDate,
+                             iconURL: artwork)
     }
 
     /// Other apps from the same developer for the chosen platform.
@@ -588,7 +1134,11 @@ enum StoreService {
                  currency: plistString(raw["currency"]).isEmpty ? nil : plistString(raw["currency"]),
                  rating: (raw["averageUserRating"] as? NSNumber)?.doubleValue ?? 0,
                  minimumOS: plistString(raw["minimumOsVersion"]),
-                 developerURL: MacInstallerService.safeWebsite(plistString(raw["sellerUrl"])))
+                 developerURL: MacInstallerService.safeWebsite(plistString(raw["sellerUrl"])),
+                 releaseNotes: {
+                     let notes = plistString(raw["releaseNotes"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                     return notes.isEmpty ? nil : notes
+                 }())
     }
 
     /// The lookup APIs return English genre names in every storefront.
@@ -619,12 +1169,52 @@ enum StoreService {
     /// Apple's CDN serves any size from the same path; some responses (the
     /// download dispatch, older lookups) link a 100 px rendition. Ask for 512 px.
     static func sharpArtwork(_ url: URL) -> URL {
-        guard let host = url.host?.lowercased(), host.hasSuffix(".mzstatic.com"),
-              url.path.contains("/image/thumb/") else { return url }
+        guard isResizableMzstaticArtwork(url) else { return url }
         let last = url.lastPathComponent
-        guard last.range(of: #"^\d+x\d+[a-z]*(-\d+)?\.(jpg|jpeg|png|webp)$"#, options: [.regularExpression, .caseInsensitive]) != nil,
-              let size = Int(last.prefix { $0.isNumber }), size < 512 else { return url }
+        guard let dot = last.lastIndex(of: ".") else { return url }
+        let stem = last[..<dot]
+        guard let xIndex = stem.firstIndex(where: { $0 == "x" || $0 == "X" }),
+              xIndex > stem.startIndex,
+              let width = Int(stem[..<xIndex]), width < 512 else { return url }
         return url.deletingLastPathComponent().appendingPathComponent("512x512bb.png")
+    }
+
+    /// Negotiates a right-sized compact WebP (or PNG) rendition directly from Apple's
+    /// `mzstatic.com` CDN (~13x-23x smaller than 512 PNG while preserving Alpha for macOS icons).
+    static func optimizedArtwork(_ url: URL, targetPixels: Int, preferWebP: Bool = true) -> URL {
+        guard isResizableMzstaticArtwork(url) else { return url }
+        let side = max(128, min(targetPixels, 512))
+        let ext = preferWebP ? "webp" : "png"
+        return url.deletingLastPathComponent().appendingPathComponent("\(side)x\(side)bb.\(ext)")
+    }
+
+    private static func isResizableMzstaticArtwork(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), host.hasSuffix(".mzstatic.com"),
+              url.path.contains("/image/thumb/") else { return false }
+        let last = url.lastPathComponent
+        guard let dot = last.lastIndex(of: ".") else { return false }
+        let ext = last[last.index(after: dot)...].lowercased()
+        guard ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" else { return false }
+        let stem = last[..<dot]
+        guard let xIndex = stem.firstIndex(where: { $0 == "x" || $0 == "X" }),
+              xIndex > stem.startIndex,
+              Int(stem[..<xIndex]) != nil else { return false }
+        let afterX = stem[stem.index(after: xIndex)...]
+        guard let firstAfterX = afterX.first, firstAfterX.isASCII, firstAfterX.isNumber else { return false }
+        // Confirm stem matches ^\d+x\d+[a-z]*(-\d+)?$ without NSRegularExpression overhead.
+        var idx = afterX.startIndex
+        while idx < afterX.endIndex && afterX[idx].isASCII && afterX[idx].isNumber { idx = afterX.index(after: idx) }
+        while idx < afterX.endIndex && afterX[idx].isASCII && afterX[idx].isLetter { idx = afterX.index(after: idx) }
+        if idx < afterX.endIndex {
+            guard afterX[idx] == "-" else { return false }
+            idx = afterX.index(after: idx)
+            guard idx < afterX.endIndex else { return false }
+            while idx < afterX.endIndex {
+                guard afterX[idx].isASCII && afterX[idx].isNumber else { return false }
+                idx = afterX.index(after: idx)
+            }
+        }
+        return true
     }
 }
 
@@ -752,8 +1342,15 @@ actor VersionService {
         var versions: [AppVersion]
         var complete: Bool? = nil
     }
-    private var cache = LocalResources.load([String: Cache].self, filename: LocalResources.versionsFilename) ?? [:]
+    private var cache: [String: Cache] = [:]
+    private var cacheLoaded = false
     private var cacheRevision = UUID()
+
+    private func ensureLoaded() {
+        guard !cacheLoaded else { return }
+        cacheLoaded = true
+        cache = LocalResources.load([String: Cache].self, filename: LocalResources.versionsFilename) ?? [:]
+    }
 
     private static func cacheKey(appID: String, enabledSources: [VersionSource]) -> String {
         let sourceKey = enabledSources.map { "\($0.name)|\($0.urlTemplate)|\($0.containerKey)|\($0.reverse)" }.joined(separator: ";")
@@ -761,6 +1358,7 @@ actor VersionService {
     }
 
     func cachedVersionMap(appID: String, sources: [VersionSource]) -> [String: String] {
+        ensureLoaded()
         let key = Self.cacheKey(appID: appID, enabledSources: sources.filter(\.enabled))
         guard let versions = cache[key]?.versions else { return [:] }
         var map: [String: String] = [:]
@@ -771,6 +1369,7 @@ actor VersionService {
     }
 
     func thirdParty(_ appID: String, sources: [VersionSource], force: Bool = false) async throws -> [AppVersion] {
+        ensureLoaded()
         guard !appID.isEmpty, appID.allSatisfy({ $0.isASCII && $0.isNumber }) else { throw ToolError.message(AppText.text("App ID 必须是数字")) }
         let enabled = sources.filter(\.enabled)
         guard !enabled.isEmpty else { throw ToolError.message(AppText.text("请在设置中启用至少一个版本来源")) }
@@ -848,6 +1447,7 @@ actor VersionService {
     /// Upgrades cached third-party version strings in place when a trustworthy
     /// storefront or Apple source resolves a higher-preference version number.
     func reconcile(appID: String, versionID: String, version: String, replaceDotless: Bool = false) {
+        ensureLoaded()
         let normalized = Self.sanitizedVersion(version, rejectingID: versionID)
         let incomingScore = Self.versionPreference(normalized, rejectingID: versionID)
         var changed = false
@@ -1230,6 +1830,7 @@ actor VersionService {
 
     func clearCache() throws {
         try LocalResources.save([String: Cache](), filename: LocalResources.versionsFilename)
+        cacheLoaded = true
         cacheRevision = UUID(); cache.removeAll()
     }
 }

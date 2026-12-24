@@ -81,6 +81,39 @@ public struct TFContext: Sendable {
     }
 }
 
+/// Pending Apple TestFlight Terms & Conditions returned by `/v1/session/authenticate`
+/// when `hasNewTermsAndConditions == true`.
+public struct TFTermsAndConditions: Sendable, Equatable, Codable {
+    public let versionID: String
+    public let contentText: String?
+
+    public init(versionID: String, contentText: String? = nil) {
+        self.versionID = versionID
+        self.contentText = contentText
+    }
+}
+
+/// A TestFlight app preview screenshot parsed from `GET /v1/apps/{appID}/screenshots`.
+public struct TFScreenshotAsset: Sendable, Hashable, Codable, Identifiable {
+    public var id: String { urlString }
+    public let urlString: String
+    public let width: Int
+    public let height: Int
+    public let platformType: String
+
+    public var aspect: Double {
+        guard width > 0, height > 0 else { return 0.5625 }
+        return Double(width) / Double(height)
+    }
+
+    public init(urlString: String, width: Int, height: Int, platformType: String) {
+        self.urlString = urlString
+        self.width = width
+        self.height = height
+        self.platformType = platformType
+    }
+}
+
 /// An authenticated TestFlight session. `id` is a bearer-like value: never logged.
 public struct TFSession: Sendable {
     public let id: String
@@ -91,11 +124,16 @@ public struct TFSession: Sendable {
     /// Store identity headers (AMD-M, store front, device model) that every signed call
     /// also has to carry.
     public let baseHeaders: [String: String]
-    public init(id: String, dsid: String, account: String = "", baseHeaders: [String: String] = [:]) {
+    /// Non-nil when Apple reports `hasNewTermsAndConditions == true` during authentication.
+    public var pendingTerms: TFTermsAndConditions?
+    public init(id: String, dsid: String, account: String = "",
+                baseHeaders: [String: String] = [:],
+                pendingTerms: TFTermsAndConditions? = nil) {
         self.id = id
         self.dsid = dsid
         self.account = account
         self.baseHeaders = baseHeaders
+        self.pendingTerms = pendingTerms
     }
 }
 
@@ -145,12 +183,14 @@ public struct TFPlatformBuild: Codable, Equatable, Hashable, Sendable, Identifia
     public let whatsNew: String?
     public let isIPadOnly: Bool
     public let isWatchOnly: Bool
+    public let hasPreviousBuilds: Bool?
 
     public init(platform: String, buildID: String, shortVersion: String, buildVersion: String,
                 expirationISO: String? = nil, releaseDateISO: String? = nil,
                 fileSizeBytes: Int64? = nil, fileSizeUncompressedBytes: Int64? = nil,
                 compatibilityStatement: String? = nil, whatsNew: String? = nil,
-                isIPadOnly: Bool = false, isWatchOnly: Bool = false) {
+                isIPadOnly: Bool = false, isWatchOnly: Bool = false,
+                hasPreviousBuilds: Bool? = nil) {
         self.platform = platform
         self.buildID = buildID
         self.shortVersion = shortVersion
@@ -163,6 +203,7 @@ public struct TFPlatformBuild: Codable, Equatable, Hashable, Sendable, Identifia
         self.whatsNew = whatsNew
         self.isIPadOnly = isIPadOnly
         self.isWatchOnly = isWatchOnly
+        self.hasPreviousBuilds = hasPreviousBuilds
     }
 
     public var id: String { "\(platform):\(buildID)" }
@@ -236,6 +277,9 @@ public struct TFAppDetail: Codable, Equatable, Sendable {
     /// All active platform builds advertised for this app (e.g. iOS + Apple TV + visionOS + macOS).
     public let platformBuilds: [TFPlatformBuild]?
     public let iconAsset: TFIconAsset?
+    /// True when populated by the single-app `/v3/accounts/{account}/apps/{appID}` endpoint
+    /// (as opposed to the bulk list endpoint, which may omit per-app fields like `shareUrl`).
+    public var detailHydrated: Bool?
     public let cachedAt: Date
 
     public init(appID: String, name: String, bundleID: String, developerName: String,
@@ -249,7 +293,7 @@ public struct TFAppDetail: Codable, Equatable, Sendable {
                 availability: TFAppAvailability? = nil,
                 incompatiblePlatforms: [String]? = nil,
                 platformBuilds: [TFPlatformBuild]? = nil,
-                iconAsset: TFIconAsset?, cachedAt: Date = Date()) {
+                iconAsset: TFIconAsset?, detailHydrated: Bool? = nil, cachedAt: Date = Date()) {
         self.appID = appID
         self.name = name
         self.bundleID = bundleID
@@ -273,6 +317,7 @@ public struct TFAppDetail: Codable, Equatable, Sendable {
         self.incompatiblePlatforms = incompatiblePlatforms
         self.platformBuilds = platformBuilds
         self.iconAsset = iconAsset
+        self.detailHydrated = detailHydrated
         self.cachedAt = cachedAt
     }
 
@@ -407,39 +452,46 @@ public enum TFLog {
         return base.appendingPathComponent("testflight.log")
     }
 
+    private static let writeQueue = DispatchQueue(label: "iPadn.tf-log", qos: .utility)
+
     public static func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.removeItem(at: fileURL)
+        writeQueue.async {
+            lock.lock()
+            defer { lock.unlock() }
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     public static func append(_ text: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        let line = "\(timeFormatter.string(from: Date())) \(TFRedaction.clean(text))\n"
-        guard let data = line.data(using: .utf8) else { return }
-        let url = fileURL
-        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int),
-           size > maxBytes,
-           let existing = try? Data(contentsOf: url) {
-            let tail = existing.suffix(keepTailBytes)
-            let trimmed: Data
-            if let nl = tail.firstIndex(of: 0x0A), tail.index(after: nl) < tail.endIndex {
-                trimmed = tail[tail.index(after: nl)...]
-            } else {
-                trimmed = Data(tail)
+        let now = Date()
+        writeQueue.async {
+            lock.lock()
+            defer { lock.unlock() }
+            let line = "\(timeFormatter.string(from: now)) \(TFRedaction.clean(text))\n"
+            guard let data = line.data(using: .utf8) else { return }
+            let url = fileURL
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int),
+               size > maxBytes,
+               let existing = try? Data(contentsOf: url) {
+                let tail = existing.suffix(keepTailBytes)
+                let trimmed: Data
+                if let nl = tail.firstIndex(of: 0x0A), tail.index(after: nl) < tail.endIndex {
+                    trimmed = tail[tail.index(after: nl)...]
+                } else {
+                    trimmed = Data(tail)
+                }
+                var rotated = Data(trimmed)
+                rotated.append(data)
+                try? rotated.write(to: url, options: .atomic)
+                return
             }
-            var rotated = Data(trimmed)
-            rotated.append(data)
-            try? rotated.write(to: url, options: .atomic)
-            return
-        }
-        if let handle = try? FileHandle(forWritingTo: url) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: url, options: .atomic)
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 }

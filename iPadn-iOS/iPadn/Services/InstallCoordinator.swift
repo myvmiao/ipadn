@@ -77,9 +77,14 @@ final class InstallCoordinator {
                                          reason: AppText.text("找不到安装包"),
                                          unavailableKind: .missingPackage)
             }
-            guard NativeInstaller.isSystemVersionSupported else {
+            guard NativeInstaller.isAvailable else {
                 return InstallCapability(available: false,
-                                         reason: AppText.text("原生安装需要 iOS 17.4 及以上系统"),
+                                         reason: AppText.text("安装服务尚未就绪"),
+                                         unavailableKind: .serviceNotReady)
+            }
+            guard NativeInstaller.isSystemVersionSupported || NativeInstaller.hasClassicPairingFile else {
+                return InstallCapability(available: false,
+                                         reason: AppText.text("原生安装需要 iOS 16.0 及以上系统"),
                                          unavailableKind: .unsupportedOS)
             }
             guard NativeInstaller.hasPairingFile else {
@@ -137,8 +142,13 @@ final class InstallCoordinator {
             }
             let signed = Self.signedSibling(of: package)
             do {
-                let name = signed.deletingPathExtension().lastPathComponent
-                let job = DownloadJob(app: StoreApp(id: bundleID, name: name, bundleID: bundleID, version: ""), status: .completed)
+                let fallbackName = signed.deletingPathExtension().lastPathComponent
+                let inspected = try? PackageService.inspect(signed)
+                let rawName = inspected?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedName = rawName.isEmpty ? fallbackName : rawName
+                let rawVersion = inspected?.version.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedVersion = rawVersion.isEmpty ? "1.0" : rawVersion
+                let job = DownloadJob(app: StoreApp(id: bundleID, name: resolvedName, bundleID: bundleID, version: resolvedVersion), status: .completed)
                 let installURL = try await installation.automaticInstallURL(job: job, file: signed)
                 let opened = await UIApplication.shared.open(installURL)
                 guard opened else {
@@ -187,7 +197,7 @@ final class InstallCoordinator {
             case "upload":
                 stage = AppText.text("安装包传输中断")
             case "install":
-                stage = AppText.text("安装阶段失败")
+                stage = native.localizedDescription
             default:
                 stage = AppText.text("安装失败")
             }

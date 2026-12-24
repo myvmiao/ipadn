@@ -38,9 +38,39 @@ final class AppleService: ObservableObject {
         if active?.hasValidSession != true { activeID = nil }
     }
 
+    /// Retries loading accounts from Keychain when launch occurred during a transient
+    /// lock or in-place upgrade handoff (zero overhead once accounts are loaded).
+    func reloadAccountsIfNeeded() {
+        guard accountStorageError != nil || accounts.isEmpty else { return }
+        do {
+            let loaded = try KeychainStore.load()
+            let hadStorageError = accountStorageError != nil
+            accountStorageError = nil
+            guard !loaded.isEmpty else { return }
+            accounts = loaded
+            let savedActive = LocalResources.defaults.string(forKey: LocalResources.activeAccount)
+            if let savedActive,
+               loaded.contains(where: { $0.id == savedActive && $0.hasValidSession }) {
+                activeID = savedActive
+            } else if hadStorageError,
+                      LocalResources.defaults.object(forKey: LocalResources.activeAccount) == nil,
+                      let firstValid = loaded.first(where: \.hasValidSession) {
+                activeID = firstValid.id
+                LocalResources.defaults.set(firstValid.id, forKey: LocalResources.activeAccount)
+            } else if active?.hasValidSession != true {
+                activeID = nil
+            }
+        } catch {
+            accountStorageError = error.localizedDescription
+        }
+    }
+
     /// Session cookies updated by store responses, by account, not yet saved.
     private var liveCookies: [String: String] = [:]
+    /// Read-only cookie header snapshots for diagnostic redaction (never leaves the device).
+    var liveCookieStringsForRedaction: [String] { Array(liveCookies.values) }
     private var commercePods: [String: String] = [:]
+    private var preferredDownloadEndpoints: [String: DownloadEndpoint] = [:]
     private var cookiesSavedAt = Date.distantPast
 
     func login(email: String, password: String, code: String, useCache: Bool) async throws {
@@ -114,6 +144,10 @@ final class AppleService: ObservableObject {
             loginDiagnostic = "stage=\(stage); cancelled"
             throw CancellationError()
         } catch {
+            if Task.isCancelled || isCancellation(error) {
+                loginDiagnostic = "stage=\(stage); cancelled"
+                throw CancellationError()
+            }
             if stage == "signing" || stage == "store-provisioning" {
                 loginDiagnostic = "stage=\(stage); " + AppleAuthentication.errorCode(error)
             }
@@ -164,7 +198,9 @@ final class AppleService: ObservableObject {
             throw ToolError.message(AppText.text("Apple 返回的登录凭据不完整，请重新登录"))
         }
         let address = info["address"] as? [String: Any] ?? [:]
-        let name = [plistString(address["firstName"]), plistString(address["lastName"])].filter { !$0.isEmpty }.joined(separator: " ")
+        let rawFirstName = plistString(address["firstName"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLastName = plistString(address["lastName"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = [rawFirstName, rawLastName].filter { !$0.isEmpty }.joined(separator: " ")
         let normalizedNewID = AppleAccount.normalizedIdentifier(id)
         let existingIndex = accounts.firstIndex { AppleAccount.normalizedIdentifier($0.id) == normalizedNewID }
         let existingAccount = existingIndex.map { accounts[$0] }
@@ -189,10 +225,18 @@ final class AppleService: ObservableObject {
         let resolvedStoreFront = StoreService.storefrontIdentifier(fullStore)
         let capturedPod = Self.capturePod(from: response, current: "")
         if !capturedPod.isEmpty { commercePods[resolvedDSID] = capturedPod }
-        let account = AppleAccount(id: id, name: name.isEmpty ? (existingAccount?.name.isEmpty == false ? existingAccount!.name : id) : name,
+        let bothEmpty = rawFirstName.isEmpty && rawLastName.isEmpty
+        let resolvedFirst = bothEmpty ? existingSameDSID?.firstName : (rawFirstName.isEmpty ? nil : rawFirstName)
+        let resolvedLast = bothEmpty ? existingSameDSID?.lastName : (rawLastName.isEmpty ? nil : rawLastName)
+        let rawCredit = plistString(raw["creditDisplay"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCredit: String? = !rawCredit.isEmpty ? rawCredit : (existingSameDSID?.creditDisplay ?? "")
+        let account = AppleAccount(id: id, name: name.isEmpty ? (existingSameDSID?.name.isEmpty == false ? existingSameDSID!.name : id) : name,
                                    password: password, cookie: cookie,
                                    dsid: resolvedDSID, passwordToken: passwordToken,
-                                   storeFront: resolvedStoreFront, fullStoreFront: fullStore)
+                                   storeFront: resolvedStoreFront, fullStoreFront: fullStore,
+                                   firstName: resolvedFirst, lastName: resolvedLast,
+                                   creditDisplay: resolvedCredit, creditUpdatedAt: Date(),
+                                   note: existingSameDSID?.note ?? (existingIndex.flatMap { accounts[$0].note }))
         var updated = accounts
         if let existingIndex {
             updated[existingIndex] = account
@@ -227,8 +271,15 @@ final class AppleService: ObservableObject {
         signer.clearCache()
     }
     func remove(_ id: String) throws {
+        let removed = accounts.first { $0.id == id }
         let updated = accounts.filter { $0.id != id }
         try KeychainStore.save(updated)
+        liveCookies.removeValue(forKey: id)
+        if let dsid = removed?.dsid, !dsid.isEmpty {
+            commercePods.removeValue(forKey: dsid)
+            let prefix = "\(dsid):"
+            preferredDownloadEndpoints = preferredDownloadEndpoints.filter { !$0.key.hasPrefix(prefix) }
+        }
         accounts = updated
         if activeID == id { select(nil) }
     }
@@ -387,6 +438,1067 @@ final class AppleService: ObservableObject {
         return refreshed
     }
 
+    enum AccountBalanceState: Equatable, Sendable {
+        case amount(String)
+        case none
+        case unavailable
+    }
+
+    struct AccountStatusCheckResult: Sendable {
+        let accountID: String
+        let displayName: String
+        let storeCountry: String?
+        let balance: AccountBalanceState
+        let checkedAt: Date
+    }
+
+    /// Manually verifies a single saved account's session and reads Apple's `creditDisplay`
+    /// balance without switching `activeID` or polling in the background.
+    func checkAccountStatus(_ account: AppleAccount, useCache: Bool) async throws -> AccountStatusCheckResult {
+        guard !account.password.isEmpty else {
+            throw AppleAuthError.reauthenticationRequired
+        }
+        return try await SAPSigner.$userInitiated.withValue(true) {
+            try await performSingleAccountStatusCheck(account, useCache: useCache)
+        }
+    }
+
+    private func performSingleAccountStatusCheck(_ account: AppleAccount, useCache: Bool) async throws -> AccountStatusCheckResult {
+        guard !loginInProgress else { throw ToolError.message(AppText.text("另一个账号正在验证，请稍后重试")) }
+        loginInProgress = true
+        defer { loginInProgress = false }
+
+        let deviceID = guid
+        let endpoint = try await AppleAuthentication.configuration(
+            guid: deviceID,
+            send: { try await HTTPClient.shared.request($0, headers: ["Accept": "application/xml"]) },
+            report: { _ in }
+        )
+        let body = try AppleLoginResponse.body(email: account.id, password: account.password, code: "", guid: deviceID)
+        let signature = try await signer.sign(body, guid: deviceID, useCache: useCache, cacheSignature: false)
+        var headers = ["Content-Type": "application/x-apple-plist",
+                       "X-Apple-ActionSignature": signature]
+        if let storefront = AppleLoginResponse.phoneNumberStorefront(account.id) {
+            headers["X-Apple-Store-Front"] = storefront
+        } else if !account.fullStoreFront.isEmpty {
+            headers["X-Apple-Store-Front"] = account.fullStoreFront
+        }
+        let (raw, response) = try await AppleAuthentication.withStoreProof(
+            endpoint: endpoint,
+            baseHeaders: headers,
+            loadProof: { try await self.signer.storeProofHeaders(guid: deviceID, useCache: useCache) },
+            provisionProof: { challenge in
+                try await self.signer.provisionStoreProof(challenge: challenge, guid: deviceID, useCache: useCache)
+            },
+            resetProof: { self.signer.resetStoreProof(guid: deviceID) },
+            execute: { headerProvider in
+                try await AppleAuthentication.authenticate(
+                    endpoint: endpoint, body: body,
+                    makeHeaders: { try await headerProvider(endpoint) },
+                    send: { url, body, headers in
+                        try await HTTPClient.shared.request(
+                            url, method: "POST", body: body, headers: headers,
+                            appleRedirects: true, authentication: true,
+                            refreshHeaders: headerProvider
+                        )
+                    },
+                    report: { _ in }
+                )
+            }
+        )
+        if let failure = AppleLoginResponse.failure(raw, submittedCode: false) {
+            throw failure
+        }
+
+        let rawCredit = plistString(raw["creditDisplay"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var cookieHeaders: [String: String] = [:]
+        for (key, value) in response.allHeaderFields { cookieHeaders[String(describing: key)] = String(describing: value) }
+        let cookies = response.url.map { HTTPCookie.cookies(withResponseHeaderFields: cookieHeaders, for: $0) } ?? []
+        let baseCookie = liveCookies[account.id] ?? account.cookie
+        let mergedFreshCookie = cookies.isEmpty ? baseCookie : Self.mergedCookie(baseCookie, with: cookies)
+        let freshToken = plistString(raw["passwordToken"])
+        let reportedDSID = plistString(raw["dsPersonId"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !account.dsid.isEmpty && !reportedDSID.isEmpty && account.dsid != reportedDSID {
+            throw ToolError.message(AppText.text("Apple 返回的登录凭据不完整，请重新登录"))
+        }
+        let freshDSID = reportedDSID.isEmpty ? account.dsid : reportedDSID
+        let setStore = response.value(forHTTPHeaderField: "X-Set-Apple-Store-Front")?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fullStore = !setStore.isEmpty ? setStore : (account.fullStoreFront.isEmpty ? account.storeFront : account.fullStoreFront)
+        let resolvedStoreFront = StoreService.storefrontIdentifier(fullStore)
+        let checkedAt = Date()
+
+        let effectiveToken = freshToken.isEmpty ? account.passwordToken : freshToken
+        var resolvedPod = Self.capturePod(from: response, current: commercePods[freshDSID] ?? "")
+        if resolvedPod.isEmpty, let cookiePod = Self.cookieValue(named: "itspod", in: mergedFreshCookie),
+           cookiePod.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            resolvedPod = cookiePod
+        }
+        if !resolvedPod.isEmpty { commercePods[freshDSID] = resolvedPod }
+
+        // Apple's `authenticate` plist often leaves `creditDisplay` empty even when an account
+        // holds store credit. Prefer Apple's structured, language-agnostic Commerce JSON/GraphQL
+        // APIs (`account/v1/summary/graphql`, `commerce/addFunds/info`, `account/stackable/paymentInfos`)
+        // with legacy `accountSummary` only as last-resort fallback.
+        let balanceState: AccountBalanceState
+        if case .amount(let formatted) = Self.classifyFormattedBalance(rawCredit) {
+            balanceState = .amount(formatted)
+        } else if let nestedCredit = Self.extractFormattedBalance(from: raw),
+                  case .amount(let formatted) = Self.classifyFormattedBalance(nestedCredit) {
+            balanceState = .amount(formatted)
+        } else {
+            let fetched = try await fetchAccountBalance(
+                dsid: freshDSID,
+                passwordToken: effectiveToken,
+                cookie: mergedFreshCookie,
+                storeFront: fullStore,
+                pod: resolvedPod,
+                guid: deviceID
+            )
+            if !fetched.pod.isEmpty { commercePods[freshDSID] = fetched.pod }
+            balanceState = fetched.state
+        }
+
+        let normalized = AppleAccount.normalizedIdentifier(account.id)
+        var resolvedDisplayName = account.name
+        if let idx = accounts.firstIndex(where: { AppleAccount.normalizedIdentifier($0.id) == normalized }) {
+            var updated = accounts
+            var entry = updated[idx]
+            if !entry.dsid.isEmpty && !freshDSID.isEmpty && entry.dsid != freshDSID {
+                throw ToolError.message(AppText.text("Apple 返回的登录凭据不完整，请重新登录"))
+            }
+            let latestCookie = liveCookies[entry.id] ?? entry.cookie
+            let finalCookie = cookies.isEmpty ? latestCookie : Self.mergedCookie(latestCookie, with: cookies)
+            if !finalCookie.isEmpty { entry.cookie = finalCookie }
+            if !freshToken.isEmpty { entry.passwordToken = freshToken }
+            if !resolvedStoreFront.isEmpty { entry.storeFront = resolvedStoreFront }
+            if !fullStore.isEmpty { entry.fullStoreFront = fullStore }
+            switch balanceState {
+            case .amount(let formatted):
+                entry.creditDisplay = formatted
+            case .none:
+                entry.creditDisplay = ""
+            case .unavailable:
+                break
+            }
+            entry.creditUpdatedAt = checkedAt
+            resolvedDisplayName = entry.name
+            updated[idx] = entry
+            try Task.checkCancellation()
+            try KeychainStore.save(updated)
+            liveCookies[entry.id] = nil
+            accounts = updated
+        }
+
+        return AccountStatusCheckResult(
+            accountID: account.id,
+            displayName: resolvedDisplayName,
+            storeCountry: StoreService.country(forStorefront: resolvedStoreFront),
+            balance: balanceState,
+            checkedAt: checkedAt
+        )
+    }
+
+    // MARK: - Gift Card / Promo Code Redemption (`POST /commerce/redeemCodeSrv`)
+
+    struct GiftCardRedeemResult: Sendable {
+        let accountID: String
+        let displayName: String
+        let storeCountry: String?
+        let message: String
+        let creditDisplay: String?
+        let balance: AccountBalanceState
+    }
+
+    enum GiftCardRedeemError: LocalizedError, Equatable {
+        case invalidCodeFormat
+        case requiresNationalID(String)
+        case rejected(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidCodeFormat:
+                return AppText.text("请输入有效的礼品卡或兑换码（8–32 位字母与数字）。")
+            case .requiresNationalID(let detail):
+                return detail.isEmpty
+                    ? AppText.text("Apple 要求先在系统 App Store 完成身份或账单信息验证后才能兑换此礼品卡。")
+                    : detail
+            case .rejected(let detail):
+                return detail.isEmpty ? AppText.text("兑换未成功，请核对兑换码或地区是否匹配。") : detail
+            }
+        }
+    }
+
+    nonisolated static func normalizeGiftCardCode(_ raw: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(raw.unicodeScalars.count)
+        for rawScalar in raw.unicodeScalars {
+            let v = rawScalar.value
+            // Fold full-width ASCII letters/digits/punctuation (e.g. from Chinese IME) to half-width.
+            let scalar: Unicode.Scalar
+            if v >= 0xFF01 && v <= 0xFF5E, let folded = Unicode.Scalar(v - 0xFEE0) {
+                scalar = folded
+            } else {
+                scalar = rawScalar
+            }
+            let sv = scalar.value
+            if sv <= 0x20 || (sv >= 0x7F && sv <= 0x9F) { continue }
+            if (sv >= 0x2000 && sv <= 0x200F) || (sv >= 0x2060 && sv <= 0x206F) || sv == 0xFEFF { continue }
+            if scalar.properties.isWhitespace { continue }
+            if scalar == "-" || scalar == "_" || scalar == "—" || scalar == "–" { continue }
+            out.append(scalar)
+        }
+        return String(out).uppercased()
+    }
+
+    /// Reproduces Apple's official App Store redeem client `encodedCode` field
+    /// (`<firstChar><length>_<base64(signed32JavaHash(code))>`).
+    nonisolated static func encodedGiftCardCode(_ code: String) -> String {
+        var hash: Int32 = 0
+        for unit in code.utf16 {
+            hash = (hash &<< 5) &- hash &+ Int32(unit)
+        }
+        if hash == 0 { return "0" }
+        let b64 = Data(String(hash).utf8).base64EncodedString()
+        guard let first = code.first else { return "0" }
+        return "\(first)\(code.count)_\(b64)"
+    }
+
+    private nonisolated static func sendBuyRedeemRequest(
+        body: Data,
+        dsid: String,
+        passwordToken: String,
+        initialCookie: String,
+        storeFront: String,
+        initialPod: String,
+        guid: String,
+        isReplay: Bool
+    ) async throws -> (data: Data, status: Int, cookie: String, pod: String) {
+        var activeCookie = initialCookie
+        var activePod = (initialPod.allSatisfy { $0.isASCII && $0.isNumber }) ? initialPod : ""
+        var hosts: [String] = []
+        if !activePod.isEmpty { hosts.append("p\(activePod)-buy.itunes.apple.com") }
+        hosts.append("buy.itunes.apple.com")
+
+        var lastError: Error?
+        var lastResponse: (data: Data, status: Int, cookie: String, pod: String)?
+        for host in hosts {
+            guard var currentURL = URL(string: "https://\(host)/commerce/redeemCodeSrv") else { continue }
+            do {
+                var finalData = Data()
+                var finalStatus = 0
+                for _ in 0..<5 {
+                    try Task.checkCancellation()
+                    var headers: [String: String] = [
+                        "Accept": "application/json",
+                        "Accept-Language": "en-US,en;q=0.9",
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "User-Agent": "AppStore/3.0 iOS/18.0 model/iPhone16,1 hwp/t8130 build/22A3354 (6; dt:320)",
+                        "X-Dsid": dsid,
+                        "iCloud-DSID": dsid,
+                        "X-Token": passwordToken,
+                        "X-Guid": guid,
+                    ]
+                    if isReplay {
+                        headers["Redeem-Replay-DSID"] = dsid
+                    }
+                    if !storeFront.isEmpty { headers["X-Apple-Store-Front"] = storeFront }
+                    if !activeCookie.isEmpty { headers["Cookie"] = activeCookie }
+
+                    let (data, resp) = try await HTTPClient.shared.rawRequest(
+                        currentURL,
+                        method: "POST",
+                        body: body,
+                        headers: headers,
+                        timeoutInterval: 25
+                    )
+                    activeCookie = Self.absorbResponseCookies(from: resp, into: activeCookie)
+                    let nextPod = Self.capturePod(from: resp, current: activePod)
+                    if !nextPod.isEmpty { activePod = nextPod }
+
+                    if [301, 302, 303, 307, 308].contains(resp.statusCode) {
+                        guard let location = resp.value(forHTTPHeaderField: "Location"),
+                              let next = URL(string: location, relativeTo: currentURL)?.absoluteURL,
+                              next.scheme?.lowercased() == "https",
+                              let nextHost = next.host?.lowercased(),
+                              nextHost == "itunes.apple.com" || nextHost.hasSuffix(".itunes.apple.com") else {
+                            break
+                        }
+                        currentURL = next
+                        continue
+                    }
+                    finalData = data
+                    finalStatus = resp.statusCode
+                    break
+                }
+                if finalStatus > 0 {
+                    lastResponse = (finalData, finalStatus, activeCookie, activePod)
+                    if (200..<300).contains(finalStatus) || finalStatus == 400 || finalStatus == 401 || finalStatus == 403 {
+                        return (finalData, finalStatus, activeCookie, activePod)
+                    }
+                }
+            } catch {
+                if isCancellation(error) || Task.isCancelled { throw CancellationError() }
+                lastError = error
+            }
+        }
+        if let lastResponse { return lastResponse }
+        throw lastError ?? ToolError.message(AppText.text("无法连接 Apple 兑换服务，请检查网络后重试。"))
+    }
+
+    private nonisolated static func parseRedeemPayload(_ data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            return plist
+        }
+        return nil
+    }
+
+    private nonisolated static func extractRedeemErrorDetails(from root: [String: Any]) -> (key: String?, message: String?) {
+        let errorKey = (root["errorMessageKey"] as? String)
+            ?? ((root["error"] as? [String: Any])?["errorMessageKey"] as? String)
+            ?? (root["failureType"] as? String)
+        let dialog = root["dialog"] as? [String: Any]
+        let candidates: [String?] = [
+            root["userPresentableErrorMessage"] as? String,
+            root["customerMessage"] as? String,
+            dialog?["explanation"] as? String,
+            dialog?["message"] as? String,
+            (root["error"] as? [String: Any])?["message"] as? String,
+            (root["error"] as? [String: Any])?["userPresentableErrorMessage"] as? String,
+            root["errorMessage"] as? String,
+            root["message"] as? String,
+        ]
+        let msg = candidates
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return (errorKey?.trimmingCharacters(in: .whitespacesAndNewlines), msg)
+    }
+
+    /// Detects when Apple's `/commerce/redeemCodeSrv` returns an HTTP 200 sign-in /
+    /// expired-session challenge (e.g. `failureType=2034` or a "Tap Continue and sign in
+    /// to redeem your code" dialog) so we can silently refresh credentials once and retry.
+    private nonisolated static func isRedeemSessionChallenge(
+        _ root: [String: Any],
+        errInfo: (key: String?, message: String?)
+    ) -> Bool {
+        if AppleAuthError.requiresReauthentication(root) { return true }
+        if let key = errInfo.key, !key.isEmpty {
+            if Self.isSessionExpiredFailure(key) { return true }
+            let lower = key.lowercased()
+            if lower.contains("signin") || lower.contains("badlogin") || lower.contains("password")
+                || lower.contains("auth") || lower.contains("token") || lower.contains("session") {
+                return true
+            }
+        }
+        if let action = root["action"] as? [String: Any],
+           let kind = (action["kind"] as? String)?.lowercased(),
+           kind.contains("auth") || kind.contains("signin") || kind.contains("login") {
+            return true
+        }
+        if let dialog = root["dialog"] as? [String: Any] {
+            if let okAction = dialog["okButtonAction"] as? [String: Any],
+               let kind = (okAction["kind"] as? String)?.lowercased(),
+               kind.contains("auth") || kind.contains("signin") || kind.contains("login") {
+                return true
+            }
+            if let defBtn = (dialog["defaultButton"] as? String)?.lowercased(),
+               defBtn == "ok",
+               let explanation = ((dialog["explanation"] as? String) ?? (dialog["message"] as? String))?.lowercased() {
+                if (explanation.contains("sign in") && explanation.contains("redeem"))
+                    || (explanation.contains("登录") && explanation.contains("兑换")) {
+                    return true
+                }
+            }
+        }
+        if let msg = errInfo.message?.lowercased() {
+            if (msg.contains("sign in") && msg.contains("redeem"))
+                || (msg.contains("登录") && msg.contains("兑换") && (msg.contains("继续") || msg.contains("轻敲") || msg.contains("轻点"))) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Redeems an App Store gift card or promo code directly into `account` via Apple's
+    /// official `/commerce/redeemCodeSrv` endpoint without switching the active download account
+    /// or system Apple ID. Never logs the raw gift card code.
+    func redeemGiftCard(code rawCode: String, for account: AppleAccount, useCache: Bool) async throws -> GiftCardRedeemResult {
+        guard !account.needsReauthentication else {
+            throw AppleAuthError.reauthenticationRequired
+        }
+        let code = Self.normalizeGiftCardCode(rawCode)
+        guard code.count >= 8, code.count <= 32,
+              code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            throw GiftCardRedeemError.invalidCodeFormat
+        }
+
+        let deviceID = guid
+        var workingAccount = accounts.first(where: { $0.id == account.id }) ?? account
+        var dsid = workingAccount.dsid
+        var token = workingAccount.passwordToken
+        var cookie = liveCookies[workingAccount.id] ?? workingAccount.cookie
+        var storeFront = workingAccount.fullStoreFront.isEmpty ? workingAccount.storeFront : workingAccount.fullStoreFront
+        var pod = commercePods[dsid] ?? Self.cookieValue(named: "itspod", in: cookie) ?? ""
+
+        // Ensure we have a live session before submitting a real monetary redemption.
+        if dsid.isEmpty || token.isEmpty {
+            _ = try await checkAccountStatus(workingAccount, useCache: useCache)
+            workingAccount = accounts.first(where: { $0.id == account.id }) ?? workingAccount
+            dsid = workingAccount.dsid
+            token = workingAccount.passwordToken
+            cookie = liveCookies[workingAccount.id] ?? workingAccount.cookie
+            storeFront = workingAccount.fullStoreFront.isEmpty ? workingAccount.storeFront : workingAccount.fullStoreFront
+            pod = commercePods[dsid] ?? Self.cookieValue(named: "itspod", in: cookie) ?? ""
+        }
+        guard !dsid.isEmpty, !token.isEmpty else {
+            throw AppleAuthError.reauthenticationRequired
+        }
+
+        func makeBody(isReplay: Bool) throws -> Data {
+            var payload: [String: Any] = [
+                "code": code,
+                "encodedCode": Self.encodedGiftCardCode(code),
+                "cameraRecognizedCode": false,
+                "response-content-type": "application/json",
+                "guid": deviceID,
+                "isSplitAccount": false,
+            ]
+            if isReplay {
+                payload["isReplay"] = true
+                payload["useiCloudDSID"] = ["showAuthDialog": true]
+            }
+            return try JSONSerialization.data(withJSONObject: payload)
+        }
+
+        var response = try await Self.sendBuyRedeemRequest(
+            body: try makeBody(isReplay: false),
+            dsid: dsid,
+            passwordToken: token,
+            initialCookie: cookie,
+            storeFront: storeFront,
+            initialPod: pod,
+            guid: deviceID,
+            isReplay: false
+        )
+        cookie = response.cookie
+        if !response.pod.isEmpty { pod = response.pod; commercePods[dsid] = pod }
+
+        var parsed = Self.parseRedeemPayload(response.data) ?? [:]
+        var errInfo = Self.extractRedeemErrorDetails(from: parsed)
+
+        // Refresh account credentials once on 401/403 OR an HTTP 200 Apple sign-in dialog
+        // (without switching activeID) and retry seamlessly.
+        let needsSessionRefresh = response.status == 401
+            || response.status == 403
+            || Self.isRedeemSessionChallenge(parsed, errInfo: errInfo)
+        if needsSessionRefresh, !workingAccount.password.isEmpty {
+            InstallLog.shared.add("gift-redeem: refreshing stale session (http=\(response.status) key=\(errInfo.key ?? "-"))")
+            _ = try await checkAccountStatus(workingAccount, useCache: useCache)
+            workingAccount = accounts.first(where: { $0.id == account.id }) ?? workingAccount
+            dsid = workingAccount.dsid
+            token = workingAccount.passwordToken
+            cookie = liveCookies[workingAccount.id] ?? workingAccount.cookie
+            storeFront = workingAccount.fullStoreFront.isEmpty ? workingAccount.storeFront : workingAccount.fullStoreFront
+            pod = commercePods[dsid] ?? Self.cookieValue(named: "itspod", in: cookie) ?? ""
+            response = try await Self.sendBuyRedeemRequest(
+                body: try makeBody(isReplay: false),
+                dsid: dsid,
+                passwordToken: token,
+                initialCookie: cookie,
+                storeFront: storeFront,
+                initialPod: pod,
+                guid: deviceID,
+                isReplay: false
+            )
+            cookie = response.cookie
+            if !response.pod.isEmpty { pod = response.pod; commercePods[dsid] = pod }
+            parsed = Self.parseRedeemPayload(response.data) ?? [:]
+            errInfo = Self.extractRedeemErrorDetails(from: parsed)
+        }
+
+        if response.status == 401 || response.status == 403 || Self.isRedeemSessionChallenge(parsed, errInfo: errInfo) {
+            InstallLog.shared.add("gift-redeem: http=\(response.status) auth-expired")
+            throw AppleAuthError.reauthenticationRequired
+        }
+
+        // Follow Apple's official WebKit2 replay flow once if requested.
+        if errInfo.key == "MZFinance.RedeemReplayNeeded.WebKit2" {
+            response = try await Self.sendBuyRedeemRequest(
+                body: try makeBody(isReplay: true),
+                dsid: dsid,
+                passwordToken: token,
+                initialCookie: cookie,
+                storeFront: storeFront,
+                initialPod: pod,
+                guid: deviceID,
+                isReplay: true
+            )
+            cookie = response.cookie
+            if !response.pod.isEmpty { pod = response.pod; commercePods[dsid] = pod }
+            parsed = Self.parseRedeemPayload(response.data) ?? [:]
+            errInfo = Self.extractRedeemErrorDetails(from: parsed)
+        }
+
+        let statusNum = (parsed["status"] as? NSNumber)?.intValue
+        let hasFailure = (statusNum != nil && statusNum != 0)
+            || (parsed["isSuccess"] as? Bool == false)
+            || (parsed["success"] as? Bool == false)
+            || (errInfo.key?.isEmpty == false)
+            || !(200..<300).contains(response.status)
+
+        InstallLog.shared.add("gift-redeem: http=\(response.status) status=\(statusNum.map(String.init) ?? "-") key=\(errInfo.key ?? "ok")")
+
+        if errInfo.key == "MZCommerce.RedeemRequiresNationalId" {
+            throw GiftCardRedeemError.requiresNationalID(errInfo.message ?? "")
+        }
+        if hasFailure {
+            if let key = errInfo.key, key.lowercased().contains("password") || key.lowercased().contains("auth") {
+                throw AppleAuthError.reauthenticationRequired
+            }
+            let detail = errInfo.message
+                ?? (errInfo.key.map { AppText.text("Apple 拒绝了本次兑换（\($0)）。") })
+                ?? AppText.text("Apple 拒绝了本次兑换（HTTP \(response.status)），请检查兑换码与账号地区是否一致。")
+            throw GiftCardRedeemError.rejected(detail)
+        }
+
+        // Redemption succeeded: extract updated balance from response or refresh via Commerce APIs.
+        let rawCredit = (parsed["creditDisplay"] as? String)
+            ?? ((parsed["addFundsResponse"] as? [String: Any])?["creditDisplay"] as? String)
+            ?? Self.extractFormattedBalance(from: parsed)
+        let balanceState: AccountBalanceState
+        if case .amount(let formatted) = Self.classifyFormattedBalance(rawCredit) {
+            balanceState = .amount(formatted)
+        } else {
+            let fetched = try await fetchAccountBalance(
+                dsid: dsid,
+                passwordToken: token,
+                cookie: cookie,
+                storeFront: storeFront,
+                pod: pod,
+                guid: deviceID
+            )
+            if !fetched.pod.isEmpty { commercePods[dsid] = fetched.pod }
+            balanceState = fetched.state
+        }
+
+        let normalizedID = AppleAccount.normalizedIdentifier(account.id)
+        var resolvedName = workingAccount.name
+        var creditText: String?
+        if let idx = accounts.firstIndex(where: { AppleAccount.normalizedIdentifier($0.id) == normalizedID }) {
+            var updated = accounts
+            var entry = updated[idx]
+            switch balanceState {
+            case .amount(let formatted):
+                entry.creditDisplay = formatted
+                creditText = formatted
+            case .none:
+                entry.creditDisplay = ""
+            case .unavailable:
+                break
+            }
+            entry.creditUpdatedAt = Date()
+            if !cookie.isEmpty { entry.cookie = cookie }
+            resolvedName = entry.name
+            updated[idx] = entry
+            try? KeychainStore.save(updated)
+            accounts = updated
+        }
+
+        let successMessage = (parsed["statusMessage"] as? String)
+            ?? (parsed["confirmationMessage"] as? String)
+            ?? (parsed["title"] as? String)
+            ?? AppText.text("礼品卡或代码已成功兑换到该账号。")
+
+        return GiftCardRedeemResult(
+            accountID: account.id,
+            displayName: resolvedName,
+            storeCountry: StoreService.country(forStorefront: storeFront),
+            message: successMessage,
+            creditDisplay: creditText,
+            balance: balanceState
+        )
+    }
+
+    private nonisolated static func cookieValue(named name: String, in cookieHeader: String) -> String? {
+        for part in cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
+            if key.caseInsensitiveCompare(name) == .orderedSame {
+                let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    /// Classifies a formatted currency string into `.amount` (contains any non-zero digit),
+    /// `.none` (explicit zero like "$0.00" / "¥0"), or `nil` (empty / not a numeric amount).
+    private nonisolated static func classifyFormattedBalance(_ raw: String?) -> AccountBalanceState? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              cleaned.count <= 32,
+              cleaned.contains(where: \.isNumber),
+              !cleaned.contains("/"),
+              !cleaned.lowercased().contains("http") else {
+            return nil
+        }
+        let hasNonZeroDigit = cleaned.unicodeScalars.contains { scalar in
+            scalar.value >= 49 && scalar.value <= 57 // ASCII '1'...'9'
+        }
+        return hasNonZeroDigit ? .amount(cleaned) : AccountBalanceState.none
+    }
+
+    private struct BalanceProbeOutcome: Sendable {
+        let state: AccountBalanceState
+        let cookie: String
+        let pod: String
+        let trace: String
+    }
+
+    private nonisolated static func sendBuyBalanceRequest(
+        pathAndQuery: String,
+        method: String,
+        body: Data? = nil,
+        accept: String = "application/json",
+        dsid: String,
+        passwordToken: String,
+        initialCookie: String,
+        storeFront: String,
+        initialPod: String,
+        guid: String
+    ) async throws -> (data: Data, status: Int, cookie: String, pod: String)? {
+        var activeCookie = initialCookie
+        var activePod = (initialPod.allSatisfy { $0.isASCII && $0.isNumber }) ? initialPod : ""
+        var hosts: [String] = []
+        if !activePod.isEmpty { hosts.append("p\(activePod)-buy.itunes.apple.com") }
+        hosts.append("buy.itunes.apple.com")
+
+        for host in hosts {
+            guard var currentURL = URL(string: "https://\(host)\(pathAndQuery)") else { continue }
+            do {
+                var finalData: Data?
+                var finalStatus = 0
+                for _ in 0..<5 {
+                    try Task.checkCancellation()
+                    var headers: [String: String] = [
+                        "Accept": accept,
+                        "Accept-Language": "en-US,en;q=0.9",
+                        "User-Agent": "AppStore/3.0 iOS/18.0 model/iPhone16,1 hwp/t8130 build/22A3354 (6; dt:320)",
+                        "X-Dsid": dsid,
+                        "iCloud-DSID": dsid,
+                        "X-Token": passwordToken,
+                        "X-Guid": guid,
+                    ]
+                    if !storeFront.isEmpty { headers["X-Apple-Store-Front"] = storeFront }
+                    if !activeCookie.isEmpty { headers["Cookie"] = activeCookie }
+                    if body != nil { headers["Content-Type"] = "application/json; charset=UTF-8" }
+
+                    let (data, resp) = try await HTTPClient.shared.rawRequest(
+                        currentURL,
+                        method: method,
+                        body: body,
+                        headers: headers,
+                        timeoutInterval: 20
+                    )
+                    activeCookie = Self.absorbResponseCookies(from: resp, into: activeCookie)
+                    let nextPod = Self.capturePod(from: resp, current: activePod)
+                    if !nextPod.isEmpty { activePod = nextPod }
+
+                    if [301, 302, 303, 307, 308].contains(resp.statusCode) {
+                        guard let location = resp.value(forHTTPHeaderField: "Location"),
+                              let next = URL(string: location, relativeTo: currentURL)?.absoluteURL,
+                              next.scheme?.lowercased() == "https",
+                              let nextHost = next.host?.lowercased(),
+                              nextHost == "itunes.apple.com" || nextHost.hasSuffix(".itunes.apple.com") else {
+                            finalData = nil
+                            finalStatus = 0
+                            break
+                        }
+                        currentURL = next
+                        continue
+                    }
+                    finalData = data
+                    finalStatus = resp.statusCode
+                    break
+                }
+                if let data = finalData, (200..<300).contains(finalStatus) {
+                    return (data, finalStatus, activeCookie, activePod)
+                }
+            } catch {
+                if isCancellation(error) || Task.isCancelled { throw CancellationError() }
+                continue
+            }
+        }
+        return nil
+    }
+
+    private func fetchAccountBalance(
+        dsid: String,
+        passwordToken: String,
+        cookie: String,
+        storeFront: String,
+        pod: String,
+        guid: String
+    ) async throws -> (state: AccountBalanceState, pod: String) {
+        let initialPod = (pod.allSatisfy { $0.isASCII && $0.isNumber }) ? pod : ""
+        var activeCookie = cookie
+        var activePod = initialPod
+        var confirmedZero = false
+        var trace: [String] = []
+
+        // Race Tier 1 (Account Settings GraphQL) and Tier 2 (Add Funds Info JSON) concurrently:
+        // returns immediately when either yields a positive balance, or returns `.none` once
+        // both settle with confirmed zero (avoiding sequential Tier 3/4 latency on 0-balance accounts).
+        let primaryOutcome: BalanceProbeOutcome? = await withTaskGroup(of: BalanceProbeOutcome.self) { group in
+            group.addTask {
+                let graphqlPayload: [String: Any] = [
+                    "query": "query requestAccountSummary { account { appleId country } payments { balance balanceWithFreeContentCredit } }"
+                ]
+                guard let body = try? JSONSerialization.data(withJSONObject: graphqlPayload),
+                      let res = try? await Self.sendBuyBalanceRequest(
+                        pathAndQuery: "/account/v1/summary/graphql",
+                        method: "POST",
+                        body: body,
+                        dsid: dsid,
+                        passwordToken: passwordToken,
+                        initialCookie: cookie,
+                        storeFront: storeFront,
+                        initialPod: initialPod,
+                        guid: guid
+                      ) else {
+                    return BalanceProbeOutcome(state: .unavailable, cookie: cookie, pod: initialPod, trace: "graphql=fail")
+                }
+                if let root = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any],
+                   let dataNode = root["data"] as? [String: Any],
+                   let payments = dataNode["payments"] as? [String: Any] {
+                    for candidate in [payments["balance"] as? String, payments["balanceWithFreeContentCredit"] as? String] {
+                        if case .amount(let formatted) = Self.classifyFormattedBalance(candidate) {
+                            return BalanceProbeOutcome(state: .amount(formatted), cookie: res.cookie, pod: res.pod, trace: "graphql=amount")
+                        }
+                    }
+                    let hasErrors = (root["errors"] as? [Any])?.isEmpty == false
+                    if !hasErrors, dataNode["account"] is [String: Any] {
+                        return BalanceProbeOutcome(state: .none, cookie: res.cookie, pod: res.pod, trace: "graphql=zero")
+                    }
+                    return BalanceProbeOutcome(state: .unavailable, cookie: res.cookie, pod: res.pod, trace: "graphql=partial")
+                }
+                return BalanceProbeOutcome(state: .unavailable, cookie: res.cookie, pod: res.pod, trace: "graphql=unparsed(\(res.status))")
+            }
+
+            group.addTask {
+                guard let res = try? await Self.sendBuyBalanceRequest(
+                    pathAndQuery: "/commerce/addFunds/info?guid=\(guid)",
+                    method: "GET",
+                    dsid: dsid,
+                    passwordToken: passwordToken,
+                    initialCookie: cookie,
+                    storeFront: storeFront,
+                    initialPod: initialPod,
+                    guid: guid
+                ) else {
+                    return BalanceProbeOutcome(state: .unavailable, cookie: cookie, pod: initialPod, trace: "addFunds=fail")
+                }
+                if let root = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any],
+                   let dataNode = root["data"] as? [String: Any],
+                   let attributes = dataNode["attributes"] as? [String: Any],
+                   let info = attributes["info"] as? [String: Any] {
+                    let formattedStr = (info["current-balance"] as? String)
+                        ?? (info["currentBalance"] as? String)
+                    if case .amount(let formatted) = Self.classifyFormattedBalance(formattedStr) {
+                        return BalanceProbeOutcome(state: .amount(formatted), cookie: res.cookie, pod: res.pod, trace: "addFunds=amount")
+                    }
+                    let rawNumber = (info["current-balance-raw"] as? NSNumber)?.doubleValue
+                        ?? (info["currentBalanceRaw"] as? NSNumber)?.doubleValue
+                    if let rawNumber {
+                        if rawNumber > 0.0001 {
+                            let currency = (info["currency-code-iso3a"] as? String)
+                                ?? (info["currencyCodeIso3a"] as? String) ?? ""
+                            let formatted = Self.formatCurrencyAmount(rawNumber, currencyCode: currency)
+                            return BalanceProbeOutcome(state: .amount(formatted), cookie: res.cookie, pod: res.pod, trace: "addFunds=raw-amount")
+                        }
+                        return BalanceProbeOutcome(state: .none, cookie: res.cookie, pod: res.pod, trace: "addFunds=zero")
+                    }
+                    return BalanceProbeOutcome(state: .unavailable, cookie: res.cookie, pod: res.pod, trace: "addFunds=no-raw")
+                }
+                return BalanceProbeOutcome(state: .unavailable, cookie: res.cookie, pod: res.pod, trace: "addFunds=unparsed(\(res.status))")
+            }
+
+            var bestZero: BalanceProbeOutcome?
+            var fallbackOutcome: BalanceProbeOutcome?
+            for await outcome in group {
+                trace.append(outcome.trace)
+                if !outcome.pod.isEmpty { activePod = outcome.pod }
+                if !outcome.cookie.isEmpty { activeCookie = outcome.cookie }
+                switch outcome.state {
+                case .amount:
+                    group.cancelAll()
+                    return outcome
+                case .none:
+                    bestZero = outcome
+                case .unavailable:
+                    fallbackOutcome = outcome
+                }
+            }
+            return bestZero ?? fallbackOutcome
+        }
+
+        try Task.checkCancellation()
+        if let primaryOutcome {
+            if case .amount(let formatted) = primaryOutcome.state {
+                InstallLog.shared.add("balance-check: \(trace.joined(separator: ","))")
+                return (.amount(formatted), activePod)
+            }
+            if case .none = primaryOutcome.state {
+                InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")) -> none")
+                return (.none, activePod)
+            }
+        }
+
+        // Tier 3: Official Apple Stackable Payment Infos JSON API (`storeCredit.formattedAmountForDisplay`).
+        if let res = try await Self.sendBuyBalanceRequest(
+            pathAndQuery: "/account/stackable/paymentInfos",
+            method: "GET",
+            dsid: dsid,
+            passwordToken: passwordToken,
+            initialCookie: activeCookie,
+            storeFront: storeFront,
+            initialPod: activePod,
+            guid: guid
+        ) {
+            activeCookie = res.cookie
+            if !res.pod.isEmpty { activePod = res.pod }
+            if let root = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any],
+               let dataNode = root["data"] as? [String: Any],
+               let attributes = dataNode["attributes"] as? [String: Any] {
+                if let storeCredit = attributes["storeCredit"] {
+                    if let display = (storeCredit as? [String: Any])?["formattedAmountForDisplay"] as? String,
+                       case .amount(let formatted) = Self.classifyFormattedBalance(display) {
+                        InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")),paymentInfos=amount")
+                        return (.amount(formatted), activePod)
+                    }
+                    if let nested = Self.extractFormattedBalance(from: storeCredit),
+                       case .amount(let formatted) = Self.classifyFormattedBalance(nested) {
+                        InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")),paymentInfos=nested-amount")
+                        return (.amount(formatted), activePod)
+                    }
+                }
+                if attributes["paymentInfos"] != nil || attributes["storefront"] != nil {
+                    confirmedZero = true
+                    trace.append("paymentInfos=zero")
+                }
+            } else {
+                trace.append("paymentInfos=unparsed(\(res.status))")
+            }
+        } else {
+            trace.append("paymentInfos=fail")
+        }
+
+        if confirmedZero {
+            InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")) -> none")
+            return (.none, activePod)
+        }
+
+        // Tier 4: Legacy WK1 HTML `accountSummary` fallback only if all modern JSON/GraphQL APIs failed.
+        try Task.checkCancellation()
+        if let res = try await Self.sendBuyBalanceRequest(
+            pathAndQuery: "/WebObjects/MZFinance.woa/wa/accountSummary?guid=\(guid)",
+            method: "GET",
+            accept: "text/html, application/xml, application/json;q=0.9, */*;q=0.8",
+            dsid: dsid,
+            passwordToken: passwordToken,
+            initialCookie: activeCookie,
+            storeFront: storeFront,
+            initialPod: activePod,
+            guid: guid
+        ) {
+            if !res.pod.isEmpty { activePod = res.pod }
+            if let json = try? JSONSerialization.jsonObject(with: res.data),
+               let found = Self.extractFormattedBalance(from: json),
+               case .amount(let formatted) = Self.classifyFormattedBalance(found) {
+                InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")),legacy=json-amount")
+                return (.amount(formatted), activePod)
+            }
+            if let plist = try? ApplePropertyList.dictionary(res.data),
+               let found = Self.extractFormattedBalance(from: plist),
+               case .amount(let formatted) = Self.classifyFormattedBalance(found) {
+                InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")),legacy=plist-amount")
+                return (.amount(formatted), activePod)
+            }
+            let html = String(decoding: res.data, as: UTF8.self)
+            if let found = Self.extractBalanceFromHTML(html),
+               case .amount(let formatted) = Self.classifyFormattedBalance(found) {
+                InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")),legacy=html-amount")
+                return (.amount(formatted), activePod)
+            }
+            if Self.isAuthenticatedAccountSummaryHTML(html) {
+                InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")),legacy=html-none")
+                return (.none, activePod)
+            }
+            trace.append("legacy=unauth(\(res.status))")
+        } else {
+            trace.append("legacy=fail")
+        }
+
+        InstallLog.shared.add("balance-check: \(trace.joined(separator: ",")) -> unavailable")
+        return (.unavailable, activePod)
+    }
+
+    private nonisolated static let formatterLock = NSLock()
+    private nonisolated(unsafe) static let rfcDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter
+    }()
+    private nonisolated(unsafe) static let isoDateFormatter = ISO8601DateFormatter()
+    private nonisolated(unsafe) static let currencyFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .currency
+        return formatter
+    }()
+
+    private nonisolated static func formatCurrencyAmount(_ amount: Double, currencyCode: String) -> String {
+        formatterLock.lock()
+        currencyFormatter.currencyCode = currencyCode.isEmpty ? nil : currencyCode
+        let formatted = currencyFormatter.string(from: NSNumber(value: amount))
+        formatterLock.unlock()
+        if let formatted, !formatted.isEmpty {
+            return formatted
+        }
+        return currencyCode.isEmpty
+            ? String(format: "%.2f", amount)
+            : "\(currencyCode) \(String(format: "%.2f", amount))"
+    }
+
+    /// Confirms the returned HTML is a genuine authenticated Apple Account Summary page
+    /// (not a sign-in prompt or error page) before reporting "no balance".
+    private nonisolated static func isAuthenticatedAccountSummaryHTML(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        // Reject login/password prompt pages even if their form action references `accountSummary`.
+        if lower.contains("type=\"password\"") || lower.contains("type='password'") || lower.contains("name=\"password\"") {
+            return false
+        }
+        let summaryMarkers = [
+            "payment information",
+            "manage payments",
+            "country/region",
+            "billing address",
+            "apple id summary",
+            "apple account summary",
+            "付款信息",
+            "付款方式",
+            "管理付款",
+            "国家或地区",
+            "账单寄送地址",
+            "付款資訊",
+            "國家或地區",
+            "帳單地址",
+            "お支払い情報",
+            "お支払い方法を管理",
+            "国または地域",
+            "결제 정보",
+            "국가 또는 지역",
+            "ödeme bilgileri",
+            "ülke/bölge",
+        ]
+        return summaryMarkers.contains { lower.contains($0) }
+    }
+
+    private nonisolated static func extractBalanceFromHTML(_ html: String) -> String? {
+        // Apple's `MZFinance.woa/wa/accountSummary` renders e.g.:
+        // `Apple Account Balance:\n ₺933,40 </p>` (or localized equivalents across regions).
+        let separator = #"(?:\s*(?:<[^>]+>\s*)*[:：]\s*(?:<[^>]+>\s*)*|\s*</[^>]+>\s*(?:<[^>]+>\s*)*)"#
+        let patterns = [
+            #"(?:Apple\s+(?:Account|ID)\s+Balance|Store\s+Credit|Account\s+Balance)"# + separator + #"([^<\r\n]+)"#,
+            #"(?:Apple\s*(?:账[户号]|帳[戶號]|ID)\s*(?:余额|餘額)|(?:账户|账号|帳戶|帳號|可用|商店)(?:余额|餘額|信用[额額]度)|Apple\s*(?:Account|ID)\s*の?残高|ストアクレジット|Apple\s*(?:계정|ID)\s*잔액|스토어\s*크레딧|Apple\s*(?:Hesabı|Kimliği)\s*Bakiyesi|Hesap\s*Bakiyesi|Solde\s+du\s+compte\s+Apple|Apple\s*Account-Guthaben|Saldo\s+(?:de\s+la\s+cuenta\s+de|da\s+Conta)\s+Apple|Баланс\s+(?:Аккаунта\s+Apple|Apple\s+ID))"# + separator + #"([^<\r\n]+)"#,
+            #""creditDisplay"\s*:\s*"([^"]+)""#,
+            #""creditBalanceDisplay"\s*:\s*"([^"]+)""#,
+            #""formattedBalance"\s*:\s*"([^"]+)""#,
+            #"<key>creditDisplay</key>\s*<string>([^<]+)</string>"#,
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+               let r = Range(match.range(at: 1), in: html) {
+                let raw = String(html[r])
+                    .replacingOccurrences(of: "&nbsp;", with: " ")
+                    .replacingOccurrences(of: "&amp;", with: "&")
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty,
+                   raw.count <= 28,
+                   raw.contains(where: \.isNumber),
+                   !raw.contains("/"),
+                   !raw.lowercased().contains("http"),
+                   raw.filter({ $0 == " " }).count <= 2 {
+                    return raw
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Recursively extracts Apple's formatted store credit string from JSON/plist responses.
+    /// Deliberately ignores raw numeric `creditBalance` IDs that map to storefront codes.
+    private nonisolated static func extractFormattedBalance(from object: Any, depth: Int = 0) -> String? {
+        guard depth < 6 else { return nil }
+        let preferredKeys = [
+            "creditDisplay",
+            "creditBalanceDisplay",
+            "formattedBalance",
+            "currentBalanceDisplay",
+            "accountBalanceDisplay",
+            "balanceDisplay",
+            "storeCreditDisplay",
+            "currentBalance",
+            "accountBalance",
+            "storeCreditBalance",
+        ]
+        if let dict = object as? [String: Any] {
+            for key in preferredKeys {
+                if let text = dict[key] as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, trimmed.contains(where: \.isNumber) {
+                        return trimmed
+                    }
+                }
+            }
+            // Also check `credit` / `balance` nested object `{ "display": "...", "formatted": "...", "value": ... }`.
+            for containerKey in ["credit", "balance", "storeCredit", "accountCredit", "accountSummary", "accountInfo", "data", "account"] {
+                if let nested = dict[containerKey],
+                   let found = extractFormattedBalance(from: nested, depth: depth + 1) {
+                    return found
+                }
+            }
+            // Generic nested dictionary scan for formatted display fields under balance-named nodes.
+            for (k, v) in dict where v is [String: Any] || v is [Any] {
+                if k.lowercased().contains("balance") || k.lowercased().contains("credit") || k.lowercased().contains("fund") || k.lowercased().contains("payment") {
+                    if let found = extractFormattedBalance(from: v, depth: depth + 1) {
+                        return found
+                    }
+                }
+            }
+        } else if let array = object as? [Any] {
+            for item in array {
+                if let found = extractFormattedBalance(from: item, depth: depth + 1) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
     func asset(appID: String, versionID: String?, store: StoreContext, useCache: Bool,
                allowLicenseAcquisition: Bool = true) async throws -> DownloadAsset {
         guard let identifier = UInt64(appID), identifier > 0,
@@ -414,11 +1526,12 @@ final class AppleService: ObservableObject {
             // Such requests still undergo strict package validation below.
         }
         var asset: DownloadAsset
+        let startEndpoint = preferredDownloadEndpoint(account: account, appID: appID)
         do {
             asset = try await fetchAsset(appID: appID, versionID: targetVersion, account: account,
                                          platform: store.platform,
                                          selectedCountry: allowLicenseAcquisition ? store.country : nil,
-                                         useCache: useCache, fallback: false, refreshed: false, purchased: false,
+                                         useCache: useCache, endpoint: startEndpoint, refreshed: false, purchased: false,
                                          allowLicenseAcquisition: allowLicenseAcquisition)
         } catch let error as ToolError where targetVersion == nil && store.platform.usesIOSStore
                     && error.localizedDescription == Self.noOfferMessage {
@@ -429,7 +1542,7 @@ final class AppleService: ObservableObject {
             asset = try await fetchAsset(appID: appID, versionID: latest, account: account,
                                          platform: store.platform,
                                          selectedCountry: allowLicenseAcquisition ? store.country : nil,
-                                         useCache: useCache, fallback: false, refreshed: false, purchased: false,
+                                         useCache: useCache, endpoint: startEndpoint, refreshed: false, purchased: false,
                                          allowLicenseAcquisition: allowLicenseAcquisition)
         }
         let reported = asset.platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -442,7 +1555,7 @@ final class AppleService: ObservableObject {
                 if let alternate = try? await fetchAsset(appID: appID, versionID: targetVersion,
                     account: account, platform: store.platform,
                     selectedCountry: allowLicenseAcquisition ? store.country : nil,
-                    useCache: useCache, fallback: true,
+                    useCache: useCache, endpoint: .redownload,
                     refreshed: false, purchased: false,
                     allowLicenseAcquisition: allowLicenseAcquisition),
                    alternate.platform.isEmpty || tvPlatforms.contains(alternate.platform.lowercased()) {
@@ -466,29 +1579,234 @@ final class AppleService: ObservableObject {
         return asset
     }
 
+    /// Best-effort artwork URL lookup for an already-owned delisted app via its
+    /// authenticated download ticket. Never refreshes credentials, never triggers
+    /// 2FA, and never acquires a license.
+    func ticketArtworkURL(appID: String, useCache: Bool) async -> URL? {
+        guard let identifier = UInt64(appID), identifier > 0,
+              appID.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let account = active, !account.dsid.isEmpty else { return nil }
+        guard let asset = try? await fetchAsset(
+            appID: appID,
+            versionID: nil,
+            account: account,
+            platform: .iOS,
+            selectedCountry: nil,
+            useCache: useCache,
+            endpoint: .entDownload,
+            refreshed: true,
+            purchased: false,
+            allowLicenseAcquisition: false
+        ) else { return nil }
+        return asset.app.iconURL
+    }
+
+    private enum DownloadEndpoint: Equatable {
+        case entDownload
+        case volumeStore
+        case redownload
+        case updateProduct
+        case backgroundUpdate
+
+        var stage: String {
+            switch self {
+            case .entDownload: return "download"
+            case .volumeStore: return "download-volume"
+            case .redownload: return "download-redownload"
+            case .updateProduct: return "download-update"
+            case .backgroundUpdate: return "download-fallback"
+            }
+        }
+
+        var versionKey: String {
+            switch self {
+            case .entDownload, .volumeStore: return "externalVersionId"
+            case .redownload, .updateProduct, .backgroundUpdate: return "appExtVrsId"
+            }
+        }
+
+        var nextFallback: DownloadEndpoint? {
+            switch self {
+            case .entDownload: return .volumeStore
+            case .volumeStore: return .redownload
+            case .redownload: return .updateProduct
+            case .updateProduct: return .backgroundUpdate
+            case .backgroundUpdate: return nil
+            }
+        }
+    }
+
+    private func preferredDownloadEndpoint(account: AppleAccount, appID: String) -> DownloadEndpoint {
+        guard !account.dsid.isEmpty else { return .entDownload }
+        return preferredDownloadEndpoints["\(account.dsid):\(appID)"] ?? .entDownload
+    }
+
+    private func rememberPreferredDownloadEndpoint(_ endpoint: DownloadEndpoint, account: AppleAccount, appID: String) {
+        guard !account.dsid.isEmpty, endpoint != .entDownload else { return }
+        if preferredDownloadEndpoints.count >= 256 { preferredDownloadEndpoints.removeAll() }
+        preferredDownloadEndpoints["\(account.dsid):\(appID)"] = endpoint
+    }
+
+    private func downloadEndpointURL(_ endpoint: DownloadEndpoint, account: AppleAccount, guid: String) -> URL {
+        let base: String
+        switch endpoint {
+        case .entDownload:
+            base = "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download"
+        case .volumeStore:
+            base = volumeStoreDownloadURL(for: account).absoluteString
+        case .redownload:
+            base = "https://downloaddispatch.itunes.apple.com/r/redownload"
+        case .updateProduct:
+            base = "https://downloaddispatch.itunes.apple.com/up/updateProduct"
+        case .backgroundUpdate:
+            base = "https://downloaddispatch.itunes.apple.com/up/backgroundUpdateProduct"
+        }
+        return URL(string: base + "?guid=" + guid)!
+    }
+
+    nonisolated static func normalizedDownloadFailure(_ raw: [String: Any]) -> String {
+        let items = raw["songList"] as? [[String: Any]] ?? []
+        var failure = plistString(raw["failureType"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if failure.isEmpty && items.isEmpty,
+           let metrics = raw["metrics"] as? [String: Any] {
+            failure = plistString(metrics["messageCode"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !items.isEmpty || !failure.isEmpty {
+            return failure
+        }
+        let message = plistString(raw["customerMessage"])
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        let lower = message.lowercased()
+        if lower == "sign in to the itunes store" || lower == "sign-in required" {
+            return "2042"
+        }
+        let unavailable = "Redownload Unavailable with This Apple Account"
+        let dialog = raw["dialog"] as? [String: Any]
+        let dialogMessage = plistString(dialog?["message"])
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        let dialogExplanation = plistString(dialog?["explanation"])
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        if message == unavailable ||
+            (dialogMessage == unavailable &&
+             dialogExplanation == "This redownload is not available for this Apple Account either because it was bought by a different user or the item was refunded or cancelled.") {
+            return "9610"
+        }
+        return ""
+    }
+
+    nonisolated static func isUnavailableDownloadResponse(_ raw: [String: Any], normalizedFailure: String) -> Bool {
+        guard normalizedFailure.isEmpty else { return false }
+        let items = raw["songList"] as? [[String: Any]] ?? []
+        guard items.isEmpty else { return false }
+        let message = plistString(raw["customerMessage"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return message == "no longer available" || message.hasSuffix(" no longer available")
+    }
+
     private func fetchAsset(appID: String, versionID: String?, account: AppleAccount,
                             platform: AppPlatform, selectedCountry: String?,
-                            useCache: Bool, fallback: Bool, refreshed: Bool, purchased: Bool,
+                            useCache: Bool, endpoint: DownloadEndpoint, refreshed: Bool, purchased: Bool,
                             allowLicenseAcquisition: Bool,
-                            postPurchaseRetries: Int = 0) async throws -> DownloadAsset {
+                            postPurchaseRetries: Int = 0,
+                            sawForbidden: Bool = false) async throws -> DownloadAsset {
         guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
-        let root = fallback ? "https://downloaddispatch.itunes.apple.com/up/backgroundUpdateProduct" :
-            "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download"
-        var payload: [String: Any] = ["guid": guid, "salableAdamId": NSNumber(value: UInt64(appID) ?? 0), "serialNumber": "0"]
-        if let versionID = versionID {
-            payload[fallback ? "appExtVrsId" : "externalVersionId"] = versionID
+        let deviceID = guid
+        var effectiveVersionID = versionID
+        if effectiveVersionID == nil,
+           platform.usesIOSStore,
+           endpoint == .redownload || endpoint == .updateProduct,
+           let country = StoreService.country(forStorefront: account.storeFront) {
+            effectiveVersionID = await StoreService.latestIOSVersionID(appID, bundleID: "", country: country, platform: platform)
+            try Task.checkCancellation()
         }
-        if !fallback {
+        if endpoint == .updateProduct, effectiveVersionID == nil {
+            if let next = endpoint.nextFallback {
+                return try await fetchAsset(
+                    appID: appID, versionID: versionID, account: account,
+                    platform: platform, selectedCountry: selectedCountry,
+                    useCache: useCache, endpoint: next, refreshed: refreshed, purchased: purchased,
+                    allowLicenseAcquisition: allowLicenseAcquisition,
+                    postPurchaseRetries: postPurchaseRetries, sawForbidden: sawForbidden
+                )
+            }
+        }
+        var payload: [String: Any]
+        let serial = MacPackageOffer.serialNumber(guid: deviceID) ?? "0"
+        if endpoint == .entDownload {
             guard !account.dsid.isEmpty else { throw ToolError.message(AppText.text("登录已过期，请重新登录")) }
-            let kbsync = try await signer.kbsync(guid: guid, dsid: account.dsid, useCache: useCache)
-            // Node plist builder in the supplied source emits the returned Base64 as a string.
-            payload["kbsync"] = kbsync
+            let kbsync = try await signer.kbsync(guid: deviceID, dsid: account.dsid, useCache: useCache)
+            // Match ipatool's ent/download payload (string Adam ID, derived serial, creditDisplay, kbsync).
+            // Using a derived serial + kbsync also ensures Apple mints a classic account-bound `sinf`
+            // (decryptable via FairPlay) instead of a non-personalized `UUID` universal SINF.
+            payload = [
+                "creditDisplay": "",
+                "guid": deviceID,
+                "kbsync": kbsync,
+                "salableAdamId": appID,
+                "serialNumber": serial
+            ]
+        } else {
+            payload = [
+                "creditDisplay": "",
+                "guid": deviceID,
+                "salableAdamId": NSNumber(value: UInt64(appID) ?? 0),
+                "serialNumber": endpoint == .volumeStore ? serial : "0"
+            ]
+            if endpoint == .volumeStore, !account.dsid.isEmpty,
+               let kbsync = try? await signer.kbsync(guid: deviceID, dsid: account.dsid, useCache: useCache) {
+                payload["kbsync"] = kbsync
+            }
         }
-        let requestURL = URL(string: root + "?guid=" + guid)!
-        let (raw, response) = try await storePlist(requestURL,
-            body: HTTPClient.encodePlist(payload), headers: authHeaders(account), guid: guid, useCache: useCache)
-        let failure = plistString(raw["failureType"])
-        let stage = fallback ? "download-fallback" : "download"
+        if let effectiveVersionID {
+            payload[endpoint.versionKey] = effectiveVersionID
+        }
+        try Task.checkCancellation()
+        guard let live = active, live.id == account.id, live.dsid == account.dsid, guid == deviceID,
+              live.storeFront == account.storeFront else {
+            throw ToolError.message(AppText.text("账号已切换，请重新执行下载"))
+        }
+        var headers = authHeaders(live)
+        headers["Content-Type"] = endpoint == .entDownload
+            ? "application/x-www-form-urlencoded; charset=utf-8"
+            : "application/x-apple-plist"
+        let requestURL = downloadEndpointURL(endpoint, account: live, guid: deviceID)
+        let stage = endpoint.stage
+        let raw: [String: Any], response: HTTPURLResponse
+        do {
+            (raw, response) = try await storePlist(requestURL,
+                body: HTTPClient.encodePlist(payload), headers: headers, guid: deviceID, useCache: useCache)
+        } catch let error as HTTPStatusError {
+            let nextSawForbidden = sawForbidden || error.code == 403
+            if (error.code == 403 || error.code == 404 || error.code == 500),
+               let next = endpoint.nextFallback {
+                return try await fetchAsset(
+                    appID: appID, versionID: effectiveVersionID ?? versionID, account: live,
+                    platform: platform, selectedCountry: selectedCountry,
+                    useCache: useCache, endpoint: next, refreshed: refreshed, purchased: purchased,
+                    allowLicenseAcquisition: allowLicenseAcquisition,
+                    postPurchaseRetries: postPurchaseRetries, sawForbidden: nextSawForbidden
+                )
+            }
+            if nextSawForbidden, platform.usesIOSStore, allowLicenseAcquisition,
+               let country = StoreService.country(forStorefront: live.storeFront) {
+                let current = await StoreService.catalogVersion(appID, bundleID: "", country: country,
+                                                                platform: platform, arcadeOnly: true)
+                try Task.checkCancellation()
+                if current != nil {
+                    guard let stillLive = active, stillLive.id == account.id, stillLive.dsid == account.dsid,
+                          stillLive.storeFront == account.storeFront else {
+                        throw ToolError.message(AppText.text("账号已切换，请重新执行下载"))
+                    }
+                    throw ArcadeDownloadDenied()
+                }
+            }
+            throw error
+        }
+        let failure = Self.normalizedDownloadFailure(raw)
         if AppleAuthError.requiresReauthentication(raw) {
             RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: stage)
             throw AppleAuthError.reauthenticationRequired
@@ -510,9 +1828,9 @@ final class AppleService: ObservableObject {
             }
             return try await fetchAsset(appID: appID, versionID: versionID, account: refreshedAccount,
                 platform: platform, selectedCountry: selectedCountry,
-                useCache: useCache, fallback: fallback, refreshed: true, purchased: purchased,
+                useCache: useCache, endpoint: endpoint, refreshed: true, purchased: purchased,
                 allowLicenseAcquisition: allowLicenseAcquisition,
-                postPurchaseRetries: postPurchaseRetries)
+                postPurchaseRetries: postPurchaseRetries, sawForbidden: sawForbidden)
         }
         if Self.shouldAcquireLicense(failure: failure, purchased: purchased,
                                      allowLicenseAcquisition: allowLicenseAcquisition) {
@@ -524,7 +1842,7 @@ final class AppleService: ObservableObject {
                                                           selectedCountry: selectedCountry, useCache: useCache)
             return try await fetchAsset(appID: appID, versionID: versionID, account: updatedAccount,
                 platform: platform, selectedCountry: selectedCountry,
-                useCache: useCache, fallback: fallback, refreshed: refreshed, purchased: true,
+                useCache: useCache, endpoint: .entDownload, refreshed: refreshed, purchased: true,
                 allowLicenseAcquisition: allowLicenseAcquisition,
                 postPurchaseRetries: Self.maxPostPurchaseRetries)
         }
@@ -536,12 +1854,20 @@ final class AppleService: ObservableObject {
             guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
             return try await fetchAsset(appID: appID, versionID: versionID, account: account,
                 platform: platform, selectedCountry: selectedCountry,
-                useCache: useCache, fallback: fallback, refreshed: refreshed, purchased: true,
+                useCache: useCache, endpoint: endpoint, refreshed: refreshed, purchased: true,
                 allowLicenseAcquisition: allowLicenseAcquisition,
-                postPurchaseRetries: postPurchaseRetries - 1)
+                postPurchaseRetries: postPurchaseRetries - 1, sawForbidden: sawForbidden)
         }
         // Viewing a version list never claims a license; say what is missing.
         if failure == "9610" && !allowLicenseAcquisition { throw AppleLicenseError.notOwned }
+        if Self.isUnavailableDownloadResponse(raw, normalizedFailure: failure),
+           let next = endpoint.nextFallback {
+            return try await fetchAsset(appID: appID, versionID: effectiveVersionID ?? versionID, account: live,
+                platform: platform, selectedCountry: selectedCountry,
+                useCache: useCache, endpoint: next, refreshed: refreshed, purchased: purchased,
+                allowLicenseAcquisition: allowLicenseAcquisition,
+                postPurchaseRetries: postPurchaseRetries, sawForbidden: sawForbidden)
+        }
         if allowLicenseAcquisition,
            let regionalError = await diagnoseStorefrontFailure(failure, appID: appID, platform: platform,
                                                                account: account, selectedCountry: selectedCountry) {
@@ -559,21 +1885,31 @@ final class AppleService: ObservableObject {
                 guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
                 return try await fetchAsset(appID: appID, versionID: versionID, account: account,
                     platform: platform, selectedCountry: selectedCountry,
-                    useCache: useCache, fallback: fallback, refreshed: refreshed, purchased: true,
+                    useCache: useCache, endpoint: endpoint, refreshed: refreshed, purchased: true,
                     allowLicenseAcquisition: allowLicenseAcquisition,
-                    postPurchaseRetries: postPurchaseRetries - 1)
+                    postPurchaseRetries: postPurchaseRetries - 1, sawForbidden: sawForbidden)
             }
-            if !fallback {
-                return try await fetchAsset(appID: appID, versionID: versionID, account: account,
+            if let next = endpoint.nextFallback {
+                return try await fetchAsset(appID: appID, versionID: effectiveVersionID ?? versionID, account: live,
                     platform: platform, selectedCountry: selectedCountry,
-                    useCache: useCache, fallback: true, refreshed: refreshed, purchased: purchased,
-                    allowLicenseAcquisition: allowLicenseAcquisition)
+                    useCache: useCache, endpoint: next, refreshed: refreshed, purchased: purchased,
+                    allowLicenseAcquisition: allowLicenseAcquisition,
+                    sawForbidden: sawForbidden)
+            }
+            if sawForbidden, platform.usesIOSStore, allowLicenseAcquisition,
+               let country = StoreService.country(forStorefront: live.storeFront),
+               await StoreService.catalogVersion(appID, bundleID: "", country: country,
+                                                 platform: platform, arcadeOnly: true) != nil {
+                throw ArcadeDownloadDenied()
             }
             throw ToolError.message(Self.noOfferMessage)
         }
         guard let url = URL(string: plistString(song["URL"])), url.scheme == "https",
               var metadata = song["metadata"] as? [String: Any] else { throw ToolError.message(AppText.text("暂时无法下载，请稍后重试")) }
         guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
+        if endpoint != .entDownload {
+            rememberPreferredDownloadEndpoint(endpoint, account: live, appID: appID)
+        }
         metadata = Self.purchaseMetadata(metadata, account: account, appID: appID,
                                          purchaseDate: song["purchaseDate"] as? Date ?? Date())
         let externalID = plistString(metadata["softwareVersionExternalIdentifier"])
@@ -624,28 +1960,101 @@ final class AppleService: ObservableObject {
         guard let app = UInt64(appID), app > 0, UInt64(versionID).map({ $0 > 0 }) == true else {
             throw ToolError.message(AppText.text("版本 ID 只能包含数字"))
         }
-        let kbsync = try await signer.kbsync(guid: guid, dsid: account.dsid, useCache: useCache)
-        let payload: [String: Any] = ["guid": guid, "salableAdamId": NSNumber(value: app), "serialNumber": "0",
-                                      "externalVersionId": versionID, "kbsync": kbsync]
-        let endpoint = URL(string: "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=" + guid)!
-        let (raw, response) = try await storePlist(
-            endpoint,
-            body: HTTPClient.encodePlist(payload), headers: authHeaders(account), guid: guid, useCache: useCache)
-        let failure = plistString(raw["failureType"])
+        let deviceID = guid
+        let start = preferredDownloadEndpoint(account: account, appID: appID)
+        return try await fetchVersionTicketDetails(
+            appID: appID, appNumber: app, versionID: versionID,
+            account: account, deviceID: deviceID, useCache: useCache,
+            endpoint: start
+        )
+    }
+
+    private func fetchVersionTicketDetails(appID: String, appNumber: UInt64, versionID: String,
+                                           account: AppleAccount, deviceID: String, useCache: Bool,
+                                           endpoint: DownloadEndpoint) async throws -> VersionTicket {
+        try Task.checkCancellation()
+        guard activeID == account.id else { throw CancellationError() }
+        let payload: [String: Any]
+        if endpoint == .entDownload {
+            let kbsync = try await signer.kbsync(guid: deviceID, dsid: account.dsid, useCache: useCache)
+            try Task.checkCancellation()
+            guard activeID == account.id else { throw CancellationError() }
+            let serial = MacPackageOffer.serialNumber(guid: deviceID) ?? "0"
+            payload = [
+                "creditDisplay": "",
+                "guid": deviceID,
+                "kbsync": kbsync,
+                "salableAdamId": appID,
+                "serialNumber": serial,
+                "externalVersionId": versionID
+            ]
+        } else {
+            payload = [
+                "creditDisplay": "",
+                "guid": deviceID,
+                "salableAdamId": NSNumber(value: appNumber),
+                "serialNumber": "0",
+                endpoint.versionKey: versionID
+            ]
+        }
+        var headers = authHeaders(account)
+        headers["Content-Type"] = endpoint == .entDownload
+            ? "application/x-www-form-urlencoded; charset=utf-8"
+            : "application/x-apple-plist"
+        let requestURL = downloadEndpointURL(endpoint, account: account, guid: deviceID)
+        let raw: [String: Any], response: HTTPURLResponse
+        do {
+            (raw, response) = try await storePlist(
+                requestURL,
+                body: HTTPClient.encodePlist(payload), headers: headers, guid: deviceID, useCache: useCache)
+        } catch let error as HTTPStatusError where (error.code == 403 || error.code == 404 || error.code == 500) {
+            if let next = endpoint.nextFallback {
+                guard activeID == account.id else { throw CancellationError() }
+                return try await fetchVersionTicketDetails(
+                    appID: appID, appNumber: appNumber, versionID: versionID,
+                    account: account, deviceID: deviceID, useCache: useCache,
+                    endpoint: next
+                )
+            }
+            throw error
+        }
+        try Task.checkCancellation()
+        guard activeID == account.id else { throw CancellationError() }
+        let failure = Self.normalizedDownloadFailure(raw)
         if AppleAuthError.requiresReauthentication(raw) || Self.isSessionExpiredFailure(failure) {
-            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "version-ticket")
+            RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: "version-ticket")
             throw AppleAuthError.reauthenticationRequired
         }
         if failure == "9610" { throw AppleLicenseError.notOwned }
+        if Self.isUnavailableDownloadResponse(raw, normalizedFailure: failure),
+           let next = endpoint.nextFallback {
+            guard activeID == account.id else { throw CancellationError() }
+            return try await fetchVersionTicketDetails(
+                appID: appID, appNumber: appNumber, versionID: versionID,
+                account: account, deviceID: deviceID, useCache: useCache,
+                endpoint: next
+            )
+        }
         if let error = HTTPClient.appleFailure(raw) {
-            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "version-ticket")
+            RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: "version-ticket")
             throw error
         }
         guard let song = (raw["songList"] as? [[String: Any]])?.first,
               let url = URL(string: plistString(song["URL"])), url.scheme == "https",
               let metadata = song["metadata"] as? [String: Any],
               [versionID, ""].contains(plistString(metadata["softwareVersionExternalIdentifier"])) else {
+            if let next = endpoint.nextFallback {
+                guard activeID == account.id else { throw CancellationError() }
+                return try await fetchVersionTicketDetails(
+                    appID: appID, appNumber: appNumber, versionID: versionID,
+                    account: account, deviceID: deviceID, useCache: useCache,
+                    endpoint: next
+                )
+            }
             throw ToolError.message(AppText.text("Apple 没有返回该版本的信息"))
+        }
+        if endpoint != .entDownload {
+            rememberPreferredDownloadEndpoint(endpoint, account: account, appID: appID)
         }
         let sanitizedShort = VersionService.sanitizedVersion(plistString(metadata["bundleShortVersionString"]), rejectingID: versionID)
         let sanitizedBuild = VersionService.sanitizedVersion(plistString(metadata["bundleVersion"]), rejectingID: versionID)
@@ -703,8 +2112,10 @@ final class AppleService: ObservableObject {
         if parts.count > 1 { info["LastName"] = parts[1] }
         let storeFront = account.fullStoreFront.isEmpty ? account.storeFront : account.fullStoreFront
         if !storeFront.isEmpty { info["AccountStoreFront"] = storeFront }
-        let formatter = ISO8601DateFormatter()
-        metadata["com.apple.iTunesStore.downloadInfo"] = ["accountInfo": info, "purchaseDate": formatter.string(from: purchaseDate)]
+        Self.formatterLock.lock()
+        let purchaseDateString = Self.isoDateFormatter.string(from: purchaseDate)
+        Self.formatterLock.unlock()
+        metadata["com.apple.iTunesStore.downloadInfo"] = ["accountInfo": info, "purchaseDate": purchaseDateString]
         metadata["appleId"] = account.id
         metadata["apple-id"] = account.id
         metadata["userName"] = account.id
@@ -810,6 +2221,17 @@ final class AppleService: ObservableObject {
         return true
     }
 
+    /// Identifies Apple's delinquent-billing rejection (`failureType == "2021"` or
+    /// `metrics.dialogId == "MZCommerce.DelinquentPurchase"`), where an unpaid balance or
+    /// billing problem blocks even free app acquisitions until resolved in system App Store.
+    nonisolated static func isPurchaseDelinquentBillingAction(_ response: [String: Any]) -> Bool {
+        if plistString(response["failureType"]) == "2021" { return true }
+        let metrics = response["metrics"] as? [String: Any]
+        let dialogID = plistString(metrics?["dialogId"]).lowercased()
+        if dialogID.contains("delinquent") { return true }
+        return false
+    }
+
     /// Identifies Apple responses requiring interactive account/billing/first-time App Store
     /// setup in the system App Store (e.g., first-time iTunes Store review `5111`, billing/payment
     /// verification `2022`/`3002`/`5062`/`5304`, or a `buyProductFailure` `Goto` redirect to an
@@ -849,6 +2271,18 @@ final class AppleService: ObservableObject {
         return false
     }
 
+    func setNote(_ note: String?, for accountID: String) {
+        let normalized = AppleAccount.normalizedIdentifier(accountID)
+        guard let index = accounts.firstIndex(where: { AppleAccount.normalizedIdentifier($0.id) == normalized }) else { return }
+        let cleaned = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = (cleaned?.isEmpty == false) ? String(cleaned!.prefix(40)) : nil
+        guard accounts[index].note != next else { return }
+        var updated = accounts
+        updated[index].note = next
+        accounts = updated
+        try? KeychainStore.save(updated)
+    }
+
     private func updateAccountStorefront(id: String, dsid: String,
                                          storeFront: String, fullStoreFront: String) -> AppleAccount? {
         guard let index = accounts.firstIndex(where: { $0.id == id && $0.dsid == dsid }) else { return nil }
@@ -869,6 +2303,59 @@ final class AppleService: ObservableObject {
         return URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct")!
     }
 
+    nonisolated static func volumeStoreDownloadURL(pod: String) -> URL {
+        let trimmed = pod.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return URL(string: "https://p\(trimmed)-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct")!
+        }
+        return URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct")!
+    }
+
+    private func volumeStoreDownloadURL(for account: AppleAccount) -> URL {
+        let activeCookie = liveCookies[account.id] ?? account.cookie
+        let pod = commercePods[account.dsid] ?? CommercePurchaseHistory.pod(fromCookie: activeCookie) ?? ""
+        return Self.volumeStoreDownloadURL(pod: pod)
+    }
+
+    /// Claims a free app's App Store license into the active account's Purchased history
+    /// without starting an IPA/PKG download. Returns `true` when newly claimed, or `false`
+    /// when the account already owned the app (`failureType == 5002`).
+    func claimFreeLicense(appID: String, store: StoreContext, useCache: Bool) async throws -> Bool {
+        guard let identifier = UInt64(appID), identifier > 0,
+              appID.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            throw ToolError.message(AppText.text("App ID 只能包含数字"))
+        }
+        return try await SAPSigner.$userInitiated.withValue(true) {
+            let account = try requireSignedInAccount()
+            do {
+                let outcome = try await acquireFreeAppOutcome(
+                    appID,
+                    account: account,
+                    mac: store.platform == .macOS,
+                    platform: store.platform,
+                    selectedCountry: store.country,
+                    useCache: useCache
+                )
+                return !outcome.alreadyOwned
+            } catch AppleLoginError.verificationRequired where !account.password.isEmpty {
+                try Task.checkCancellation()
+                guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
+                let refreshed = try await refresh(account, useCache: useCache)
+                try Task.checkCancellation()
+                guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
+                let outcome = try await acquireFreeAppOutcome(
+                    appID,
+                    account: refreshed,
+                    mac: store.platform == .macOS,
+                    platform: store.platform,
+                    selectedCountry: store.country,
+                    useCache: useCache
+                )
+                return !outcome.alreadyOwned
+            }
+        }
+    }
+
     /// `arcade` false first; an iOS app that Apple reports unavailable (2059)
     /// is retried as an Apple Arcade game, as ipatool does.
     @discardableResult
@@ -876,6 +2363,20 @@ final class AppleService: ObservableObject {
                                 storefrontRecovered: Bool = false,
                                 platform: AppPlatform = .iOS, selectedCountry: String? = nil,
                                 useCache: Bool = true) async throws -> AppleAccount {
+        try await acquireFreeAppOutcome(
+            id, account: account, mac: mac, arcade: arcade,
+            storefrontRecovered: storefrontRecovered,
+            platform: platform, selectedCountry: selectedCountry,
+            useCache: useCache
+        ).account
+    }
+
+    private func acquireFreeAppOutcome(_ id: String, account: AppleAccount, mac: Bool = false, arcade: Bool = false,
+                                       storefrontRecovered: Bool = false,
+                                       platform: AppPlatform = .iOS, selectedCountry: String? = nil,
+                                       useCache: Bool = true) async throws -> (account: AppleAccount, alreadyOwned: Bool) {
+        try Task.checkCancellation()
+        guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
         let deviceID = guid
         let payload: [String: Any] = [
             "appExtVrsId": "0",
@@ -911,16 +2412,24 @@ final class AppleService: ObservableObject {
             ) ?? AppleAccount(
                 id: account.id, name: account.name, password: account.password,
                 cookie: account.cookie, dsid: account.dsid, passwordToken: account.passwordToken,
-                storeFront: correction.storeFront, fullStoreFront: correction.fullStoreFront
+                storeFront: correction.storeFront, fullStoreFront: correction.fullStoreFront,
+                firstName: account.firstName, lastName: account.lastName,
+                creditDisplay: account.creditDisplay, creditUpdatedAt: account.creditUpdatedAt,
+                note: account.note
             )
-            return try await acquireFreeApp(id, account: updatedAccount, mac: mac, arcade: arcade,
-                                            storefrontRecovered: true,
-                                            platform: platform, selectedCountry: selectedCountry,
-                                            useCache: useCache)
+            guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
+            return try await acquireFreeAppOutcome(id, account: updatedAccount, mac: mac, arcade: arcade,
+                                                   storefrontRecovered: true,
+                                                   platform: platform, selectedCountry: selectedCountry,
+                                                   useCache: useCache)
         }
         if Self.isPurchaseTermsAction(raw) {
             RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "buy-terms")
             throw ToolError.message(AppText.text("Apple 需要您先同意最新的 App Store 条款与条件，请先在系统 App Store 中同意后再试。"))
+        }
+        if Self.isPurchaseDelinquentBillingAction(raw) {
+            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "buy-billing")
+            throw ToolError.message(AppText.text("此 Apple 账号存在未结清的账单或付款问题（代码 2021），Apple 暂时限制了应用获取。请先前往系统「设置 › Apple 账户 › 付款与配送」或系统 App Store 完成付款验证后再试。"))
         }
         if Self.isPurchaseStoreSetupAction(raw) {
             RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "buy-setup")
@@ -934,16 +2443,17 @@ final class AppleService: ObservableObject {
         }
         let failure = plistString(raw["failureType"])
         // The account already holds the license (ipatool): nothing to claim.
-        if failure == "5002" { return account }
+        if failure == "5002" { return (account, true) }
         if plistString(raw["customerMessage"]) == "Subscription Required" {
             RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "buy")
             throw ToolError.message(AppText.text("此应用属于 Apple Arcade，需要此账号订阅 Apple Arcade 后才能下载。"))
         }
         if failure == "2059" && !mac && !arcade {
-            return try await acquireFreeApp(id, account: account, mac: mac, arcade: true,
-                                            storefrontRecovered: storefrontRecovered,
-                                            platform: platform, selectedCountry: selectedCountry,
-                                            useCache: useCache)
+            guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新执行下载")) }
+            return try await acquireFreeAppOutcome(id, account: account, mac: mac, arcade: true,
+                                                   storefrontRecovered: storefrontRecovered,
+                                                   platform: platform, selectedCountry: selectedCountry,
+                                                   useCache: useCache)
         }
         if Self.isSessionExpiredFailure(failure) ||
            plistString(raw["customerMessage"]) == "MZFinance.BadLogin.Configurator_message" {
@@ -965,7 +2475,7 @@ final class AppleService: ObservableObject {
             RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "buy")
             throw ToolError.message(AppText.text("未能获取免费应用许可，请先在 App Store 获取后重试"))
         }
-        return account
+        return (account, false)
     }
 
     // Official Apple Mac App Store authorization preflight.
@@ -984,7 +2494,6 @@ final class AppleService: ObservableObject {
         guard let appNumber = UInt64(app.id), appNumber > 0 else {
             throw ToolError.message(AppText.text("请输入有效的 Mac 应用 ID"))
         }
-        let initialID = account.id
         guard let country = StoreService.country(forStorefront: account.storeFront) else {
             throw ToolError.message(AppText.text("无法识别此账号的商店地区，请重新登录后重试"))
         }
@@ -993,98 +2502,185 @@ final class AppleService: ObservableObject {
         }
         // nil when the app is delisted (no product page): the request then
         // omits externalVersionId and the response must still be macOS.
-        let versionID: String?
-        if let requested { versionID = requested }
-        else { versionID = try await MacStoreOfferService.latestVersionID(appID: app.id, bundleID: app.bundleID, country: country) }
+        let resolvedVersionID: String?
+        if let requested { resolvedVersionID = requested }
+        else { resolvedVersionID = try await MacStoreOfferService.latestVersionID(appID: app.id, bundleID: app.bundleID, country: country) }
         try Task.checkCancellation()
+        guard activeID == account.id else { throw ToolError.message(AppText.text("账号已切换，请重新获取 Mac 下载信息")) }
+        let startEndpoint = preferredDownloadEndpoint(account: account, appID: app.id)
+        return try await fetchMacPackageOffer(
+            app,
+            appNumber: appNumber,
+            versionID: resolvedVersionID,
+            account: account,
+            endpoint: startEndpoint,
+            useCache: useCache,
+            allowLicenseAcquisition: allowLicenseAcquisition,
+            licenseAcquired: licenseAcquired,
+            refreshed: refreshed,
+            selectedCountry: selectedCountry,
+            postPurchaseRetries: postPurchaseRetries
+        )
+    }
+
+    private func fetchMacPackageOffer(_ app: StoreApp, appNumber: UInt64, versionID: String?,
+                                      account: AppleAccount, endpoint: DownloadEndpoint,
+                                      useCache: Bool, allowLicenseAcquisition: Bool,
+                                      licenseAcquired: Bool, refreshed: Bool,
+                                      selectedCountry: String?, postPurchaseRetries: Int) async throws -> MacPackageOffer {
+        let initialID = account.id
         guard activeID == initialID else { throw ToolError.message(AppText.text("账号已切换，请重新获取 Mac 下载信息")) }
+        if endpoint == .updateProduct, versionID == nil, let next = endpoint.nextFallback {
+            return try await fetchMacPackageOffer(
+                app, appNumber: appNumber, versionID: versionID, account: account,
+                endpoint: next, useCache: useCache, allowLicenseAcquisition: allowLicenseAcquisition,
+                licenseAcquired: licenseAcquired, refreshed: refreshed,
+                selectedCountry: selectedCountry, postPurchaseRetries: postPurchaseRetries
+            )
+        }
         let deviceID = guid
         guard let serial = MacPackageOffer.serialNumber(guid: deviceID) else {
             throw ToolError.message(AppText.text("登录已过期，请重新登录"))
         }
         let sync = try await signer.kbsync(guid: deviceID, dsid: account.dsid, useCache: useCache)
-        // Same ent/download request as ipatool's Mac path: the serial number is
-        // derived from the GUID that also seeds kbsync and later the StoreAgent
-        // dpInfo session, so all three refer to one hardware identity.
-        var payload: [String: Any] = [
-            "guid": deviceID, "salableAdamId": String(appNumber),
-            "serialNumber": serial, "creditDisplay": "", "kbsync": sync
-        ]
-        if let versionID { payload["externalVersionId"] = versionID }
-        var headers = authHeaders(account)
-        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
-        let macStoreFront = account.fullStoreFront.isEmpty ? account.storeFront : account.fullStoreFront
+        try Task.checkCancellation()
+        guard let live = active, live.id == initialID, live.dsid == account.dsid, guid == deviceID else {
+            throw ToolError.message(AppText.text("账号已切换，请重新获取 Mac 下载信息"))
+        }
+        // Keep the derived serial + kbsync tied to the same GUID across every
+        // endpoint so StoreAgent dpInfo stays bound to one hardware identity.
+        var payload: [String: Any]
+        if endpoint == .entDownload {
+            payload = [
+                "guid": deviceID,
+                "salableAdamId": String(appNumber),
+                "serialNumber": serial,
+                "creditDisplay": "",
+                "kbsync": sync
+            ]
+        } else {
+            payload = [
+                "guid": deviceID,
+                "salableAdamId": NSNumber(value: appNumber),
+                "serialNumber": serial,
+                "creditDisplay": "",
+                "kbsync": sync
+            ]
+        }
+        if let versionID { payload[endpoint.versionKey] = versionID }
+        var headers = authHeaders(live)
+        headers["Content-Type"] = endpoint == .entDownload
+            ? "application/x-www-form-urlencoded; charset=utf-8"
+            : "application/x-apple-plist"
+        let macStoreFront = live.fullStoreFront.isEmpty ? live.storeFront : live.fullStoreFront
         if !macStoreFront.isEmpty { headers["X-Apple-Store-Front"] = macStoreFront }
-        if !account.passwordToken.isEmpty { headers["X-Token"] = account.passwordToken }
-        let endpoint = URL(string:
-            "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=" + deviceID)!
-        let (raw, response) = try await storePlist(endpoint,
-            body: HTTPClient.encodePlist(payload), headers: headers, guid: deviceID, useCache: useCache)
+        if !live.passwordToken.isEmpty { headers["X-Token"] = live.passwordToken }
+        let requestURL = downloadEndpointURL(endpoint, account: live, guid: deviceID)
+        let stage = "mac-" + endpoint.stage
+        let raw: [String: Any], response: HTTPURLResponse
+        do {
+            (raw, response) = try await storePlist(requestURL,
+                body: HTTPClient.encodePlist(payload), headers: headers, guid: deviceID, useCache: useCache)
+        } catch let error as HTTPStatusError where (error.code == 403 || error.code == 404 || error.code == 500) {
+            if let next = endpoint.nextFallback {
+                return try await fetchMacPackageOffer(
+                    app, appNumber: appNumber, versionID: versionID, account: live,
+                    endpoint: next, useCache: useCache, allowLicenseAcquisition: allowLicenseAcquisition,
+                    licenseAcquired: licenseAcquired, refreshed: refreshed,
+                    selectedCountry: selectedCountry, postPurchaseRetries: postPurchaseRetries
+                )
+            }
+            throw error
+        }
         try Task.checkCancellation()
         guard activeID == initialID else { throw ToolError.message(AppText.text("账号已切换，请重新获取 Mac 下载信息")) }
         if AppleAuthError.requiresReauthentication(raw) {
-            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "mac-offer")
+            RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: stage)
             throw AppleAuthError.reauthenticationRequired
         }
-        let macFailure = plistString(raw["failureType"])
+        let macFailure = Self.normalizedDownloadFailure(raw)
         if Self.isSessionExpiredFailure(macFailure), refreshed {
-            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "mac-offer")
+            RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: stage)
             throw AppleAuthError.reauthenticationRequired
         }
         if Self.isSessionExpiredFailure(macFailure), !refreshed {
-            do { _ = try await refresh(account, useCache: useCache) }
+            let refreshedAccount: AppleAccount
+            do { refreshedAccount = try await refresh(live, useCache: useCache) }
             catch {
                 if error is AppleLoginError || error is AppleAuthError || error is CancellationError
                     || error is ToolError || error is HTTPStatusError
                     || (error as NSError).domain == NSURLErrorDomain { throw error }
                 throw AppleAuthError.reauthenticationRequired
             }
-            return try await macPackageOffer(app, versionID: versionID, useCache: useCache,
-                                             allowLicenseAcquisition: allowLicenseAcquisition,
-                                             licenseAcquired: licenseAcquired,
-                                             refreshed: true,
-                                             selectedCountry: selectedCountry,
-                                             postPurchaseRetries: postPurchaseRetries)
+            return try await fetchMacPackageOffer(
+                app, appNumber: appNumber, versionID: versionID, account: refreshedAccount,
+                endpoint: endpoint, useCache: useCache, allowLicenseAcquisition: allowLicenseAcquisition,
+                licenseAcquired: licenseAcquired, refreshed: true,
+                selectedCountry: selectedCountry, postPurchaseRetries: postPurchaseRetries
+            )
         }
         if macFailure == "9610" && !licenseAcquired {
             guard allowLicenseAcquisition else { throw AppleLicenseError.notOwned }
-            _ = try await acquireFreeApp(app.id, account: account, mac: true,
-                                         platform: .macOS, selectedCountry: selectedCountry, useCache: useCache)
+            let updatedAccount = try await acquireFreeApp(app.id, account: live, mac: true,
+                                                          platform: .macOS, selectedCountry: selectedCountry, useCache: useCache)
             try Task.checkCancellation()
             guard activeID == initialID else { throw ToolError.message(AppText.text("账号已切换，请重新获取 Mac 下载信息")) }
-            return try await macPackageOffer(app, versionID: versionID, useCache: useCache,
-                                             allowLicenseAcquisition: false, licenseAcquired: true,
-                                             refreshed: refreshed,
-                                             selectedCountry: selectedCountry,
-                                             postPurchaseRetries: Self.maxPostPurchaseRetries)
+            return try await fetchMacPackageOffer(
+                app, appNumber: appNumber, versionID: versionID, account: updatedAccount,
+                endpoint: endpoint, useCache: useCache, allowLicenseAcquisition: false,
+                licenseAcquired: true, refreshed: refreshed,
+                selectedCountry: selectedCountry, postPurchaseRetries: Self.maxPostPurchaseRetries
+            )
         }
         if Self.shouldRetryPostPurchase(failure: macFailure, purchased: licenseAcquired, retriesRemaining: postPurchaseRetries) {
             try await Task.sleep(nanoseconds: Self.postPurchaseRetryDelayNanoseconds(retriesRemaining: postPurchaseRetries))
             try Task.checkCancellation()
             guard activeID == initialID else { throw ToolError.message(AppText.text("账号已切换，请重新获取 Mac 下载信息")) }
-            return try await macPackageOffer(app, versionID: versionID, useCache: useCache,
-                                             allowLicenseAcquisition: false, licenseAcquired: true,
-                                             refreshed: refreshed,
-                                             selectedCountry: selectedCountry,
-                                             postPurchaseRetries: postPurchaseRetries - 1)
+            return try await fetchMacPackageOffer(
+                app, appNumber: appNumber, versionID: versionID, account: live,
+                endpoint: endpoint, useCache: useCache, allowLicenseAcquisition: false,
+                licenseAcquired: true, refreshed: refreshed,
+                selectedCountry: selectedCountry, postPurchaseRetries: postPurchaseRetries - 1
+            )
+        }
+        if Self.isUnavailableDownloadResponse(raw, normalizedFailure: macFailure),
+           let next = endpoint.nextFallback {
+            return try await fetchMacPackageOffer(
+                app, appNumber: appNumber, versionID: versionID, account: live,
+                endpoint: next, useCache: useCache, allowLicenseAcquisition: allowLicenseAcquisition,
+                licenseAcquired: licenseAcquired, refreshed: refreshed,
+                selectedCountry: selectedCountry, postPurchaseRetries: postPurchaseRetries
+            )
         }
         if allowLicenseAcquisition,
            let regionalError = await diagnoseStorefrontFailure(macFailure, appID: app.id, platform: .macOS,
-                                                               account: account, selectedCountry: selectedCountry) {
-            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "mac-offer")
+                                                               account: live, selectedCountry: selectedCountry) {
+            RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: stage)
             throw regionalError
         }
         if let error = HTTPClient.appleFailure(raw) {
-            RequestFailureLog.recordAppleFailure(response.url ?? endpoint, response: raw, stage: "mac-offer")
+            RequestFailureLog.recordAppleFailure(response.url ?? requestURL, response: raw, stage: stage)
             throw error
         }
         var offer: MacPackageOffer
         do {
             offer = try MacPackageOffer.validate(raw, appID: app.id,
                                                  bundleID: app.bundleID, versionID: versionID)
-        } catch where versionID == nil {
-            throw ToolError.message(AppText.text("该应用已从商店下架，Apple 没有为此账号提供 Mac 版安装包（可能只购买过 iOS 版本，或该应用没有 Mac 版）。"))
+        } catch {
+            if let next = endpoint.nextFallback {
+                return try await fetchMacPackageOffer(
+                    app, appNumber: appNumber, versionID: versionID, account: live,
+                    endpoint: next, useCache: useCache, allowLicenseAcquisition: allowLicenseAcquisition,
+                    licenseAcquired: licenseAcquired, refreshed: refreshed,
+                    selectedCountry: selectedCountry, postPurchaseRetries: postPurchaseRetries
+                )
+            }
+            if versionID == nil {
+                throw ToolError.message(AppText.text("该应用已从商店下架，Apple 没有为此账号提供 Mac 版安装包（可能只购买过 iOS 版本，或该应用没有 Mac 版）。"))
+            }
+            throw error
         }
+        rememberPreferredDownloadEndpoint(endpoint, account: live, appID: app.id)
         offer.hardwareID = deviceID
         return offer
     }
@@ -1278,7 +2874,9 @@ final class AppleService: ObservableObject {
                     } else if let outcome = result.outcome {
                         allApps.append(contentsOf: outcome.apps)
                         if outcome.podChanged, !outcome.pod.isEmpty { latestPod = outcome.pod }
-                        if outcome.cookieChanged, !outcome.cookie.isEmpty { latestCookie = outcome.cookie }
+                        if outcome.cookieChanged, !outcome.cookie.isEmpty {
+                            latestCookie = Self.mergedCookie(latestCookie, applyingChangesFrom: outcome.cookie, relativeTo: settledCookie)
+                        }
                     }
                     completed += 1
                     await onYearProgress?(completed, totalYears)
@@ -1296,7 +2894,11 @@ final class AppleService: ObservableObject {
             allComplete = (failedYears == 0)
             if !latestPod.isEmpty { commercePods[dsid] = latestPod }
             if latestCookie != initialCookie, !latestCookie.isEmpty {
-                liveCookies[accountID] = latestCookie
+                let currentLive = liveCookies[accountID] ?? initialCookie
+                let mergedLive = Self.mergedCookie(currentLive, applyingChangesFrom: latestCookie, relativeTo: initialCookie)
+                if mergedLive != currentLive {
+                    liveCookies[accountID] = mergedLive
+                }
             }
         }
         saveLiveCookies()
@@ -1625,7 +3227,7 @@ final class AppleService: ObservableObject {
             values[name] = String(pair[pair.index(after: equals)...])
         }
         for cookie in received {
-            if cookie.value.isEmpty || (cookie.expiresDate.map { $0 <= now } ?? false) {
+            if cookie.value.isEmpty || (cookie.expiresDate.map { $0.timeIntervalSinceReferenceDate <= now.timeIntervalSinceReferenceDate } ?? false) {
                 values[cookie.name] = nil
                 names.removeAll { $0 == cookie.name }
             } else {
@@ -1634,6 +3236,32 @@ final class AppleService: ObservableObject {
             }
         }
         return names.compactMap { name in values[name].map { "\(name)=\($0)" } }.joined(separator: "; ")
+    }
+
+    /// Applies only cookies that were added or updated in `updated` relative to `baseline`
+    /// onto `existing`, so concurrent session cookie updates are never clobbered.
+    nonisolated static func mergedCookie(_ existing: String, applyingChangesFrom updated: String, relativeTo baseline: String) -> String {
+        func parsePairs(_ header: String) -> (names: [String], values: [String: String]) {
+            var names: [String] = []
+            var values: [String: String] = [:]
+            for part in header.split(separator: ";") {
+                let pair = part.trimmingCharacters(in: .whitespaces)
+                guard let equals = pair.firstIndex(of: "="), equals != pair.startIndex else { continue }
+                let name = String(pair[..<equals])
+                if values[name] == nil { names.append(name) }
+                values[name] = String(pair[pair.index(after: equals)...])
+            }
+            return (names, values)
+        }
+        var current = parsePairs(existing)
+        let base = parsePairs(baseline).values
+        let incoming = parsePairs(updated)
+        for name in incoming.names {
+            guard let newValue = incoming.values[name], newValue != base[name] else { continue }
+            if current.values[name] == nil { current.names.append(name) }
+            current.values[name] = newValue
+        }
+        return current.names.compactMap { name in current.values[name].map { "\(name)=\($0)" } }.joined(separator: "; ")
     }
 
     private func authHeaders(_ account: AppleAccount) -> [String: String] {
@@ -1652,15 +3280,16 @@ final class AppleService: ObservableObject {
     }
     private func purchaseHeaders(_ account: AppleAccount) -> [String: String] {
         let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
-        let date = DateFormatter(); date.locale = Locale(identifier: "en_US_POSIX"); date.timeZone = TimeZone(secondsFromGMT: 0)
-        date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-        let iso = ISO8601DateFormatter()
+        Self.formatterLock.lock()
+        let dateString = Self.rfcDateFormatter.string(from: now)
+        let isoString = Self.isoDateFormatter.string(from: now)
+        Self.formatterLock.unlock()
         var headers = authHeaders(account)
         let storeFront = account.fullStoreFront.isEmpty ? account.storeFront : account.fullStoreFront
         var extra: [String: String] = [
             "Accept": "*/*", "Accept-Language": "en-us", "Client-Cloud-DAAP-Request-Reason": "5",
             "Client-Cloud-Purchase-Daap-Version": "1.1/Configurator-2.0", "Client-DAAP-Version": "3.12",
-            "Date": date.string(from: now), "X-Apple-I-Client-Time": iso.string(from: now),
+            "Date": dateString, "X-Apple-I-Client-Time": isoString,
             "X-Apple-I-Locale": "en_US", "X-Apple-I-TimeZone": "Local",
             "X-Apple-TZ": String(TimeZone.current.secondsFromGMT(for: now) / 60), "X-Guid": guid
         ]
@@ -1775,6 +3404,12 @@ struct AppleStorefrontDownloadError: LocalizedError, Equatable {
         case .temporarilyUnavailable:
             return AppText.text("该应用暂时无法下载，请稍后再试或切换对应地区账号。")
         }
+    }
+}
+
+struct ArcadeDownloadDenied: LocalizedError {
+    var errorDescription: String? {
+        AppText.text("Apple 未返回此 Arcade 游戏的下载信息（403），具体原因未知。")
     }
 }
 

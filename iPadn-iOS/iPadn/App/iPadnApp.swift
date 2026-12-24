@@ -56,7 +56,8 @@ enum AppContainer {
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        if !LocalResources.isPreview { UpdateCheckScheduler.register() }
+        if !LocalResources.isPreview && !InstallLog.insideLiveContainer { UpdateCheckScheduler.register() }
+        ImageCacheMemoryCoordinator.shared.install()
         #if DEBUG
         // FairPlay research build: headless lab, see FairPlayLab.swift.
         // Debug only: a Release build must contain no research launch switches.
@@ -81,6 +82,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             Task { @MainActor in try? await compatSleep(seconds: Double(2)); AppContainer.shared.handleURL(url) }
         }
         #endif
+        if !LocalResources.isPreview {
+            let store = AppContainer.shared
+            AppLock.shared.configure(enabled: store.settings.appLock, delay: store.settings.appLockDelay,
+                                     appearance: store.settings.appearance, launching: true)
+        }
+        if let launchURL = launchOptions?[.url] as? URL {
+            Task { @MainActor in AppContainer.shared.receiveExternalURL(launchURL) }
+        }
         return true
     }
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
@@ -93,12 +102,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         #endif
         guard identifier == DownloadManager.sessionID else { completionHandler(); return }
         MainActor.assumeIsolated {
-            let downloads = AppContainer.shared.downloads
-            let previous = downloads.backgroundCompletion
-            downloads.backgroundCompletion = {
-                previous?()
-                completionHandler()
-            }
+            AppContainer.shared.downloads.handleBackgroundEvents(completionHandler: completionHandler)
         }
     }
 }
@@ -107,7 +111,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @MainActor
 struct iPadnApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var store = AppContainer.shared
+    private let store = AppContainer.shared
+    @ObservedObject private var chrome = AppContainer.shared.chrome
     @Environment(\.scenePhase) private var scenePhase
     @ViewBuilder private var appContent: some View {
         #if DEBUG
@@ -119,12 +124,22 @@ struct iPadnApp: App {
         #endif
     }
     private var lockSettings: String {
-        "\(store.settings.appLock)-\(store.settings.appLockDelay)-\(store.settings.appearance)"
+        "\(chrome.appLock)-\(chrome.appLockDelay)-\(chrome.appearance)"
     }
     private func configureLock(launching: Bool) {
         guard !LocalResources.isPreview else { return }
-        AppLock.shared.configure(enabled: store.settings.appLock, delay: store.settings.appLockDelay,
-                                 appearance: store.settings.appearance, launching: launching)
+        AppLock.shared.configure(enabled: chrome.appLock, delay: chrome.appLockDelay,
+                                 appearance: chrome.appearance, launching: launching)
+    }
+    private static func sweepTemporaryBackups() {
+        Task.detached(priority: .utility) {
+            let fm = FileManager()
+            let tmp = fm.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
+            let entries = (try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
+            for item in entries where item.lastPathComponent.hasPrefix("iPadn-Backup-") {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
     var body: some Scene {
         WindowGroup {
@@ -135,16 +150,26 @@ struct iPadnApp: App {
                 .environmentObject(store.apple)
                 .environmentObject(store.downloads)
                 .environmentObject(store.signer)
+                .environmentObject(store.searchState)
+                .environmentObject(store.ownedState)
+                .environmentObject(store.downloadPrep)
+                .environmentObject(store.chrome)
+                .environmentObject(store.downloadsBadge)
                 .tint(UX.tint)
                 .toggleStyle(TintedSwitchToggleStyle())
                 .onOpenURL { store.receiveExternalURL($0) }
                 .onAppear {
-                    configureLock(launching: true)
+                    // AppDelegate.didFinishLaunchingWithOptions already ran synchronous
+                    // AppLock.configure(launching: true); avoid redundant LAContext IPC here.
                     TemporaryExportSweeper.sweepStaleFiles()
                 }
                 .task {
                     if !LocalResources.isPreview { await AppLock.shared.unlock() }
-                    if !AppLock.shared.locked { store.flushPendingExternalURL() }
+                    if !AppLock.shared.locked {
+                        store.flushPendingExternalURL()
+                        store.importPendingInboxFiles()
+                        await store.evaluateFirstLaunchOnboardingIfNeeded()
+                    }
                 }
                 .compatibleOnChange(of: lockSettings) { _ in configureLock(launching: false) }
                 // @Published sends before the value changes: look once it has.
@@ -154,7 +179,9 @@ struct iPadnApp: App {
                 .onReceive(AppLock.shared.$locked) { locked in
                     if !locked {
                         store.flushPendingExternalURL()
+                        store.importPendingInboxFiles()
                         AutoInstall.presentSoon(store)
+                        Task { await store.evaluateFirstLaunchOnboardingIfNeeded() }
                     }
                 }
                 .task {
@@ -162,25 +189,74 @@ struct iPadnApp: App {
                     await store.checkAppUpdate()
                 }
         }
+        .commands {
+            CommandMenu("导航") {
+                Button("搜索") { store.selectTab(.search) }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("下载") { store.selectTab(.downloads) }
+                    .keyboardShortcut("2", modifiers: .command)
+                if store.settings.proMode {
+                    Button("应用包") { store.selectTab(.packages) }
+                        .keyboardShortcut("3", modifiers: .command)
+                    Button("已购") { store.selectTab(.purchased) }
+                        .keyboardShortcut("4", modifiers: .command)
+                    Button("账号") { store.selectTab(.accounts) }
+                        .keyboardShortcut("5", modifiers: .command)
+                } else {
+                    Button("已购") { store.selectTab(.purchased) }
+                        .keyboardShortcut("3", modifiers: .command)
+                    Button("账号") { store.selectTab(.accounts) }
+                        .keyboardShortcut("4", modifiers: .command)
+                }
+                Divider()
+                Button("聚焦搜索") {
+                    NotificationCenter.default.post(name: .iPadnFocusSearch, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                Button("刷新当前页面") {
+                    NotificationCenter.default.post(name: .iPadnRefreshActivePage, object: nil)
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                Button("打开设置") {
+                    store.selectTab(.accounts)
+                    store.accountNav.push(.settings(.root))
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
         .onChange(of: scenePhase) { phase in
             if !LocalResources.isPreview { AppLock.shared.sceneChanged(to: phase) }
             if phase == .active {
+                store.apple.reloadAccountsIfNeeded()
                 ManifestBuilder.invalidateLoopbackHostCache()
                 RemotePairingPort.invalidateCache()
+                store.importPendingInboxFiles()
                 store.downloads.resumeAutoInstalls()
+                Task { await store.downloads.revalidatePackageURLsAsync() }
                 AutoInstall.presentNext(store)
-                DownloadActivity.shared.sync()
+                DownloadActivity.shared.scheduleRefresh()
+                WidgetSnapshotBridge.shared.scheduleSync(reloadCommandCenter: true, reloadTFRadar: true)
+                if !LocalResources.isPreview, store.settings.usesNativeInstallation {
+                    BuiltInLoopbackManager.shared.scheduleLiveLoopbackRefresh(delayNanoseconds: 400_000_000)
+                }
                 if !LocalResources.isPreview, store.settings.appUpdateCheck {
                     Task { await store.checkAppUpdate() }
                 }
             }
             guard phase == .background, !LocalResources.isPreview else { return }
             TemporaryExportSweeper.sweepStaleFiles(maxAge: 900)
+            Self.sweepTemporaryBackups()
             // Session cookies kept in memory must survive the app being closed.
             store.apple.saveLiveCookies()
+            WidgetSnapshotBridge.shared.flushNow(reloadCommandCenter: true, reloadTFRadar: true)
+            TFInviteBackgroundRunner.handleSceneBackground()
+            guard !InstallLog.insideLiveContainer else { return }
             // Only worth waking up for when there is something to check.
             if (store.settings.updateNotifications && store.downloads.jobs.contains(where: { $0.status == .completed && $0.updateKey != nil }))
-                || (store.settings.watchNotifications && !store.favorites.isEmpty) || store.settings.appUpdateCheck {
+                || (store.settings.watchNotifications && !store.favorites.isEmpty)
+                || store.settings.appUpdateCheck
+                || TFInviteBackgroundRunner.hasActiveMonitors
+                || TFUpdateBackgroundRunner.hasWatchedApps {
                 UpdateCheckScheduler.schedule()
             } else {
                 UpdateCheckScheduler.cancel()

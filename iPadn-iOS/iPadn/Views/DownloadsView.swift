@@ -1,14 +1,19 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+#if canImport(TestFlightKit)
+import TestFlightKit
+#endif
 
 struct DownloadsView: View {
     @EnvironmentObject private var store: ToolStore
     @EnvironmentObject private var manager: DownloadManager
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var filter: DownloadFilter = .all
     @State private var term = ""
+    @State private var headerAway = false
     @State private var showingActions = false
     @State private var addLink = false
     @State private var link = ""
@@ -40,6 +45,7 @@ struct DownloadsView: View {
     @State private var editing = false
     @State private var selection = Set<SelectionItem>()
     @State private var actionBusy = false
+    @State private var retryingJobIDs: Set<UUID> = []
     /// FairPlay decryption of a downloaded or imported IPA.
     @ObservedObject private var fairPlay = FairPlayHub.shared.service
     @ObservedObject private var decryptRecords = DecryptRecordStore.shared
@@ -49,11 +55,15 @@ struct DownloadsView: View {
     @State private var pendingLibrary = false
     @State private var pendingAddLink = false
     @State private var pendingActionError: String?
+    @State private var viewingStoreApp: StoreApp?
+    @State private var pendingStoreApp: StoreApp?
     #if canImport(TestFlightKit)
     @ObservedObject private var tfProducts = TFProductIndex.shared
     @ObservedObject private var tfModel = TFHomeModel.shared
     @State private var installingTFItem: TFProductItem?
     @State private var inspectingTFItem: TFProductItem?
+    @State private var viewingTFApp: TFBetaApp?
+    @State private var pendingTFApp: TFBetaApp?
     private var filteredActiveTFItems: [TFActiveDownloadItem] {
         tfModel.activeDownloads.filter { item in
             let state = tfModel.rows[item.id] ?? TFRowState()
@@ -71,14 +81,17 @@ struct DownloadsView: View {
     }
     private var filteredTFItems: [TFProductItem] {
         guard filter.includesTestFlight else { return [] }
-        let activePairs: Set<String> = Set(tfModel.activeDownloads.compactMap { active -> String? in
+        let activeBuildKeys: Set<String> = Set(tfModel.activeDownloads.compactMap { active -> String? in
             let stage = tfModel.rows[active.id]?.stage ?? .idle
             guard stage == .resolving || stage == .installing || stage == .downloading || stage == .paused || stage == .verifying else { return nil }
             let p = (active.platform ?? "ios").lowercased()
-            return "\(active.id)|\(p)"
+            let b = active.buildID ?? ""
+            return "\(active.id)|\(p)|\(b)"
         })
         return tfProducts.items.filter { item in
-            guard !activePairs.contains("\(item.appID)|\(item.normalizedPlatform)") else { return false }
+            let exactKey = "\(item.appID)|\(item.normalizedPlatform)|\(item.buildID)"
+            let wildcardKey = "\(item.appID)|\(item.normalizedPlatform)|"
+            guard !activeBuildKeys.contains(exactKey) && !activeBuildKeys.contains(wildcardKey) else { return false }
             return term.isEmpty
                 || item.displayName.localizedCaseInsensitiveContains(term)
                 || item.bundleID.localizedCaseInsensitiveContains(term)
@@ -111,11 +124,19 @@ struct DownloadsView: View {
         return items
     }
     private var selectionPruneKey: [String] {
+        guard editing || !selection.isEmpty else { return [] }
         var keys = filteredJobs.map { "\($0.id.uuidString):\($0.status.rawValue)" }
         #if canImport(TestFlightKit)
         keys.append(contentsOf: filteredTFItems.map { "tf:\($0.id)" })
         #endif
         return keys
+    }
+    private var completedJobsTaskID: Int {
+        var hasher = Hasher()
+        for job in manager.jobs where job.status == .completed {
+            hasher.combine(job.id)
+        }
+        return hasher.finalize()
     }
     /// The newest finished download of each app with a newer store version.
     private var updateTargets: [UUID: StoreApp] {
@@ -134,7 +155,7 @@ struct DownloadsView: View {
         let visible = filteredJobs
         let updates = updateTargets
         downloadList(visible: visible, updates: updates)
-        .task(id: manager.jobs.filter { $0.status == .completed }.map { $0.id.uuidString }.joined()) {
+        .task(id: completedJobsTaskID) {
             await manager.loadPackageIcons()
             #if canImport(TestFlightKit)
             tfProducts.refresh()
@@ -154,47 +175,42 @@ struct DownloadsView: View {
             #endif
             await store.checkForUpdates(force: true)
         }
-        .animation(UX.motion(reduceMotion), value: manager.jobs.map(\.id))
-        .toolPage().navigationTitle("下载").navigationBarTitleDisplayMode(.large)
+        .onReceive(NotificationCenter.default.publisher(for: .iPadnRefreshActivePage)) { _ in
+            guard store.tabs.id == .downloads else { return }
+            #if canImport(TestFlightKit)
+            tfProducts.refresh()
+            #endif
+            Task { await store.checkForUpdates(force: true) }
+        }
+        .toolPage()
+        .compatibleListSectionSpacing(12)
+        .rootTabBar("下载", headerScrolledAway: headerAway)
         .toolbar {
-            ToolbarItemGroup(placement: .compatibleTopBarLeading) {
-                Button(editing ? "完成" : "编辑") {
-                    withAnimation(UX.motion(reduceMotion)) {
-                        editing.toggle()
-                        if !editing { selection.removeAll() }
-                    }
-                    UX.feedback()
-                }
-                .disabled(!hasAnyDownloads)
-                .accessibilityIdentifier("downloads.edit")
-                if hasAnyDownloads {
-                    Menu {
-                        // Buttons rather than a Picker: each menu item keeps its
-                        // own accessibility identifier, which a Picker does not
-                        // reliably carry through to the menu.
-                        ForEach(DownloadFilter.allCases) { item in
-                            Button {
-                                filter = item
-                            } label: {
-                                Label(item.title, systemImage: item.symbol)
-                            }
-                            .accessibilityIdentifier("download.filter." + item.id)
-                            .accessibilityAddTraits(filter == item ? .isSelected : [])
+            ToolbarItemGroup(placement: .compatibleTopBarTrailing) {
+                if editing {
+                    Button("完成") {
+                        withAnimation(UX.Motion.layout(reduceMotion)) {
+                            editing = false
+                            selection.removeAll()
                         }
-                    } label: {
-                        Image(systemName: filter.symbol)
-                            .frame(minWidth: 44, minHeight: 44)
-                    }.accessibilityLabel(AppText.text("筛选下载任务，当前\(filter.title)")).accessibilityIdentifier("download.filter.menu")
+                        UX.feedback()
+                    }
+                    .compatFontWeight(.semibold)
+                    .accessibilityIdentifier("downloads.edit")
+                } else {
+                    Button { showingActions = true } label: { Image(systemName: "plus") }
+                        .disabled(actionBusy)
+                        .accessibilityLabel("添加下载")
+                        .accessibilityIdentifier("downloads.add")
+                    if hasAnyDownloads {
+                        downloadsMoreMenu
+                    }
                 }
-            }
-            ToolbarItem(placement: .compatibleTopBarTrailing) {
-                Button { showingActions = true } label: { Image(systemName: "plus").frame(minWidth: 44, minHeight: 44) }
-                    .disabled(actionBusy || editing).accessibilityLabel("添加下载").accessibilityIdentifier("downloads.add")
             }
         }
         .safeAreaInset(edge: .bottom) {
             if editing {
-                HStack(spacing: 16) {
+                BatchSelectionBar {
                     let items = Set(selectableItems)
                     let all = !items.isEmpty && items.isSubset(of: selection)
                     Button(all ? "取消全选" : "全选") {
@@ -212,10 +228,6 @@ struct DownloadsView: View {
                         .disabled(selection.isEmpty)
                         .accessibilityIdentifier("downloads.delete-selected")
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .background(.regularMaterial)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .compatibleOnChange(of: filter) { _ in
@@ -264,18 +276,11 @@ struct DownloadsView: View {
                 },
                 onPauseAll: {
                     showingActions = false
-                    manager.pauseAll()
-                    #if canImport(TestFlightKit)
-                    tfModel.pauseAllDownloads()
-                    #endif
-                    store.infoMessage = AppText.text("已暂停下载")
+                    pauseAllActiveDownloads()
                 },
                 onResumeAll: {
                     showingActions = false
-                    manager.resumeAll()
-                    #if canImport(TestFlightKit)
-                    tfModel.resumeAllDownloads()
-                    #endif
+                    resumeAllPausedDownloads()
                 },
                 onError: {
                     pendingActionError = $0
@@ -296,7 +301,20 @@ struct DownloadsView: View {
             CompatStack {
                 if let job = manager.jobs.first(where: { $0.id == item.id }) {
                     Form {
-                        Section { AppRow(app: packageDisplayApp(job)); TaskStatusPill(status: job.status) }
+                        Section {
+                            AppRow(app: packageDisplayApp(job))
+                            TaskStatusPill(status: job.status)
+                            if let detailTarget = storeDetailApp(for: job, update: updateTargets[job.id]) {
+                                Button {
+                                    UX.tapLight()
+                                    pendingStoreApp = detailTarget
+                                    inspecting = nil
+                                } label: {
+                                    Label("查看应用详情", systemImage: "arrow.up.right.square")
+                                }
+                                .accessibilityIdentifier("download.detail.open-app")
+                            }
+                        }
                         Section("任务信息") {
                             LabeledContent("客户端") {
                                 HStack(spacing: 6) {
@@ -320,7 +338,9 @@ struct DownloadsView: View {
                             if let versionID = job.resolvedExternalVersionID {
                                 LabeledContent("商店版本 ID", value: versionID)
                             }
-                            if let account = job.account { LabeledContent("Apple 账号", value: account) }
+                            if let account = job.account {
+                                LabeledContent("Apple 账号", value: PrivacyMask.email(account, enabled: store.settings.privacyMode))
+                            }
                         }
                         if let error = job.error { Section("未完成原因") { Text(error).font(.subheadline) } }
                         if job.status == .completed {
@@ -350,7 +370,7 @@ struct DownloadsView: View {
                     }.toolPage().navigationTitle("任务详情").navigationBarTitleDisplayMode(.inline)
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { inspecting = nil } } }
                 }
-            }.compatPresentationDetents([.medium, .large]).compatPresentationDragIndicator(.visible)
+            }.compatPresentationDetents([.medium, .large]).compatPresentationDragIndicator(.visible).compatibleFormSheetSizing()
         }
         .alert("通过链接下载", isPresented: $addLink) {
             TextField("https://…", text: $link).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
@@ -392,6 +412,7 @@ struct DownloadsView: View {
             }
             .compatPresentationDetents([.medium, .large])
             .compatPresentationDragIndicator(.visible)
+            .compatibleFormSheetSizing()
         }
         #if canImport(TestFlightKit)
         .sheet(item: $inspectingTFItem, onDismiss: flushPackageNavigation) { item in
@@ -400,6 +421,7 @@ struct DownloadsView: View {
         #endif
         .sheet(item: $installing) { job in
             PackageInstallationView(job: job).sheetNotice().environmentObject(store).environmentObject(manager)
+                .compatibleFormSheetSizing()
         }
         #if canImport(TestFlightKit)
         .sheet(item: $installingTFItem) { item in
@@ -412,15 +434,96 @@ struct DownloadsView: View {
             .sheetNotice()
             .environmentObject(store)
             .environmentObject(manager)
+            .compatibleFormSheetSizing()
         }
         #endif
-        .overlay { if actionBusy { HStack { ProgressView(); Text("正在处理…").font(.subheadline) }.padding(22).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20)).allowsHitTesting(false) } }
+        .compatibleNavigationDestination(item: $viewingStoreApp) { app in
+            AppDetailView(app: app)
+        }
+        #if canImport(TestFlightKit)
+        .compatibleNavigationDestination(item: $viewingTFApp) { app in
+            TestFlightDetailView(app: app, model: tfModel)
+        }
+        #endif
+        .overlay { if actionBusy { BlockingHUD(title: "正在处理…") } }
     }
-    /// Row-header count: the active filter, then how many have updates.
+    /// Row-header count: visible item count, then how many have updates.
     private func headerSummary(totalCount: Int, updates: [UUID: StoreApp]) -> String {
-        var text = filter == .all ? AppText.text("\(totalCount) 个项目") : AppText.text("\(filter.title) · \(totalCount)")
+        var text = AppText.text("\(totalCount) 个项目")
         if !updates.isEmpty { text += AppText.text(" · \(updates.count) 个可更新") }
         return text
+    }
+
+    private var downloadsMoreMenu: some View {
+        Menu {
+            Section {
+                Button {
+                    withAnimation(UX.Motion.layout(reduceMotion)) {
+                        editing = true
+                        selection.removeAll()
+                    }
+                    UX.feedback()
+                } label: {
+                    Label("选择", systemImage: "checkmark.circle")
+                }
+                .disabled(!hasAnyDownloads)
+                .accessibilityIdentifier("downloads.edit")
+            }
+
+            Section {
+                Menu {
+                    ForEach(DownloadFilter.allCases) { item in
+                        Button {
+                            UX.feedback()
+                            withAnimation(UX.Motion.layout(reduceMotion)) { filter = item }
+                        } label: {
+                            Label(item.title, systemImage: filter == item ? "checkmark" : item.symbol)
+                        }
+                        .accessibilityAddTraits(filter == item ? .isSelected : [])
+                    }
+                } label: {
+                    Label("筛选", systemImage: filter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                    Text(filter.title)
+                }
+            }
+        } label: {
+            Image(systemName: UX.toolbarMoreSymbol)
+        }
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("downloads.more")
+    }
+
+    private var inlineFilterMenu: some View {
+        Menu {
+            // Buttons rather than a Picker: each menu item keeps its
+            // own accessibility identifier, which a Picker does not
+            // reliably carry through to the menu.
+            ForEach(DownloadFilter.allCases) { item in
+                Button {
+                    UX.feedback()
+                    withAnimation(UX.Motion.layout(reduceMotion)) { filter = item }
+                } label: {
+                    Label(item.title, systemImage: filter == item ? "checkmark" : item.symbol)
+                }
+                .accessibilityIdentifier("download.filter." + item.id)
+                .accessibilityAddTraits(filter == item ? .isSelected : [])
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: filter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .compatibleSymbolBounce(value: filter)
+                Text(filter.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(filter == .all ? Color.secondary : UX.tint)
+            .textCase(nil)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(AppText.text("筛选下载任务，当前\(filter.title)"))
+        .accessibilityIdentifier("download.filter.menu")
     }
 
     private enum UnifiedDownloadEntry: Identifiable {
@@ -435,7 +538,7 @@ struct DownloadsView: View {
             case .job(let job): return "job:" + job.id.uuidString
             #if canImport(TestFlightKit)
             case .activeTF(let item): return "tf-active:" + item.id
-            case .tfProduct(let item): return "tf:" + item.bundleID
+            case .tfProduct(let item): return "tf:" + item.id
             #endif
             }
         }
@@ -471,6 +574,7 @@ struct DownloadsView: View {
             update: update,
             kept: store.keepsVersion(job),
             decrypted: hasDecrypted,
+            retrying: retryingJobIDs.contains(job.id),
             editing: editing,
             inspecting: { inspecting = job },
             primary: { primary(job) },
@@ -479,7 +583,8 @@ struct DownloadsView: View {
     }
     private func packageRecord(_ job: DownloadJob) -> DecryptRecord? {
         guard let url = manager.fileURL(job) else { return decryptRecords.record(for: job.id) }
-        return packages.attempts(url: url, jobID: job.id).first
+        let knownSize = job.app.size > 0 ? Int(job.app.size) : nil
+        return packages.attempts(url: url, jobID: job.id, knownSize: knownSize).first
     }
     /// All cross-tab requests wait for the actual sheet onDismiss callback.
     private func openPackage(_ route: PackageRoute, start: UUID? = nil) {
@@ -489,12 +594,40 @@ struct DownloadsView: View {
         else if showingActions { showingActions = false }
         else { flushPackageNavigation() }
     }
+    private func storeDetailApp(for job: DownloadJob, update: StoreApp?) -> StoreApp? {
+        if let update { return update }
+        let trimmedID = job.app.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty, trimmedID.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return packageDisplayApp(job)
+    }
+    #if canImport(TestFlightKit)
+    private func testFlightDetailApp(for item: TFProductItem) -> TFBetaApp? {
+        tfModel.apps.first(where: { $0.id == item.appID })
+            ?? tfModel.cachedOtherAccountApps.first(where: { $0.app.id == item.appID })?.app
+    }
+    #endif
     private func flushPackageNavigation() {
+        #if canImport(TestFlightKit)
+        guard !showingActions, inspecting == nil, inspectingTFItem == nil else { return }
+        #else
         guard !showingActions, inspecting == nil else { return }
+        #endif
         if let error = pendingActionError {
             pendingActionError = nil
             store.errorMessage = error
         }
+        if let storeApp = pendingStoreApp {
+            pendingStoreApp = nil
+            viewingStoreApp = storeApp
+            return
+        }
+        #if canImport(TestFlightKit)
+        if let tfApp = pendingTFApp {
+            pendingTFApp = nil
+            viewingTFApp = tfApp
+            return
+        }
+        #endif
         if pendingAddLink {
             pendingAddLink = false
             addLink = true
@@ -555,12 +688,35 @@ struct DownloadsView: View {
     private func shareAction(_ job: DownloadJob) -> [RevealAction] {
         guard job.status == .completed, manager.fileURL(job) != nil else { return [] }
         return [RevealAction(title: "分享", systemImage: "square.and.arrow.up", tint: .blue, role: nil) {
-            if let file = manager.exportURL(job) { share = SharedFile(url: file) }
+            Task { @MainActor in
+                if let file = await manager.exportURLAsync(job) { share = SharedFile(url: file) }
+            }
         }]
     }
     private func downloadUpdate(_ job: DownloadJob) {
+        guard !retryingJobIDs.contains(job.id) else { return }
         UX.feedback()
-        perform { try await store.downloadUpdate(of: job); filter = .all; term = "" }
+        runRowOperation(for: job.id) {
+            try await store.downloadUpdate(of: job)
+            filter = .all
+            term = ""
+        }
+    }
+    private func pauseAllActiveDownloads() {
+        UX.feedback()
+        manager.pauseAll()
+        #if canImport(TestFlightKit)
+        tfModel.pauseAllDownloads()
+        #endif
+        store.infoMessage = AppText.text("已暂停下载")
+    }
+    private func resumeAllPausedDownloads() {
+        UX.feedback()
+        manager.resumeAll()
+        #if canImport(TestFlightKit)
+        tfModel.resumeAllDownloads()
+        #endif
+        store.infoMessage = AppText.text("已继续全部下载")
     }
     private func downloadAllUpdates() {
         let jobs = manager.jobs.filter { updateTargets[$0.id] != nil }
@@ -627,6 +783,12 @@ struct DownloadsView: View {
                 return activeItems + settledItems
             }()
             List {
+                Section {
+                    PageHeader(title: "下载")
+                        .onScrolledUnderBar { headerAway = $0 }
+                        .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
+                }
+                .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 if hasAnyDownloads {
                     Section {
                         SearchInput(text: $term, placeholder: "搜索名称、版本或 Bundle ID", capsule: true)
@@ -655,12 +817,19 @@ struct DownloadsView: View {
                             .tint(UX.tint)
                             .frame(width: 24, height: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(autoInstall.hasProgress || !autoInstall.canCancel
-                                     ? AppText.text("正在自动安装 \(autoInstall.name)（\(Int((autoInstall.fraction * 100).rounded()))%）")
-                                     : AppText.text("正在准备自动安装 \(autoInstall.name)"))
-                                    .font(.subheadline.weight(.medium))
-                                    .monospacedDigit()
-                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text(autoInstall.hasProgress || !autoInstall.canCancel
+                                         ? AppText.text("正在自动安装 \(autoInstall.name)")
+                                         : AppText.text("正在准备自动安装 \(autoInstall.name)"))
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    if autoInstall.hasProgress || !autoInstall.canCancel {
+                                        Text(verbatim: "\(Int((autoInstall.fraction * 100).rounded()))%")
+                                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize()
+                                    }
+                                }
                                 Text(autoInstall.stage == .installing || !autoInstall.canCancel
                                      ? AppText.text("已进入系统安装阶段，无法取消")
                                      : autoInstall.stage == .uploading
@@ -694,101 +863,165 @@ struct DownloadsView: View {
                         })
                     }
                 } else {
-                    ForEach(entries) { entry in
-                        Section {
-                            switch entry {
-                            case .job(let job):
-                                let displayName = job.app.name.isEmpty ? job.app.bundleID : job.app.name
-                                let blocked = packages.protects(job.id) || job.status == .processing || job.status == .pausing
-                                selectableRow(
-                                    .job(job.id),
-                                    disabled: blocked,
-                                    identifier: "download.select." + job.id.uuidString,
-                                    accessibilityName: displayName,
-                                    content: { taskContent(job, update: updates[job.id], editing: true) }
-                                ) {
-                                    taskContent(job, update: updates[job.id], editing: false)
-                                    .accessibilityElement(children: .contain)
-                                    .accessibilityIdentifier("download.task." + job.app.id + "." + job.status.rawValue)
-                                    // Swipe for Delete (full swipe) and, with a file, Share: the row keeps its room for the version.
-                                    .revealActions(id: "download." + job.id.uuidString,
-                                                   enabled: !actionBusy && job.status != .processing && job.status != .pausing,
-                                                   restored: manager.recentlyRestoredIDs.contains(job.id),
-                                                   [.delete(fills: true) { swipeDelete(job.id) }] + shareAction(job))
-                                    .contextMenu {
-                                        if let latest = updates[job.id] {
-                                            Button("下载新版本 \(latest.version)", systemImage: "arrow.down.circle") { downloadUpdate(job) }
-                                        }
-                                        if job.status == .completed && job.updateKey != nil {
-                                            if store.keepsVersion(job) {
-                                                Button("恢复更新提醒", systemImage: "bell") { store.keepVersion(false, of: job); UX.feedback() }
-                                            } else {
-                                                Button("保留此版本", systemImage: "pin") {
-                                                    store.keepVersion(true, of: job); UX.feedback()
-                                                    store.infoMessage = AppText.text("已保留此版本，不再提醒更新")
+                    let firstCompletedEntryID = entries.first(where: { !$0.isActiveTransfer })?.id
+                    #if canImport(TestFlightKit)
+                    let duplicateTFVersionKeys: Set<String> = {
+                        var seen = Set<String>()
+                        var duplicates = Set<String>()
+                        for item in tfProducts.items {
+                            let key = "\(item.bundleID.lowercased())|\(item.shortVersion)"
+                            if !seen.insert(key).inserted { duplicates.insert(key) }
+                        }
+                        return duplicates
+                    }()
+                    #endif
+                    Section {
+                        ForEach(entries) { entry in
+                            Group {
+                                switch entry {
+                                case .job(let job):
+                                    let displayName = job.app.name.isEmpty ? job.app.bundleID : job.app.name
+                                    let blocked = packages.protects(job.id) || job.status == .processing || job.status == .pausing
+                                    selectableRow(
+                                        .job(job.id),
+                                        disabled: blocked,
+                                        identifier: "download.select." + job.id.uuidString,
+                                        accessibilityName: displayName,
+                                        content: { taskContent(job, update: updates[job.id], editing: true) }
+                                    ) {
+                                        taskContent(job, update: updates[job.id], editing: false)
+                                        .accessibilityElement(children: .contain)
+                                        .accessibilityIdentifier("download.task." + job.app.id + "." + job.status.rawValue)
+                                        // Swipe for Delete (full swipe) and, with a file, Share: the row keeps its room for the version.
+                                        .revealActions(id: "download." + job.id.uuidString,
+                                                       enabled: !actionBusy && job.status != .processing && job.status != .pausing,
+                                                       restored: manager.recentlyRestoredIDs.contains(job.id),
+                                                       cardSpacing: 12,
+                                                       [.delete(fills: true) { swipeDelete(job.id) }] + shareAction(job))
+                                        .contextMenu {
+                                            if let latest = updates[job.id] {
+                                                Button("下载新版本 \(latest.version)", systemImage: "arrow.down.circle") { downloadUpdate(job) }
+                                            }
+                                            if let detailTarget = storeDetailApp(for: job, update: updates[job.id]) {
+                                                Button("查看应用详情", systemImage: "arrow.up.right.square") {
+                                                    viewingStoreApp = detailTarget
                                                 }
                                             }
-                                        }
-                                        Button("任务详情", systemImage: "info.circle") { inspecting = job }
-                                        if job.status == .completed, job.rawFormat == nil, let file = manager.fileURL(job) {
-                                            Button("安装包信息", systemImage: "doc.text.magnifyingglass") {
-                                                inspectingPackage = PackageInspectTarget(file: file, job: job)
-                                            }
-                                        }
-                                        if store.settings.proMode, job.status == .completed, job.rawFormat == nil, manager.fileURL(job) != nil {
-                                            if let record = packageRecord(job) {
-                                                let style = DecryptOutcomeStyle(record)
-                                                if style == .running {
-                                                    Button("查看解密进度", systemImage: "circle.dotted") { openPackage(.record(record.id)) }
-                                                } else if style == .success && packages.currentOutput(record) != nil {
-                                                    Button("查看解密结果", systemImage: "lock.open") { openPackage(.record(record.id)) }
-                                                } else if style == .partial && packages.currentOutput(record) != nil {
-                                                    Button("查看部分成功产物", systemImage: "exclamationmark.triangle") { openPackage(.record(record.id)) }
+                                            if job.status == .completed && job.updateKey != nil {
+                                                if store.keepsVersion(job) {
+                                                    Button("恢复更新提醒", systemImage: "bell") { store.keepVersion(false, of: job); UX.feedback() }
                                                 } else {
-                                                    Button("重新解密", systemImage: "lock.open") { startDecrypt(job) }
-                                                }
-                                            } else {
-                                                Button("解密 IPA", systemImage: "lock.open") { startDecrypt(job) }
-                                            }
-                                        }
-                                        if let file = manager.fileURL(job) {
-                                            Button("导出文件", systemImage: "square.and.arrow.up") { share = SharedFile(url: manager.exportURL(job) ?? file) }
-                                            if job.canInstallOnCurrentDevice {
-                                                Button("安装", systemImage: "square.and.arrow.down") { installing = job }
-                                            }
-                                            Button("复制本机链接", systemImage: "link") {
-                                                perform {
-                                                    let url = try await store.installation.localURL(file: file)
-                                                    UIPasteboard.general.string = url.absoluteString
-                                                    store.infoMessage = AppText.text("已复制链接")
+                                                    Button("保留此版本", systemImage: "pin") {
+                                                        store.keepVersion(true, of: job); UX.feedback()
+                                                        store.infoMessage = AppText.text("已保留此版本，不再提醒更新")
+                                                    }
                                                 }
                                             }
-                                        }
-                                        if job.status != .processing && job.status != .pausing {
-                                            Button("删除任务及文件", systemImage: "trash", role: .destructive) { askDelete([.job(job.id)]) }
+                                            Button("任务详情", systemImage: "info.circle") { inspecting = job }
+                                            if job.status == .completed, job.rawFormat == nil, let file = manager.fileURL(job) {
+                                                Button("安装包信息", systemImage: "doc.text.magnifyingglass") {
+                                                    inspectingPackage = PackageInspectTarget(file: file, job: job)
+                                                }
+                                            }
+                                            if store.settings.proMode, job.status == .completed, job.rawFormat == nil, manager.fileURL(job) != nil {
+                                                if let record = packageRecord(job) {
+                                                    let style = DecryptOutcomeStyle(record)
+                                                    if style == .running {
+                                                        Button("查看解密进度", systemImage: "circle.dotted") { openPackage(.record(record.id)) }
+                                                    } else if style == .success && packages.currentOutput(record) != nil {
+                                                        Button("查看解密结果", systemImage: "lock.open") { openPackage(.record(record.id)) }
+                                                    } else if style == .partial && packages.currentOutput(record) != nil {
+                                                        Button("查看部分成功产物", systemImage: "exclamationmark.triangle") { openPackage(.record(record.id)) }
+                                                    } else {
+                                                        Button("重新解密", systemImage: "lock.open") { startDecrypt(job) }
+                                                    }
+                                                } else {
+                                                    Button("解密 IPA", systemImage: "lock.open") { startDecrypt(job) }
+                                                }
+                                            }
+                                            if let file = manager.fileURL(job) {
+                                                Button("导出文件", systemImage: "square.and.arrow.up") {
+                                                    Task { @MainActor in
+                                                        let exported = await manager.exportURLAsync(job) ?? file
+                                                        share = SharedFile(url: exported)
+                                                    }
+                                                }
+                                                if job.canInstallOnCurrentDevice {
+                                                    Button("安装", systemImage: "square.and.arrow.down") { installing = job }
+                                                }
+                                                Button("复制本机链接", systemImage: "link") {
+                                                    MicroHintStore.shared.complete(.downloadsSwipeAndMenu)
+                                                    perform {
+                                                        let url = try await store.installation.localURL(file: file)
+                                                        UIPasteboard.general.string = url.absoluteString
+                                                        UX.feedback()
+                                                        store.infoMessage = AppText.text("已复制到剪贴板")
+                                                    }
+                                                }
+                                            }
+                                            if job.status != .processing && job.status != .pausing {
+                                                Button("删除任务及文件", systemImage: "trash", role: .destructive) { askDelete([.job(job.id)]) }
+                                            }
                                         }
                                     }
+                                #if canImport(TestFlightKit)
+                                case .activeTF(let item):
+                                    tfActiveDownloadRow(item)
+                                case .tfProduct(let item):
+                                    let hasSibling = duplicateTFVersionKeys.contains("\(item.bundleID.lowercased())|\(item.shortVersion)")
+                                    tfProductRow(item, hasSiblingVersion: hasSibling)
+                                #endif
                                 }
-                            #if canImport(TestFlightKit)
-                            case .activeTF(let item):
-                                tfActiveDownloadRow(item)
-                            case .tfProduct(let item):
-                                tfProductRow(item)
-                            #endif
                             }
-                        } header: {
-                            if entry.id == entries.first?.id {
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(headerSummary(totalCount: entries.count, updates: updates))
-                                    Spacer()
-                                    // One update has its own button on the row.
-                                    if !editing && updates.count > 1 {
-                                        Button("全部更新") { downloadAllUpdates() }
-                                            .font(.body.weight(.semibold)).textCase(nil).buttonStyle(.borderless)
-                                            .disabled(actionBusy)
-                                            .accessibilityIdentifier("downloads.update-all")
-                                    }
+                            .microHintPopover(
+                                id: .downloadsSwipeAndMenu,
+                                message: "左滑可分享或删除（5 秒内可撤销），长按查看更多",
+                                symbol: "hand.draw",
+                                arrowEdge: .top,
+                                when: !editing && entry.id == firstCompletedEntryID
+                            )
+                        }
+                    } header: {
+                        let activeEntriesCount = entries.filter(\.isActiveTransfer).count
+                        let canPauseHeader = manager.jobs.contains { [.running, .queued].contains($0.status) }
+                            || {
+                                #if canImport(TestFlightKit)
+                                return tfModel.activeDownloads.contains {
+                                    let stage = tfModel.rows[$0.id]?.stage ?? .idle
+                                    return stage == .resolving || stage == .installing || stage == .downloading
                                 }
+                                #else
+                                return false
+                                #endif
+                            }()
+                        let canResumeHeader = manager.jobs.contains { $0.status == .paused }
+                            || {
+                                #if canImport(TestFlightKit)
+                                return tfModel.activeDownloads.contains { tfModel.rows[$0.id]?.stage == .paused }
+                                #else
+                                return false
+                                #endif
+                            }()
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(headerSummary(totalCount: entries.count, updates: updates))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 8)
+                            if !editing && activeEntriesCount >= 2 && (canPauseHeader || canResumeHeader) {
+                                Button(canPauseHeader ? "全部暂停" : "全部继续") {
+                                    if canPauseHeader { pauseAllActiveDownloads() } else { resumeAllPausedDownloads() }
+                                }
+                                .font(.caption.weight(.semibold)).textCase(nil).buttonStyle(.borderless)
+                                .accessibilityIdentifier("downloads.header.pause-resume-all")
+                            } else if !editing && updates.count > 1 {
+                                Button("全部更新") { downloadAllUpdates() }
+                                    .font(.caption.weight(.semibold)).textCase(nil).buttonStyle(.borderless)
+                                    .disabled(actionBusy)
+                                    .accessibilityIdentifier("downloads.update-all")
+                            }
+                            if !editing {
+                                inlineFilterMenu
                             }
                         }
                     }
@@ -803,44 +1036,68 @@ struct DownloadsView: View {
         let isPaused = state.stage == .paused
         let isDownloading = state.stage == .downloading
         let sizeText = state.total > 0 ? state.total.byteLabel : ""
-        let metaText = [item.versionLabel, sizeText].filter { !$0.isEmpty }.joined(separator: " · ")
+
+        let heading = HStack(spacing: 14) {
+            TFAppIconView(
+                fileURL: item.iconURL,
+                colors: item.iconColors,
+                appName: item.displayName,
+                size: 64,
+                revision: tfModel.iconRevisions[item.id] ?? 0
+            )
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: item.displayName)
+                    .font(.body.weight(.medium))
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    TestFlightIcon(size: 14)
+                        .frame(minWidth: 16)
+                    if let badge = item.nonPhonePlatformBadge {
+                        PlatformGlyph(platform: badge, size: 14)
+                            .frame(minWidth: 16)
+                    }
+                    if !item.versionLabel.isEmpty {
+                        Text(verbatim: item.versionLabel)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if !sizeText.isEmpty {
+                        if !item.versionLabel.isEmpty {
+                            Text(verbatim: "·")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(verbatim: sizeText)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(2)
+                    }
+                }
+                tfActiveStatusLine(item: item, state: state)
+                    .id(state.stage)
+                    .transition(.statusSwap(reduceMotion: reduceMotion))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
-                TFAppIconView(
-                    fileURL: item.iconURL,
-                    colors: item.iconColors,
-                    appName: item.displayName,
-                    size: 64,
-                    revision: tfModel.iconRevisions[item.id] ?? 0
-                )
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: item.displayName)
-                        .font(.body.weight(.medium))
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        TestFlightIcon()
-                            .frame(minWidth: 16)
-                        if let badge = item.nonPhonePlatformBadge {
-                            PlatformGlyph(platform: badge, size: 13)
-                                .frame(minWidth: 16)
-                        }
-                        if !metaText.isEmpty {
-                            Text(verbatim: metaText)
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    heading
+                    if !editing {
+                        tfActiveTrailingControl(item: item, state: state)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
                     }
-                    tfActiveStatusLine(item: item, state: state)
-                        .id(state.stage)
-                        .transition(.statusSwap(reduceMotion: reduceMotion))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if !editing {
-                    tfActiveTrailingControl(item: item, state: state)
-                        .frame(minWidth: 74, minHeight: 44, alignment: .center)
+            } else {
+                HStack(spacing: 12) {
+                    heading
+                    if !editing {
+                        tfActiveTrailingControl(item: item, state: state)
+                            .frame(minWidth: 74, minHeight: 44, alignment: .center)
+                    }
                 }
             }
             if (isDownloading || isPaused), state.total > 0 {
@@ -871,6 +1128,7 @@ struct DownloadsView: View {
         .revealActions(
             id: "download.tf.active." + item.id,
             enabled: !editing && state.stage != .verifying,
+            cardSpacing: 12,
             [
                 .delete(isFailed ? "移除" : "删除", fills: true) {
                     UX.tapLight()
@@ -880,6 +1138,9 @@ struct DownloadsView: View {
             ]
         )
         .contextMenu {
+            Button("查看应用详情", systemImage: "arrow.up.right.square") {
+                viewingTFApp = item.app
+            }
             if isFailed {
                 Button("重试", systemImage: "arrow.clockwise") {
                     UX.tapLight()
@@ -925,25 +1186,13 @@ struct DownloadsView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         case .downloading:
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let metric = tfModel.metrics(for: item.id)
-                let now = ProcessInfo.processInfo.systemUptime
-                let speed = metric?.rate(at: now) ?? 0
-                let progress = state.total > 0
-                    ? "\(state.received.byteLabel) / \(state.total.byteLabel)"
-                    : (state.received > 0 ? state.received.byteLabel : "")
-                let speedText = speed > 0 ? "\(Int64(min(speed, Double(Int64.max / 2))).byteLabel)/s" : ""
-                let eta: String = {
-                    guard let seconds = metric?.remaining(expected: state.total, at: now), seconds.isFinite else { return "" }
-                    return seconds < 60 ? AppText.text("剩余 \(max(1, Int(seconds))) 秒")
-                        : seconds < 3600 ? AppText.text("剩余 \(Int(ceil(seconds / 60))) 分钟")
-                        : AppText.text("剩余 \(Int(ceil(min(seconds / 3600, 999)))) 小时")
-                }()
-                Text([progress, speedText, eta].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            TFActiveDownloadingStatusHost(
+                itemID: item.id,
+                fallbackReceived: state.received,
+                fallbackTotal: state.total,
+                progressState: tfModel.progressStore.state(for: item.id),
+                metricsProvider: { tfModel.metrics(for: item.id) }
+            )
         case .paused:
             let progress = state.total > 0
                 ? "\(state.received.byteLabel) / \(state.total.byteLabel)"
@@ -966,67 +1215,30 @@ struct DownloadsView: View {
 
     @ViewBuilder
     private func tfActiveTrailingControl(item: TFActiveDownloadItem, state: TFRowState) -> some View {
-        let phase: AppStoreActionPhase? = {
+        TFActiveTrailingControlHost(
+            item: item,
+            state: state,
+            progressState: tfModel.progressStore.state(for: item.id)
+        ) {
             switch state.stage {
-            case .resolving, .installing:
-                return .loading
-            case .downloading:
-                return state.total > 0 ? .downloading(state.fraction) : .loading
+            case .resolving, .installing, .downloading:
+                tfModel.pause(item.app)
             case .paused:
-                return .capsule(title: "继续", filled: false, enabled: true)
-            case .verifying:
-                return .processing
+                tfModel.resume(item.app)
             case .failed:
-                return .capsule(title: "重试", filled: false, enabled: true)
-            case .idle, .done:
-                return nil
-            }
-        }()
-        if let phase {
-            let label: String = {
-                switch state.stage {
-                case .resolving, .installing: return AppText.text("等待下载，点按暂停")
-                case .downloading: return AppText.text("暂停")
-                case .paused: return AppText.text("继续")
-                case .verifying: return AppText.text("正在校验 \(item.displayName)")
-                case .failed: return AppText.text("重试")
-                case .idle, .done: return ""
-                }
-            }()
-            let valueText: String? = state.stage == .downloading && state.total > 0
-                ? "\(Int(state.fraction * 100))%"
-                : nil
-            AppStoreActionButton(
-                phase: phase,
-                alignment: .center,
-                insideNavigationLink: false,
-                showsStopSquare: false,
-                ringSymbol: "pause.fill",
-                usesSpinningProcessingRing: true,
-                accessibilityLabelText: label,
-                accessibilityValueText: valueText
-            ) {
-                switch state.stage {
-                case .resolving, .installing, .downloading:
-                    tfModel.pause(item.app)
-                case .paused:
-                    tfModel.resume(item.app)
-                case .failed:
-                    tfModel.start(item.app)
-                case .verifying, .idle, .done:
-                    break
-                }
+                tfModel.start(item.app)
+            case .verifying, .idle, .done:
+                break
             }
         }
     }
 
-    private func tfRowContent(_ item: TFProductItem, editing: Bool) -> some View {
+    private func tfRowContent(_ item: TFProductItem, record: DecryptRecord?, hasSiblingVersion: Bool, editing: Bool) -> some View {
         let isInstalling = tfModel.installingAppIDs.contains(item.appID)
-        let record = packages.attempts(url: item.fileURL).first
         let hasDecrypted = store.settings.proMode
             && record.map { DecryptOutcomeStyle($0) == .success && packages.currentOutput($0) != nil } == true
         let sizeText = item.fileSize > 0 ? item.fileSize.byteLabel : ""
-        let metaText = [item.compactVersionLabel, sizeText].filter { !$0.isEmpty }.joined(separator: " · ")
+        let versionText = hasSiblingVersion ? item.versionBuildLabel : item.compactVersionLabel
 
         let heading = HStack(spacing: 14) {
             TFAppIconView(
@@ -1041,28 +1253,44 @@ struct DownloadsView: View {
                     .font(.body.weight(.medium))
                     .lineLimit(2)
                 HStack(spacing: 6) {
-                    TestFlightIcon()
+                    TestFlightIcon(size: 14)
                         .frame(minWidth: 16)
                     if let badge = item.nonPhonePlatformBadge {
-                        PlatformGlyph(platform: badge, size: 13)
+                        PlatformGlyph(platform: badge, size: 14)
                             .frame(minWidth: 16)
                     }
-                    if !metaText.isEmpty {
-                        Text(verbatim: metaText)
+                    if !versionText.isEmpty {
+                        Text(verbatim: versionText)
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    if !sizeText.isEmpty {
+                        if !versionText.isEmpty {
+                            Text(verbatim: "·")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(verbatim: sizeText)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(2)
                     }
                 }
                 HStack(spacing: 8) {
                     TaskStatusPill(status: .completed)
                     if hasDecrypted {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Image(systemName: "lock.open.fill").imageScale(.small).accessibilityHidden(true)
                             Text("已解密")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
-                        .font(.caption.weight(.medium))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
@@ -1070,26 +1298,43 @@ struct DownloadsView: View {
         }
         .contentShape(Rectangle())
 
-        return HStack(spacing: 10) {
-            if editing {
-                heading
-            } else {
-                Button {
-                    inspectingTFItem = item
-                } label: {
-                    heading
-                }
-                .buttonStyle(RevealRowButtonStyle())
-            }
-
+        let actionControl = Group {
             if !editing && item.canInstallOnCurrentDevice {
-                Button(isInstalling ? "正在处理…" : "安装") {
-                    UX.tapLight()
+                AppStoreActionButton(
+                    phase: isInstalling
+                        ? .loading
+                        : .capsule(title: AppText.text("安装"), filled: true, enabled: true),
+                    insideNavigationLink: false,
+                    accessibilityLabelText: isInstalling ? AppText.text("正在处理…") : AppText.text("安装")
+                ) {
                     installingTFItem = item
                 }
-                .buttonStyle(CapsuleButtonStyle(filled: true))
-                .disabled(isInstalling)
                 .accessibilityIdentifier("download.tf.install." + item.id)
+            }
+        }
+
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    if editing {
+                        heading
+                    } else {
+                        Button { inspectingTFItem = item } label: { heading }
+                            .buttonStyle(RevealRowButtonStyle())
+                    }
+                    actionControl
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    if editing {
+                        heading
+                    } else {
+                        Button { inspectingTFItem = item } label: { heading }
+                            .buttonStyle(RevealRowButtonStyle())
+                    }
+                    actionControl
+                }
             }
         }
         .padding(.vertical, 8)
@@ -1097,7 +1342,7 @@ struct DownloadsView: View {
 
     private func tfTaskDetailSheet(_ item: TFProductItem) -> some View {
         let record = packages.attempts(url: item.fileURL).first
-        return NavigationStack {
+        return CompatStack {
             Form {
                 Section {
                     HStack(spacing: 14) {
@@ -1114,7 +1359,7 @@ struct DownloadsView: View {
                                 .lineLimit(2)
                             HStack(spacing: 6) {
                                 TestFlightIcon(size: 14)
-                                PlatformGlyph(platform: item.clientPlatformKey, size: 13)
+                                PlatformGlyph(platform: item.clientPlatformKey, size: 14)
                                 Text(verbatim: PlatformGlyph.displayName(for: item.clientPlatformKey))
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
@@ -1122,12 +1367,22 @@ struct DownloadsView: View {
                             if !item.versionBuildLabel.isEmpty {
                                 Text(verbatim: item.versionBuildLabel)
                                     .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
                     .padding(.vertical, 4)
                     TaskStatusPill(status: .completed)
+                    if let tfApp = testFlightDetailApp(for: item) {
+                        Button {
+                            UX.tapLight()
+                            pendingTFApp = tfApp
+                            inspectingTFItem = nil
+                        } label: {
+                            Label("查看应用详情", systemImage: "arrow.up.right.square")
+                        }
+                        .accessibilityIdentifier("download.tf.detail.open-app")
+                    }
                 }
 
                 Section("任务信息") {
@@ -1145,15 +1400,17 @@ struct DownloadsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    LabeledContent("下载时间", value: item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
+                    LabeledContent("下载时间") {
+                        Text(item.modifiedAt.formatted(date: .abbreviated, time: .shortened)).monospacedDigit()
+                    }
                     if item.fileSize > 0 {
-                        LabeledContent("大小", value: item.fileSize.byteLabel)
+                        LabeledContent("大小") { Text(item.fileSize.byteLabel).monospacedDigit() }
                     }
                     if !item.shortVersion.isEmpty {
-                        LabeledContent("包内版本", value: item.shortVersion)
+                        LabeledContent("包内版本") { Text(verbatim: item.shortVersion).monospacedDigit() }
                     }
                     if !item.buildVersion.isEmpty {
-                        LabeledContent("构建号", value: item.buildVersion)
+                        LabeledContent("构建号") { Text(verbatim: item.buildVersion).monospacedDigit() }
                     }
                     if !item.bundleID.isEmpty {
                         LabeledContent("Bundle ID") {
@@ -1179,7 +1436,7 @@ struct DownloadsView: View {
                 }
 
                 Section {
-                    ShareLink(item: item.fileURL) {
+                    CompatShareLink(item: item.fileURL) {
                         Label("导出文件", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -1228,26 +1485,30 @@ struct DownloadsView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
+        .compatibleFormSheetSizing()
     }
 
-    private func tfProductRow(_ item: TFProductItem) -> some View {
-        let record = packages.attempts(url: item.fileURL).first
+    private func tfProductRow(_ item: TFProductItem, hasSiblingVersion: Bool) -> some View {
+        let knownSize = item.fileSize > 0 ? Int(item.fileSize) : nil
+        let record = packages.attempts(url: item.fileURL, knownSize: knownSize).first
+        let isProtected = packages.protects(url: item.fileURL, knownSize: knownSize)
         return selectableRow(
             .tf(item.id),
-            disabled: packages.protects(url: item.fileURL),
+            disabled: isProtected,
             identifier: "download.select.tf." + item.id,
             accessibilityName: item.displayName,
-            content: { tfRowContent(item, editing: true) }
+            content: { tfRowContent(item, record: record, hasSiblingVersion: hasSiblingVersion, editing: true) }
         ) {
-            tfRowContent(item, editing: false)
+            tfRowContent(item, record: record, hasSiblingVersion: hasSiblingVersion, editing: false)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("download.tf." + item.id)
                 .revealActions(
                     id: "download.tf." + item.id,
-                    enabled: !actionBusy && !packages.protects(url: item.fileURL),
+                    enabled: !actionBusy && !isProtected,
                     restored: tfProducts.recentlyRestoredBundleIDs.contains(item.id),
+                    cardSpacing: 12,
                     [
                         .delete(fills: true) { removeTFWithUndo(item) },
                         RevealAction(title: "分享", systemImage: "square.and.arrow.up", tint: .blue, role: nil) {
@@ -1256,6 +1517,11 @@ struct DownloadsView: View {
                     ]
                 )
                 .contextMenu {
+                    if let tfApp = testFlightDetailApp(for: item) {
+                        Button("查看应用详情", systemImage: "arrow.up.right.square") {
+                            viewingTFApp = tfApp
+                        }
+                    }
                     Button("任务详情", systemImage: "info.circle") {
                         inspectingTFItem = item
                     }
@@ -1319,12 +1585,11 @@ struct DownloadsView: View {
         perform {
             var imported = 0
             var failures: [String] = []
-            let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
             for url in files {
                 do { try await manager.importFile(url); imported += 1 }
                 catch { failures.append(AppText.text("\(url.lastPathComponent)：\(error.localizedDescription)")) }
                 // The picker hands over a private copy; don't leave a second copy of a large IPA behind.
-                if url.resolvingSymlinksInPath().path.hasPrefix(temporary) { try? FileManager.default.removeItem(at: url) }
+                DocumentImportReader.cleanupImportedCopyIfTemporary(url)
             }
             if imported > 0 { filter = .all; term = ""; store.infoMessage = AppText.text("已导入 \(imported) 个安装包") }
             if !failures.isEmpty { store.errorMessage = failures.joined(separator: "\n") }
@@ -1348,19 +1613,26 @@ struct DownloadsView: View {
         case .failed:
             let isRetryableOfficialMacPkg = job.rawFormat == "pkg" && UInt64(job.app.id) != nil && store.apple.active != nil
             if job.asset != nil || isRetryableOfficialMacPkg {
-                perform { try await store.refreshDownload(job) }
+                runRowOperation(for: job.id) { try await store.refreshDownload(job) }
             } else {
                 manager.resume(job.id)
             }
         case .completed:
-            if job.rawFormat != nil, let file = manager.exportURL(job) {
-                share = SharedFile(url: file)
+            if job.rawFormat != nil {
+                Task { @MainActor in
+                    if let file = await manager.exportURLAsync(job) {
+                        share = SharedFile(url: file)
+                    } else {
+                        installing = job
+                    }
+                }
             } else { installing = job }
         default: break
         }
     }
     private func swipeDelete(_ id: UUID) {
         guard !actionBusy, !swipingDelete.contains(id), !packages.protects(id) else { return }
+        MicroHintStore.shared.complete(.downloadsSwipeAndMenu)
         withAnimation(UX.motion(reduceMotion)) { _ = swipingDelete.insert(id) }
         Task { @MainActor in
             defer { _ = withAnimation(UX.motion(reduceMotion)) { swipingDelete.remove(id) } }
@@ -1397,12 +1669,22 @@ struct DownloadsView: View {
         )
         #if canImport(TestFlightKit)
         pendingDeleteTF = tfProducts.items.filter {
-            (requestedTFBundles.contains($0.id) || requestedTFBundles.contains($0.bundleID))
+            requestedTFBundles.contains($0.id)
                 && !packages.protects(url: $0.fileURL)
         }
         #endif
         if pendingDeleteCount == 0 { store.infoMessage = AppText.text("任务处理完成后才能删除") }
         else { confirmingDelete = true }
+    }
+    private func runRowOperation(for id: UUID, _ operation: @escaping () async throws -> Void) {
+        guard retryingJobIDs.insert(id).inserted else { return }
+        Task {
+            defer { retryingJobIDs.remove(id) }
+            do { try await SAPSigner.$userInitiated.withValue(true) { try await operation() } }
+            catch is CancellationError { }
+            catch AppleLoginError.verificationRequired { store.requestVerification { runRowOperation(for: id, operation) } }
+            catch { store.errorMessage = error.localizedDescription }
+        }
     }
     private func perform(_ operation: @escaping () async throws -> Void) {
         guard !actionBusy else { return }; actionBusy = true
@@ -1426,12 +1708,16 @@ struct DownloadTaskRow: View {
     /// Kept at this version: no update reminders.
     var kept = false
     var decrypted = false
+    var retrying = false
     var editing = false
     var inspecting: () -> Void
     var primary: () -> Void
     var updating: () -> Void = {}
-    /// The status seen last, so finishing in front of the user can be shown.
-    @State private var seenStatus: DownloadStatus?
+    private final class StatusTracker {
+        var seen: DownloadStatus?
+    }
+    /// The status seen last, kept in a reference box so `.onAppear` never triggers a redundant SwiftUI body pass during scroll.
+    @State private var statusTracker = StatusTracker()
     /// Just finished: the ring closes into a check before Install appears.
     @State private var celebrating = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1443,7 +1729,9 @@ struct DownloadTaskRow: View {
         switch job.platformLabel {
         case "tvOS": return "appletv"
         case "iPad": return "ipad"
-        case "Mac": return "macbook"
+        case "Mac":
+            if #available(iOS 17, *) { return "macbook" }
+            return "laptopcomputer"
         case "iOS": return "iphone"
         default: return "shippingbox"
         }
@@ -1501,41 +1789,53 @@ struct DownloadTaskRow: View {
         }
         .contentShape(Rectangle())
     }
+    private var activeAutoInstall: DownloadManager.AutoInstallProgress? {
+        guard let current = manager.autoInstalling, current.id == job.id else { return nil }
+        return current
+    }
     /// Identity of the status line and trailing control: a change swaps them
     /// with the sequential transition below instead of a cross-fade.
     private var controlKey: String {
-        "\(job.status.rawValue)-\(manager.cancelling.contains(job.id))"
+        "\(job.status.rawValue)-\(manager.cancelling.contains(job.id))-\(activeAutoInstall != nil)"
     }
     @ViewBuilder private var statusLine: some View {
-        switch job.status {
-        case .running:
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let metric = manager.metrics(for: job.id)
-                let now = ProcessInfo.processInfo.systemUptime
-                let speed = metric?.rate(at: now) ?? 0
-                Text([progressText, speed > 0 ? "\(Int64(min(speed, Double(Int64.max / 2))).byteLabel)/s" : "",
-                      etaText(metric?.remaining(expected: job.expected, at: now))]
-                    .filter { !$0.isEmpty }.joined(separator: " · "))
+        if let install = activeAutoInstall {
+            let pct = Int((install.fraction * 100).rounded())
+            Text(install.hasProgress ? "\(AppText.text("正在安装")) \(pct)%" : AppText.text("正在安装"))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        } else {
+            switch job.status {
+            case .running:
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    let metric = manager.metrics(for: job.id)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let speed = metric?.rate(at: now) ?? 0
+                    Text([progressText, speed > 0 ? "\(Int64(min(speed, Double(Int64.max / 2))).byteLabel)/s" : "",
+                          etaText(metric?.remaining(expected: job.expected, at: now))]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .paused, .pausing:
+                Text([job.status.title, progressText].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
-            }
-        case .paused, .pausing:
-            Text([job.status.title, progressText].filter { !$0.isEmpty }.joined(separator: " · "))
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
-        case .processing:
-            Text(manager.cancelling.contains(job.id) ? AppText.text("正在取消…") : manager.processingDetail[job.id] ?? job.status.title)
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2)
-        case .completed:
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 3) {
-                    completedStatusItems
+            case .processing:
+                Text(manager.cancelling.contains(job.id) ? AppText.text("正在取消…") : manager.processingDetail[job.id] ?? job.status.title)
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2)
+            case .completed:
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 3) {
+                        completedStatusItems
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        completedStatusItems
+                    }
                 }
-            } else {
-                HStack(spacing: 8) {
-                    completedStatusItems
-                }
+            default:
+                TaskStatusPill(status: job.status)
             }
-        default:
-            TaskStatusPill(status: job.status)
         }
     }
     @ViewBuilder private var completedStatusItems: some View {
@@ -1544,10 +1844,11 @@ struct DownloadTaskRow: View {
             HStack(spacing: 3) {
                 Image(systemName: "lock.open.fill").imageScale(.small).accessibilityHidden(true)
                 Text("已解密")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .font(.caption.weight(.medium))
             .foregroundStyle(.secondary)
-            .fixedSize(horizontal: true, vertical: false)
             .accessibilityElement(children: .combine)
         }
     }
@@ -1561,6 +1862,10 @@ struct DownloadTaskRow: View {
             : AppText.text("剩余 \(Int(ceil(min(seconds / 3600, 999)))) 小时")
     }
     private var trailingPhase: AppStoreActionPhase? {
+        if retrying { return .loading }
+        if let install = activeAutoInstall {
+            return install.hasProgress ? .downloading(install.fraction) : .processing
+        }
         switch job.status {
         case .running:
             return job.expected > 0 ? .downloading(job.progress) : .loading
@@ -1585,6 +1890,9 @@ struct DownloadTaskRow: View {
         }
     }
     private var trailingAccessibilityLabel: String {
+        if let install = activeAutoInstall {
+            return install.canCancel ? AppText.text("取消") : AppText.text("正在安装")
+        }
         switch job.status {
         case .running: return AppText.text("暂停")
         case .queued: return AppText.text("等待下载，点按暂停")
@@ -1599,9 +1907,20 @@ struct DownloadTaskRow: View {
         }
     }
     private var trailingAccessibilityValue: String? {
-        job.status == .running && job.expected > 0 ? "\(Int(job.progress * 100))%" : nil
+        if let install = activeAutoInstall, install.hasProgress {
+            return "\(Int((install.fraction * 100).rounded()))%"
+        }
+        return job.status == .running && job.expected > 0 ? "\(Int(job.progress * 100))%" : nil
     }
     private func handleTrailingTap() {
+        guard !retrying else { return }
+        if let install = activeAutoInstall {
+            if install.canCancel {
+                UX.feedback()
+                _ = manager.cancelAutoInstall(job.id)
+            }
+            return
+        }
         switch job.status {
         case .processing where manager.cancelling.contains(job.id):
             break
@@ -1620,19 +1939,20 @@ struct DownloadTaskRow: View {
     }
     @ViewBuilder private var trailingControls: some View {
         if showsTrailingControl, let phase = trailingPhase {
+            let install = activeAutoInstall
             AppStoreActionButton(
                 phase: phase,
                 alignment: .center,
                 insideNavigationLink: false,
-                showsStopSquare: false,
-                ringSymbol: "pause.fill",
+                showsStopSquare: install?.canCancel ?? false,
+                ringSymbol: install == nil ? "pause.fill" : "",
                 usesSpinningProcessingRing: true,
                 accessibilityLabelText: trailingAccessibilityLabel,
                 accessibilityValueText: trailingAccessibilityValue,
                 action: handleTrailingTap
             )
             .accessibilityIdentifier(
-                job.status == .completed && !celebrating && job.canInstallOnCurrentDevice
+                install == nil && job.status == .completed && !celebrating && job.canInstallOnCurrentDevice
                     ? "download.install." + job.app.id
                     : "download.action." + job.app.id
             )
@@ -1653,7 +1973,9 @@ struct DownloadTaskRow: View {
                     trailingControls
                 }
             }
-            if [.running, .pausing, .paused].contains(job.status), job.expected > 0 {
+            if let install = activeAutoInstall, install.hasProgress {
+                ProgressView(value: install.fraction).tint(UX.tint)
+            } else if [.running, .pausing, .paused].contains(job.status), job.expected > 0 {
                 ProgressView(value: job.progress).tint(job.status == .running ? UX.tint : .secondary)
                     .animation(reduceMotion ? nil : .linear(duration: 0.25), value: job.progress)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: job.status == .running)
@@ -1661,15 +1983,22 @@ struct DownloadTaskRow: View {
                     .accessibilityLabel("下载进度").accessibilityValue("\(Int(job.progress * 100))%")
             }
             if job.status == .completed && kept {
-                Label("已保留此版本，不提醒更新", systemImage: "pin.fill")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .accessibilityIdentifier("download.kept." + job.app.id)
+                HStack(spacing: 4) {
+                    Image(systemName: "pin.fill").imageScale(.small).accessibilityHidden(true)
+                    Text("已保留此版本，不提醒更新")
+                }
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("download.kept." + job.app.id)
             } else if job.status == .completed, let update {
                 // Its own button: the heading above is already one.
                 Button(action: updating) {
-                    Label("有新版本 \(update.version)，点按下载", systemImage: "arrow.down.circle.fill")
-                        .font(.caption.weight(.semibold)).foregroundStyle(UX.tint).lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).contentShape(Rectangle())
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle.fill").imageScale(.small).accessibilityHidden(true)
+                        Text("有新版本 \(update.version)，点按下载")
+                    }
+                    .font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(UX.tint).lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(RevealRowButtonStyle())
                 .transition(.opacity)
@@ -1691,10 +2020,10 @@ struct DownloadTaskRow: View {
         .animation(reduceMotion ? nil : .compatibleSnappy(duration: 0.34), value: job.error)
         .animation(reduceMotion ? nil : .compatibleSnappy(duration: 0.34), value: job.expected > 0)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: update?.version)
-        .onAppear { seenStatus = job.status }
+        .onAppear { statusTracker.seen = job.status }
         .compatibleOnChange(of: job.status) { status in
-            let before = seenStatus
-            seenStatus = status
+            let before = statusTracker.seen
+            statusTracker.seen = status
             if status != .completed { celebrating = false }
             // Finished while on screen: give tactile confirmation and celebrate briefly.
             guard status == .completed, before == .running || before == .processing else { return }
@@ -1737,14 +2066,17 @@ private struct TaskSizeRows: View {
         let current = progress.applying(to: job)
         let total = current.expected > 0 ? current.expected : current.app.size
         if current.status == .completed {
-            if total > 0 { LabeledContent("大小", value: total.byteLabel) }
+            if total > 0 { LabeledContent("大小") { Text(total.byteLabel).monospacedDigit() } }
         } else {
             let pct = total > 0 ? Int((Double(current.downloaded) / Double(total) * 100).rounded(.down)) : 0
-            LabeledContent("已下载", value: total > 0 && current.downloaded > 0
-                           ? AppText.text("\(current.downloaded.byteLabel)（\(pct)%）")
-                           : current.downloaded.byteLabel)
-                .accessibilityIdentifier("download.detail.downloaded")
-            if total > 0 { LabeledContent("大小", value: total.byteLabel) }
+            LabeledContent("已下载") {
+                Text(total > 0 && current.downloaded > 0
+                     ? AppText.text("\(current.downloaded.byteLabel)（\(pct)%）")
+                     : current.downloaded.byteLabel)
+                    .monospacedDigit()
+            }
+            .accessibilityIdentifier("download.detail.downloaded")
+            if total > 0 { LabeledContent("大小") { Text(total.byteLabel).monospacedDigit() } }
         }
     }
 }
@@ -1764,55 +2096,58 @@ private struct AddDownloadSheet: View {
     let onResumeAll: () -> Void
     let onError: (String) -> Void
 
-    @State private var picker: PickerKind?
-
-    private enum PickerKind: String, Identifiable {
-        case ipa, decrypt
-        var id: String { rawValue }
-    }
+    @Environment(\.dismiss) private var dismiss
+    @State private var picking = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("添加下载").font(.title3.weight(.semibold)).padding(.bottom, 6)
-                Button { picker = .ipa } label: {
-                    Label("导入 IPA", systemImage: "square.and.arrow.down")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        CompatStack {
+            List {
+                Section {
+                    Button { picking = true } label: {
+                        Label("导入 IPA", systemImage: "square.and.arrow.down")
+                    }
+                    .accessibilityIdentifier("downloads.import")
+
+                    Button(action: onLink) {
+                        Label("通过链接下载", systemImage: "link")
+                    }
+
+                    if proMode {
+                        Button(action: onPackages) {
+                            Label("管理与解密 IPA", systemImage: "shippingbox")
+                        }
+                        .accessibilityIdentifier("downloads.decrypt-import")
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("downloads.import")
-                Button(action: onLink) {
-                    Label("通过链接下载", systemImage: "link")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                if proMode {
-                Button(action: onPackages) {
-                    Label("管理与解密 IPA", systemImage: "shippingbox")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("downloads.decrypt-import")
-                }
+
                 if hasActiveJobs {
-                    Divider()
-                    Button("暂停全部", systemImage: "pause.circle", action: onPauseAll)
+                    Section {
+                        Button(action: onPauseAll) {
+                            Label("暂停全部", systemImage: "pause.circle")
+                        }
                         .disabled(!canPause)
-                        .frame(minHeight: 44)
-                    Button("继续全部", systemImage: "play.circle", action: onResumeAll)
+
+                        Button(action: onResumeAll) {
+                            Label("继续全部", systemImage: "play.circle")
+                        }
                         .disabled(!canResume)
-                        .frame(minHeight: 44)
+                    }
                 }
             }
-            .padding(24)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .toolPage()
+            .navigationTitle("添加下载")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
-        .compatibleScrollBounce()
-        .compatPresentationDetents([.height(hasActiveJobs ? 380 : 260), .large])
+        .compatPresentationDetents([.medium, .large])
         .compatPresentationDragIndicator(.visible)
-        .sheet(item: $picker) { kind in
-            PackageDocumentPicker { result in
-                picker = nil
+        .compatibleFormSheetSizing()
+        .background {
+            PackageDocumentPicker(isPresented: $picking) { result in
                 switch result {
                 case .success(let urls):
                     onImport(urls)
@@ -1820,7 +2155,107 @@ private struct AddDownloadSheet: View {
                     onError(error.localizedDescription)
                 }
             }
-            .ignoresSafeArea()
+            .frame(width: 0, height: 0)
         }
     }
 }
+
+#if canImport(TestFlightKit)
+/// Leaf status-line host observing only one TestFlight download's isolated byte progress.
+private struct TFActiveDownloadingStatusHost: View {
+    let itemID: String
+    let fallbackReceived: Int64
+    let fallbackTotal: Int64
+    @ObservedObject var progressState: TFRowProgressState
+    let metricsProvider: () -> TransferMetrics?
+
+    private var received: Int64 {
+        progressState.received > 0 || progressState.total > 0 ? progressState.received : fallbackReceived
+    }
+    private var total: Int64 {
+        progressState.total > 0 ? progressState.total : fallbackTotal
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let metric = metricsProvider()
+            let now = ProcessInfo.processInfo.systemUptime
+            let speed = metric?.rate(at: now) ?? 0
+            let progress = total > 0
+                ? "\(received.byteLabel) / \(total.byteLabel)"
+                : (received > 0 ? received.byteLabel : "")
+            let speedText = speed > 0 ? "\(Int64(min(speed, Double(Int64.max / 2))).byteLabel)/s" : ""
+            let eta: String = {
+                guard let seconds = metric?.remaining(expected: total, at: now), seconds.isFinite else { return "" }
+                return seconds < 60 ? AppText.text("剩余 \(max(1, Int(seconds))) 秒")
+                    : seconds < 3600 ? AppText.text("剩余 \(Int(ceil(seconds / 60))) 分钟")
+                    : AppText.text("剩余 \(Int(ceil(min(seconds / 3600, 999)))) 小时")
+            }()
+            Text([progress, speedText, eta].filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Leaf trailing button host observing only one TestFlight download's isolated byte progress.
+private struct TFActiveTrailingControlHost: View {
+    let item: TFActiveDownloadItem
+    let state: TFRowState
+    @ObservedObject var progressState: TFRowProgressState
+    let action: () -> Void
+
+    private var effectiveTotal: Int64 {
+        progressState.total > 0 ? progressState.total : state.total
+    }
+    private var effectiveFraction: Double {
+        progressState.total > 0 ? progressState.fraction : state.fraction
+    }
+
+    var body: some View {
+        let phase: AppStoreActionPhase? = {
+            switch state.stage {
+            case .resolving, .installing:
+                return .loading
+            case .downloading:
+                return effectiveTotal > 0 ? .downloading(effectiveFraction) : .loading
+            case .paused:
+                return .capsule(title: "继续", filled: false, enabled: true)
+            case .verifying:
+                return .processing
+            case .failed:
+                return .capsule(title: "重试", filled: false, enabled: true)
+            case .idle, .done:
+                return nil
+            }
+        }()
+        if let phase {
+            let label: String = {
+                switch state.stage {
+                case .resolving, .installing: return AppText.text("等待下载，点按暂停")
+                case .downloading: return AppText.text("暂停")
+                case .paused: return AppText.text("继续")
+                case .verifying: return AppText.text("正在校验 \(item.displayName)")
+                case .failed: return AppText.text("重试")
+                case .idle, .done: return ""
+                }
+            }()
+            let valueText: String? = state.stage == .downloading && effectiveTotal > 0
+                ? "\(Int(effectiveFraction * 100))%"
+                : nil
+            AppStoreActionButton(
+                phase: phase,
+                alignment: .center,
+                insideNavigationLink: false,
+                showsStopSquare: false,
+                ringSymbol: "pause.fill",
+                usesSpinningProcessingRing: true,
+                accessibilityLabelText: label,
+                accessibilityValueText: valueText,
+                action: action
+            )
+        }
+    }
+}
+#endif

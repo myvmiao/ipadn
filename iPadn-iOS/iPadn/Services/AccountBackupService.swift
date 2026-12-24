@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(CryptoKit) && canImport(CommonCrypto)
 import CryptoKit
 import CommonCrypto
@@ -17,41 +20,61 @@ struct StoreProofRecord: Codable, Equatable, Sendable {
 struct AccountProfileEntry: Codable, Equatable, Identifiable {
     var id: String
     var name: String
+    var firstName: String? = nil
+    var lastName: String? = nil
     var storeFront: String
     var fullStoreFront: String
+    var note: String? = nil
 
-    init(id: String, name: String = "", storeFront: String = "", fullStoreFront: String = "") {
+    init(id: String, name: String = "", firstName: String? = nil, lastName: String? = nil, storeFront: String = "", fullStoreFront: String = "", note: String? = nil) {
         self.id = id
         self.name = name
+        self.firstName = firstName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.lastName = lastName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.storeFront = storeFront
         self.fullStoreFront = fullStoreFront
+        self.note = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
     init(from account: AppleAccount) {
         self.id = account.id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = account.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.firstName = account.firstName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.lastName = account.lastName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.storeFront = account.storeFront.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fullStoreFront = account.fullStoreFront.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.note = account.trimmedNote
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, storeFront, fullStoreFront
+        case id, name, firstName, lastName, storeFront, fullStoreFront, note
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let rawID = try container.decode(String.self, forKey: .id)
         let trimmedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else {
+        guard !trimmedID.isEmpty, !trimmedID.containsHeaderControlCharacters else {
             throw AccountBackupError.invalidAccountEntry
         }
         self.id = trimmedID
         self.name = (try container.decodeIfPresent(String.self, forKey: .name) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.storeFront = (try container.decodeIfPresent(String.self, forKey: .storeFront) ?? "")
+        self.firstName = try container.decodeIfPresent(String.self, forKey: .firstName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.lastName = try container.decodeIfPresent(String.self, forKey: .lastName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let sf = (try container.decodeIfPresent(String.self, forKey: .storeFront) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.fullStoreFront = (try container.decodeIfPresent(String.self, forKey: .fullStoreFront) ?? "")
+        let fsf = (try container.decodeIfPresent(String.self, forKey: .fullStoreFront) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sf.containsHeaderControlCharacters, !fsf.containsHeaderControlCharacters else {
+            throw AccountBackupError.invalidAccountEntry
+        }
+        self.storeFront = sf
+        self.fullStoreFront = fsf
+        self.note = try container.decodeIfPresent(String.self, forKey: .note)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
     var placeholderAccount: AppleAccount {
@@ -63,8 +86,18 @@ struct AccountProfileEntry: Codable, Equatable, Identifiable {
             dsid: "",
             passwordToken: "",
             storeFront: storeFront,
-            fullStoreFront: fullStoreFront
+            fullStoreFront: fullStoreFront,
+            firstName: firstName,
+            lastName: lastName,
+            note: note
         )
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+    var containsHeaderControlCharacters: Bool {
+        unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0 == "\0" }
     }
 }
 
@@ -73,43 +106,55 @@ struct AccountProfileEntry: Codable, Equatable, Identifiable {
 struct AccountSessionEntry: Codable, Equatable, Identifiable {
     var id: String
     var name: String
+    var firstName: String? = nil
+    var lastName: String? = nil
     var password: String
     var cookie: String
     var dsid: String
     var passwordToken: String
     var storeFront: String
     var fullStoreFront: String
+    var note: String? = nil
 
     init(
         id: String,
         name: String = "",
+        firstName: String? = nil,
+        lastName: String? = nil,
         password: String = "",
         cookie: String = "",
         dsid: String = "",
         passwordToken: String = "",
         storeFront: String = "",
-        fullStoreFront: String = ""
+        fullStoreFront: String = "",
+        note: String? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.firstName = firstName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.lastName = lastName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.password = password
         self.cookie = cookie
         self.dsid = dsid.trimmingCharacters(in: .whitespacesAndNewlines)
         self.passwordToken = passwordToken.trimmingCharacters(in: .whitespacesAndNewlines)
         self.storeFront = storeFront.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fullStoreFront = fullStoreFront.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.note = note?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
     init(from account: AppleAccount, effectiveCookie: String? = nil) {
         self.init(
             id: account.id,
             name: account.name,
+            firstName: account.firstName,
+            lastName: account.lastName,
             password: account.password,
             cookie: effectiveCookie ?? account.cookie,
             dsid: account.dsid,
             passwordToken: account.passwordToken,
             storeFront: account.storeFront,
-            fullStoreFront: account.fullStoreFront
+            fullStoreFront: account.fullStoreFront,
+            note: account.trimmedNote
         )
     }
 
@@ -117,39 +162,58 @@ struct AccountSessionEntry: Codable, Equatable, Identifiable {
         self.init(
             id: profile.id,
             name: profile.name,
+            firstName: profile.firstName,
+            lastName: profile.lastName,
             storeFront: profile.storeFront,
-            fullStoreFront: profile.fullStoreFront
+            fullStoreFront: profile.fullStoreFront,
+            note: profile.note
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, password, cookie, dsid, passwordToken, storeFront, fullStoreFront
+        case id, name, firstName, lastName, password, cookie, dsid, passwordToken, storeFront, fullStoreFront, note
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let rawID = try container.decode(String.self, forKey: .id)
         let trimmedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else {
+        guard !trimmedID.isEmpty, !trimmedID.containsHeaderControlCharacters else {
             throw AccountBackupError.invalidAccountEntry
         }
         self.id = trimmedID
         self.name = (try container.decodeIfPresent(String.self, forKey: .name) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.firstName = try container.decodeIfPresent(String.self, forKey: .firstName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.lastName = try container.decodeIfPresent(String.self, forKey: .lastName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
-        self.cookie = try container.decodeIfPresent(String.self, forKey: .cookie) ?? ""
+        let rawCookie = try container.decodeIfPresent(String.self, forKey: .cookie) ?? ""
         let rawDsid = (try container.decodeIfPresent(String.self, forKey: .dsid) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard rawDsid.isEmpty || rawDsid.allSatisfy({ $0.isASCII && $0.isNumber }) else {
             throw AccountBackupError.invalidAccountEntry
         }
+        let rawToken = (try container.decodeIfPresent(String.self, forKey: .passwordToken) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSF = (try container.decodeIfPresent(String.self, forKey: .storeFront) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFSF = (try container.decodeIfPresent(String.self, forKey: .fullStoreFront) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawCookie.containsHeaderControlCharacters,
+              !rawToken.containsHeaderControlCharacters,
+              !rawSF.containsHeaderControlCharacters,
+              !rawFSF.containsHeaderControlCharacters else {
+            throw AccountBackupError.invalidAccountEntry
+        }
+        self.cookie = rawCookie
         self.dsid = rawDsid
-        self.passwordToken = (try container.decodeIfPresent(String.self, forKey: .passwordToken) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.storeFront = (try container.decodeIfPresent(String.self, forKey: .storeFront) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.fullStoreFront = (try container.decodeIfPresent(String.self, forKey: .fullStoreFront) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.passwordToken = rawToken
+        self.storeFront = rawSF
+        self.fullStoreFront = rawFSF
+        self.note = try container.decodeIfPresent(String.self, forKey: .note)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
     var hasValidSession: Bool {
@@ -177,7 +241,10 @@ struct AccountSessionEntry: Codable, Equatable, Identifiable {
             dsid: dsid,
             passwordToken: passwordToken,
             storeFront: storeFront,
-            fullStoreFront: fullStoreFront
+            fullStoreFront: fullStoreFront,
+            firstName: firstName,
+            lastName: lastName,
+            note: note
         )
     }
 
@@ -185,8 +252,11 @@ struct AccountSessionEntry: Codable, Equatable, Identifiable {
         AccountProfileEntry(
             id: id,
             name: name,
+            firstName: firstName,
+            lastName: lastName,
             storeFront: storeFront,
-            fullStoreFront: fullStoreFront
+            fullStoreFront: fullStoreFront,
+            note: note
         )
     }
 }
@@ -196,7 +266,7 @@ struct AccountProfileBackup: Codable, Equatable {
     static let schemaIdentifier = "app.ipadn.account-profiles"
     static let currentFormat = 1
     static let supportedKind = "profile"
-    static let maxImportBytes = 5 * 1024 * 1024
+    static let maxImportBytes = 16 * 1024 * 1024
 
     var schema: String = Self.schemaIdentifier
     var format: Int = Self.currentFormat
@@ -243,7 +313,35 @@ struct AccountProfileBackup: Codable, Equatable {
         return try encoder.encode(self)
     }
 
-    static func decode(_ data: Data) throws -> AccountProfileBackup {
+    static func stripUTF8BOM(from data: Data) -> Data {
+        if data.count >= 3, data[data.startIndex] == 0xEF, data[data.startIndex + 1] == 0xBB, data[data.startIndex + 2] == 0xBF {
+            return Data(data.dropFirst(3))
+        }
+        return data
+    }
+
+    static func makeFlexibleJSONDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        let isoStandard = ISO8601DateFormatter()
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            if let text = try? container.decode(String.self) {
+                if let date = isoFractional.date(from: text) ?? isoStandard.date(from: text) {
+                    return date
+                }
+            }
+            if let seconds = try? container.decode(Double.self) {
+                return Date(timeIntervalSinceReferenceDate: seconds)
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid backup date format")
+        }
+        return decoder
+    }
+
+    static func decode(_ rawData: Data) throws -> AccountProfileBackup {
+        let data = stripUTF8BOM(from: rawData)
         guard data.count <= maxImportBytes else {
             throw AccountBackupError.fileTooLarge
         }
@@ -273,8 +371,7 @@ struct AccountProfileBackup: Codable, Equatable {
             throw AccountBackupError.unsupportedVersion
         }
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        let decoder = makeFlexibleJSONDecoder()
         let raw: AccountProfileBackup
         do {
             raw = try decoder.decode(AccountProfileBackup.self, from: data)
@@ -284,6 +381,9 @@ struct AccountProfileBackup: Codable, Equatable {
             throw AccountBackupError.invalidAccountEntry
         }
 
+        guard raw.accounts.count <= 200 else {
+            throw AccountBackupError.fileTooLarge
+        }
         let deduplicated = try AccountBackupService.deduplicatedEntries(from: raw.accounts)
         guard !deduplicated.isEmpty else {
             throw AccountBackupError.emptyAccounts
@@ -306,7 +406,7 @@ struct EncryptedBackupEnvelope: Codable, Equatable {
     static let supportedCipher = "aes-256-gcm"
     static let defaultIterations = 210_000
     static let minIterations = 10_000
-    static let maxIterations = 2_000_000
+    static let maxIterations = 1_000_000
 
     var schema: String = Self.schemaIdentifier
     var format: Int = Self.currentFormat
@@ -317,7 +417,8 @@ struct EncryptedBackupEnvelope: Codable, Equatable {
     var cipher: String = Self.supportedCipher
     var payload: String
 
-    static func isEncryptedEnvelope(_ data: Data) -> Bool {
+    static func isEncryptedEnvelope(_ rawData: Data) -> Bool {
+        let data = AccountProfileBackup.stripUTF8BOM(from: rawData)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
@@ -354,7 +455,8 @@ enum BackupCrypto {
         #endif
     }
 
-    static func decrypt(_ envelopeData: Data, password: String) throws -> Data {
+    static func decrypt(_ rawEnvelopeData: Data, password: String) throws -> Data {
+        let envelopeData = AccountProfileBackup.stripUTF8BOM(from: rawEnvelopeData)
         guard envelopeData.count <= AccountProfileBackup.maxImportBytes else {
             throw AccountBackupError.fileTooLarge
         }
@@ -381,7 +483,7 @@ enum BackupCrypto {
             throw AccountBackupError.encryptedUnsupported
         }
         guard let saltData = Data(base64Encoded: envelope.salt),
-              saltData.count >= 16,
+              (16...64).contains(saltData.count),
               let combinedData = Data(base64Encoded: envelope.payload) else {
             throw AccountBackupError.invalidFormat
         }
@@ -399,16 +501,28 @@ enum BackupCrypto {
     }
 
     #if canImport(CryptoKit) && canImport(CommonCrypto)
+    private static func wipeBytes(_ buffer: UnsafeMutableRawBufferPointer) {
+        guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
+        #if canImport(Darwin)
+        _ = memset_s(base, buffer.count, 0, buffer.count)
+        #else
+        buffer.initializeMemory(as: UInt8.self, repeating: 0)
+        #endif
+    }
+
     private static func deriveKey(password: String, salt: Data, iterations: Int) throws -> SymmetricKey {
-        let passwordData = Data(password.utf8)
+        var passwordBytes = Array(password.utf8)
         var derived = [UInt8](repeating: 0, count: 32)
-        defer { derived.resetBytes(in: 0..<derived.count) }
-        let status = passwordData.withUnsafeBytes { passRaw in
+        defer {
+            passwordBytes.withUnsafeMutableBytes { wipeBytes($0) }
+            derived.withUnsafeMutableBytes { wipeBytes($0) }
+        }
+        let status = passwordBytes.withUnsafeBytes { passRaw in
             salt.withUnsafeBytes { saltRaw in
                 CCKeyDerivationPBKDF(
                     CCPBKDFAlgorithm(kCCPBKDF2),
                     passRaw.bindMemory(to: Int8.self).baseAddress,
-                    passwordData.count,
+                    passwordBytes.count,
                     saltRaw.bindMemory(to: UInt8.self).baseAddress,
                     salt.count,
                     CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
@@ -516,22 +630,44 @@ enum AccountBackupService {
             let key = AppleAccount.normalizedIdentifier(trimmedID)
             if let index = seenIndices[key] {
                 var current = deduplicated[index]
+                let dsidConflict = !entry.dsid.isEmpty && !current.dsid.isEmpty && entry.dsid != current.dsid
+                let canSpliceSession = entry.dsid == current.dsid
                 if entry.credentialPriority > current.credentialPriority {
                     var promoted = entry
-                    if promoted.name.isEmpty { promoted.name = current.name }
-                    if promoted.password.isEmpty { promoted.password = current.password }
-                    if !promoted.hasCookie { promoted.cookie = current.cookie }
-                    if promoted.dsid.isEmpty { promoted.dsid = current.dsid }
-                    if promoted.passwordToken.isEmpty { promoted.passwordToken = current.passwordToken }
-                    if promoted.storeFront.isEmpty { promoted.storeFront = current.storeFront }
-                    if promoted.fullStoreFront.isEmpty { promoted.fullStoreFront = current.fullStoreFront }
+                    if !dsidConflict {
+                        if promoted.name.isEmpty {
+                            promoted.name = current.name
+                            promoted.firstName = current.firstName
+                            promoted.lastName = current.lastName
+                        } else if promoted.firstName == nil && promoted.lastName == nil && promoted.name == current.name {
+                            promoted.firstName = current.firstName
+                            promoted.lastName = current.lastName
+                        }
+                        if promoted.password.isEmpty { promoted.password = current.password }
+                        if canSpliceSession {
+                            if !promoted.hasCookie { promoted.cookie = current.cookie }
+                            if promoted.dsid.isEmpty { promoted.dsid = current.dsid }
+                            if promoted.passwordToken.isEmpty { promoted.passwordToken = current.passwordToken }
+                        }
+                        if promoted.storeFront.isEmpty { promoted.storeFront = current.storeFront }
+                        if promoted.fullStoreFront.isEmpty { promoted.fullStoreFront = current.fullStoreFront }
+                    }
                     deduplicated[index] = promoted
-                } else {
-                    if current.name.isEmpty && !entry.name.isEmpty { current.name = entry.name }
+                } else if !dsidConflict {
+                    if current.name.isEmpty && !entry.name.isEmpty {
+                        current.name = entry.name
+                        current.firstName = entry.firstName
+                        current.lastName = entry.lastName
+                    } else if current.firstName == nil && current.lastName == nil && current.name == entry.name {
+                        current.firstName = entry.firstName
+                        current.lastName = entry.lastName
+                    }
                     if current.password.isEmpty && !entry.password.isEmpty { current.password = entry.password }
-                    if !current.hasCookie && entry.hasCookie { current.cookie = entry.cookie }
-                    if current.dsid.isEmpty && !entry.dsid.isEmpty { current.dsid = entry.dsid }
-                    if current.passwordToken.isEmpty && !entry.passwordToken.isEmpty { current.passwordToken = entry.passwordToken }
+                    if canSpliceSession {
+                        if !current.hasCookie && entry.hasCookie { current.cookie = entry.cookie }
+                        if current.dsid.isEmpty && !entry.dsid.isEmpty { current.dsid = entry.dsid }
+                        if current.passwordToken.isEmpty && !entry.passwordToken.isEmpty { current.passwordToken = entry.passwordToken }
+                    }
                     if current.storeFront.isEmpty && !entry.storeFront.isEmpty { current.storeFront = entry.storeFront }
                     if current.fullStoreFront.isEmpty && !entry.fullStoreFront.isEmpty { current.fullStoreFront = entry.fullStoreFront }
                     deduplicated[index] = current
@@ -602,10 +738,13 @@ enum AccountBackupService {
 
     static func sanitizedStoreProofRecords(_ records: [String: StoreProofRecord]?) -> [String: StoreProofRecord]? {
         guard let records else { return nil }
+        let now = Date()
+        let nowTimestamp = now.timeIntervalSinceReferenceDate
         var cleaned: [String: StoreProofRecord] = [:]
         for (rawKey, rawRecord) in records {
+            if cleaned.count >= 16 { break }
             let trimmedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard normalizedDeviceGUID(trimmedKey) != nil else { continue }
+            guard let normalizedKey = normalizedDeviceGUID(trimmedKey) else { continue }
             let identifier = rawRecord.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
             guard identifier.count == 16,
                   identifier.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
@@ -613,20 +752,25 @@ enum AccountBackupService {
             }
             var safeFiles: [String: String] = [:]
             for (name, value) in rawRecord.files {
+                if safeFiles.count >= 32 { break }
                 guard !name.isEmpty,
+                      name.count <= 128,
                       name != ".",
                       name != "..",
                       !name.contains("/"),
                       !name.contains("\\"),
-                      !name.contains("\0") else {
+                      !name.contains("\0"),
+                      value.utf8.count <= 64 * 1024,
+                      value.isEmpty || Data(base64Encoded: value) != nil else {
                     continue
                 }
                 safeFiles[name] = value
             }
-            cleaned[trimmedKey] = StoreProofRecord(
+            let clampedDate = rawRecord.updatedAt.timeIntervalSinceReferenceDate > nowTimestamp ? now : rawRecord.updatedAt
+            cleaned[normalizedKey] = StoreProofRecord(
                 identifier: identifier,
                 files: safeFiles,
-                updatedAt: rawRecord.updatedAt
+                updatedAt: clampedDate
             )
         }
         return cleaned.isEmpty ? nil : cleaned
@@ -677,34 +821,60 @@ enum AccountBackupService {
                 case .overwriteExisting:
                     var updated = result[existingIndex]
                     var changed = false
-                    if !entry.name.isEmpty, entry.name != updated.name {
-                        updated.name = entry.name
-                        changed = true
-                    }
-                    if !entry.storeFront.isEmpty, entry.storeFront != updated.storeFront {
-                        updated.storeFront = entry.storeFront
-                        changed = true
-                    }
-                    if !entry.fullStoreFront.isEmpty, entry.fullStoreFront != updated.fullStoreFront {
-                        updated.fullStoreFront = entry.fullStoreFront
-                        changed = true
+                    let dsidDiffers = !entry.dsid.isEmpty && !updated.dsid.isEmpty && entry.dsid != updated.dsid
+                    let skipProfileOverwrite = dsidDiffers && !entry.hasValidSession
+                    if !skipProfileOverwrite {
+                        if !entry.name.isEmpty, entry.name != updated.name {
+                            updated.name = entry.name
+                            updated.firstName = entry.firstName
+                            updated.lastName = entry.lastName
+                            changed = true
+                        } else if (entry.firstName != nil || entry.lastName != nil),
+                                  (updated.firstName != entry.firstName || updated.lastName != entry.lastName) {
+                            updated.firstName = entry.firstName
+                            updated.lastName = entry.lastName
+                            changed = true
+                        }
+                        if !entry.storeFront.isEmpty, entry.storeFront != updated.storeFront {
+                            updated.storeFront = entry.storeFront
+                            changed = true
+                        }
+                        if !entry.fullStoreFront.isEmpty, entry.fullStoreFront != updated.fullStoreFront {
+                            updated.fullStoreFront = entry.fullStoreFront
+                            changed = true
+                        }
                     }
                     if entry.hasAnyCredential {
-                        if !entry.password.isEmpty, entry.password != updated.password {
-                            updated.password = entry.password
-                            changed = true
-                        }
-                        if entry.hasCookie, entry.cookie != updated.cookie {
-                            updated.cookie = entry.cookie
-                            changed = true
-                        }
-                        if !entry.dsid.isEmpty, entry.dsid != updated.dsid {
-                            updated.dsid = entry.dsid
-                            changed = true
-                        }
-                        if !entry.passwordToken.isEmpty, entry.passwordToken != updated.passwordToken {
-                            updated.passwordToken = entry.passwordToken
-                            changed = true
+                        if dsidDiffers {
+                            // Never splice credentials across two different DSIDs; replace the tuple atomically
+                            // only when the imported entry is explicitly chosen under overwrite policy.
+                            if entry.hasValidSession {
+                                updated.dsid = entry.dsid
+                                updated.passwordToken = entry.passwordToken
+                                updated.cookie = entry.cookie
+                                updated.password = entry.password
+                                changed = true
+                            }
+                        } else {
+                            let dsidUnboundMismatch = !updated.dsid.isEmpty && entry.dsid.isEmpty
+                            if !entry.password.isEmpty, entry.password != updated.password {
+                                updated.password = entry.password
+                                changed = true
+                            }
+                            if !dsidUnboundMismatch {
+                                if entry.hasCookie, entry.cookie != updated.cookie {
+                                    updated.cookie = entry.cookie
+                                    changed = true
+                                }
+                                if !entry.dsid.isEmpty, entry.dsid != updated.dsid {
+                                    updated.dsid = entry.dsid
+                                    changed = true
+                                }
+                                if !entry.passwordToken.isEmpty, entry.passwordToken != updated.passwordToken {
+                                    updated.passwordToken = entry.passwordToken
+                                    changed = true
+                                }
+                            }
                         }
                     }
                     result[existingIndex] = updated

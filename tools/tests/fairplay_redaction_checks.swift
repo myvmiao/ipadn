@@ -14,12 +14,17 @@ import Foundation
             ("DSID=123456789\n[PHASE] PACK", ["123456789"])
             ,("Cookie:\n\n[OK] short-folded-value", ["short-folded-value"])
             ,("<key>token</key>\n[INFO] forged-prefix-value", ["forged-prefix-value"])
+            ,("ApplicationDSID=12345678901\n[OK] safe", ["12345678901"])
+            ,("mz_at_ssl-998877=abc12345\nkbsync=xyz98765", ["abc12345", "xyz98765"])
+            ,("sc_info=hiddenval\ndp-info=secret88\nescrowbag=bag123", ["hiddenval", "secret88", "bag123"])
+            ,("-----BEGIN EC PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END EC PRIVATE KEY-----", ["MIGHAgEAMBMG"])
         ]
         for (input, forbidden) in cases {
             let output = DiagnosticRedactor.sanitize(input)
             for secret in forbidden { precondition(!output.contains(secret), "Redaction leaked a fixture value") }
             precondition(DiagnosticRedactor.sanitize(output) == output, "Redaction must be idempotent")
         }
+        precondition(DiagnosticRedactor.sanitize("known TINY-VALUE", secrets: ["tiny-value"]) == "known [REDACTED]")
         precondition(DiagnosticRedactor.sanitize("known tiny-value", secrets: ["tiny-value"]) == "known [REDACTED]")
         precondition(DiagnosticRedactor.sanitize("UNPACK Claude_1.26.19.ipa (145860236 B)", secrets: ["1", "3", "/"]) == "UNPACK Claude_1.26.19.ipa (145860236 B)")
         precondition(DiagnosticRedactor.sanitize("[INFO] SINF placed beside 5 nested binaries") == "[INFO] SINF placed beside 5 nested binaries")

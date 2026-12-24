@@ -10,13 +10,26 @@ final class DecryptRecordStore: ObservableObject {
     @Published private(set) var records: [DecryptRecord] = []
     private(set) var cacheRevision: Int = 0
 
+    private enum CachedURL {
+        case found(URL)
+        case missing
+    }
+
+    private struct LossyRecord: Decodable {
+        let value: DecryptRecord?
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            value = try? container.decode(DecryptRecord.self)
+        }
+    }
+
     private let limit = 50
     private var loaded = false
     private let fileManager = FileManager.default
     private let persistQueue = DispatchQueue(label: "iPadn.decrypt-records", qos: .utility)
-    private var outputURLCache: [String: URL?] = [:]
-    private var sourceURLCache: [String: URL?] = [:]
-    private var iconURLCache: [String: URL?] = [:]
+    private var outputURLCache: [String: CachedURL] = [:]
+    private var sourceURLCache: [String: CachedURL] = [:]
+    private var iconURLCache: [String: CachedURL] = [:]
 
     func invalidateFileCaches() {
         outputURLCache.removeAll(keepingCapacity: true)
@@ -43,18 +56,45 @@ final class DecryptRecordStore: ObservableObject {
         guard !loaded else { return }
         loaded = true
         guard let data = try? Data(contentsOf: storeURL) else { return }
+        applyLoadedData(data)
+    }
+
+    /// Loads `fairplay-records.json` off `@MainActor` during cold launch so disk read
+    /// and `JSONDecoder` parsing never delay Frame 1.
+    func loadAsync() async {
+        guard !loaded else { return }
+        loaded = true
+        let url = storeURL
+        let data = await Task.detached(priority: .utility) { () -> Data? in
+            try? Data(contentsOf: url)
+        }.value
+        guard let data else { return }
+        applyLoadedData(data)
+    }
+
+    private func applyLoadedData(_ data: Data) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard var decoded = try? decoder.decode([DecryptRecord].self, from: data) else {
+        var decoded: [DecryptRecord]
+        var needsPersist = false
+        if let full = try? decoder.decode([DecryptRecord].self, from: data) {
+            decoded = full
+        } else if let lossy = try? decoder.decode([LossyRecord].self, from: data) {
+            decoded = lossy.compactMap(\.value)
+            needsPersist = true
+        } else {
             // Keep the broken file for inspection, start clean rather than
             // showing half-decoded data.
-            try? fileManager.moveItem(at: storeURL,
-                                      to: storeURL.deletingLastPathComponent()
-                                          .appendingPathComponent("fairplay-records.corrupt.json"))
+            let stamp = Int(Date().timeIntervalSince1970)
+            let dir = storeURL.deletingLastPathComponent()
+            var backup = dir.appendingPathComponent("fairplay-records.corrupt-\(stamp).json")
+            if fileManager.fileExists(atPath: backup.path) {
+                backup = dir.appendingPathComponent("fairplay-records.corrupt-\(stamp)-\(UUID().uuidString.prefix(8)).json")
+            }
+            try? fileManager.moveItem(at: storeURL, to: backup)
             return
         }
         // A run cannot survive the process: never present it as still running.
-        var needsPersist = false
         for index in decoded.indices where decoded[index].state == .running {
             decoded[index].state = .interrupted
             decoded[index].failure = DecryptFailure(
@@ -102,17 +142,30 @@ final class DecryptRecordStore: ObservableObject {
 
     func outputURL(for record: DecryptRecord) -> URL? {
         guard let name = Self.safeBasename(record.outputName) else { return nil }
-        if let cached = outputURLCache[name] { return cached }
+        if let cached = outputURLCache[name] {
+            switch cached {
+            case .found(let url): return url
+            case .missing: return nil
+            }
+        }
         let url = outputDirectory.appendingPathComponent(name)
-        let resolved: URL? = fileManager.fileExists(atPath: url.path) ? url : nil
-        outputURLCache[name] = resolved
-        return resolved
+        if fileManager.fileExists(atPath: url.path) {
+            outputURLCache[name] = .found(url)
+            return url
+        }
+        outputURLCache[name] = .missing
+        return nil
     }
 
     func sourceURL(for record: DecryptRecord) -> URL? {
         guard let name = Self.safeBasename(record.sourceName) else { return nil }
-        let cacheKey = "\(name)|\(record.bundleID ?? "")"
-        if let cached = sourceURLCache[cacheKey] { return cached }
+        let cacheKey = "\(name)|\(record.bundleID ?? "")|\(record.sourceBytes)"
+        if let cached = sourceURLCache[cacheKey] {
+            switch cached {
+            case .found(let url): return url
+            case .missing: return nil
+            }
+        }
         let docs = FairPlayEnvironment.documentsDirectory
         let tfRoot = docs.appendingPathComponent("TestFlight", isDirectory: true)
         let stem = Self.safeBasename((name as NSString).deletingPathExtension)
@@ -135,10 +188,17 @@ final class DecryptRecordStore: ObservableObject {
                 }
             }
         }
-        if let hit = candidates.first(where: { fileManager.fileExists(atPath: $0.path) }) {
-            sourceURLCache[cacheKey] = hit
-            return hit
+        let matchesExpectedSize: (URL) -> Bool = { url in
+            guard record.sourceBytes > 0 else { return true }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+            return size == record.sourceBytes
         }
+        let existingCandidates = candidates.filter { fileManager.fileExists(atPath: $0.path) }
+        if let exact = existingCandidates.first(where: matchesExpectedSize) ?? existingCandidates.first {
+            sourceURLCache[cacheKey] = .found(exact)
+            return exact
+        }
+        var fallbackHits: [URL] = []
         if let dirs = try? fileManager.contentsOfDirectory(
             at: tfRoot,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -147,8 +207,7 @@ final class DecryptRecordStore: ObservableObject {
             for dir in dirs {
                 let direct = dir.appendingPathComponent(name)
                 if fileManager.fileExists(atPath: direct.path) {
-                    sourceURLCache[cacheKey] = direct
-                    return direct
+                    fallbackHits.append(direct)
                 }
                 if let subdirs = try? fileManager.contentsOfDirectory(
                     at: dir,
@@ -158,24 +217,35 @@ final class DecryptRecordStore: ObservableObject {
                     for sub in subdirs {
                         let nested = sub.appendingPathComponent(name)
                         if fileManager.fileExists(atPath: nested.path) {
-                            sourceURLCache[cacheKey] = nested
-                            return nested
+                            fallbackHits.append(nested)
                         }
                     }
                 }
             }
         }
-        sourceURLCache[cacheKey] = nil
+        if let hit = fallbackHits.first(where: matchesExpectedSize) ?? fallbackHits.first {
+            sourceURLCache[cacheKey] = .found(hit)
+            return hit
+        }
+        sourceURLCache[cacheKey] = .missing
         return nil
     }
 
     func iconURL(for record: DecryptRecord) -> URL? {
         guard let name = Self.safeBasename(record.iconName) else { return nil }
-        if let cached = iconURLCache[name] { return cached }
+        if let cached = iconURLCache[name] {
+            switch cached {
+            case .found(let url): return url
+            case .missing: return nil
+            }
+        }
         let url = iconDirectory.appendingPathComponent(name)
-        let resolved: URL? = fileManager.fileExists(atPath: url.path) ? url : nil
-        iconURLCache[name] = resolved
-        return resolved
+        if fileManager.fileExists(atPath: url.path) {
+            iconURLCache[name] = .found(url)
+            return url
+        }
+        iconURLCache[name] = .missing
+        return nil
     }
 
     var runningRecord: DecryptRecord? { records.first { $0.state == .running } }
@@ -238,7 +308,7 @@ final class DecryptRecordStore: ObservableObject {
         do {
             try fileManager.createDirectory(at: iconDirectory, withIntermediateDirectories: true)
             try data.write(to: target, options: .atomic)
-            iconURLCache[name] = target
+            iconURLCache[name] = .found(target)
             return name
         } catch {
             return nil
@@ -248,13 +318,14 @@ final class DecryptRecordStore: ObservableObject {
     // MARK: - persistence
 
     private func persist() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        guard let data = try? encoder.encode(records) else { return }
+        let snapshot = records
         let destination = storeURL
         let temporary = destination.appendingPathExtension("tmp")
         persistQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            guard let data = try? encoder.encode(snapshot) else { return }
             let fm = FileManager()
             do {
                 if !fm.fileExists(atPath: destination.path) {

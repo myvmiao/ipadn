@@ -1,4 +1,5 @@
 import Foundation
+import Compression
 import CryptoKit
 
 // Structural and checksum validation of a XAR archive (the Mac .pkg format),
@@ -14,6 +15,7 @@ enum XARValidator {
     static let headerLength = 28
     static let maxCompressedTOC: UInt64 = 64 * 1024 * 1024
     static let maxUncompressedTOC: UInt64 = 64 * 1024 * 1024
+    static let maxFileEntries = 10_000
 
     static func validate(_ url: URL) throws -> Report {
         let file = try FileHandle(forReadingFrom: url)
@@ -78,11 +80,22 @@ enum XARValidator {
         }
 
         guard !toc.files.isEmpty else { throw failure(AppText.text("安装包中没有文件")) }
+        guard toc.files.count <= maxFileEntries else {
+            throw failure(AppText.text("安装包头部或目录长度无效"))
+        }
+        let doubled = UInt64(max(fileSize, 0)).multipliedReportingOverflow(by: 2)
+        let maxHashedBytes: UInt64 = doubled.overflow ? UInt64.max : max(doubled.partialValue, 256 * 1024 * 1024)
+        var totalHashedBytes: UInt64 = 0
         for entry in toc.files {
             guard let style = entry.style, let expected = Data(hex: entry.checksum),
                   Digest.length(style) == expected.count else {
                 throw failure(AppText.text("安装包文件缺少可验证的校验值"))
             }
+            let (nextHashed, hashOverflow) = totalHashedBytes.addingReportingOverflow(entry.length)
+            guard !hashOverflow, nextHashed <= maxHashedBytes else {
+                throw failure(AppText.text("安装包数据超出文件范围，文件可能不完整"))
+            }
+            totalHashedBytes = nextHashed
             try file.seek(toOffset: try range(offset: entry.offset, size: entry.length))
             guard try Digest.stream(style, file: file, count: entry.length) == expected else {
                 throw failure(AppText.text("安装包文件校验失败，文件可能仍被加密或已损坏"))
@@ -98,17 +111,61 @@ enum XARValidator {
     }
 
     // XAR stores the TOC as a zlib stream (2-byte header, raw DEFLATE body,
-    // big-endian Adler-32 trailer); Foundation's .zlib handles the body only.
+    // big-endian Adler-32 trailer); Compression's COMPRESSION_ZLIB handles raw DEFLATE.
     static func inflateZlib(_ data: Data, expectedLength: Int) throws -> Data {
         guard data.count > 6 else { throw failure(AppText.text("安装包目录不完整")) }
+        guard expectedLength > 0, UInt64(expectedLength) <= maxUncompressedTOC else {
+            throw failure(AppText.text("安装包目录解压失败或长度不符"))
+        }
         let cmf = data[data.startIndex], flags = data[data.startIndex + 1]
         guard cmf & 0x0f == 8, (UInt16(cmf) << 8 | UInt16(flags)) % 31 == 0, flags & 0x20 == 0 else {
             throw failure(AppText.text("安装包目录不是有效的压缩数据"))
         }
         let raw = Data(data.dropFirst(2).dropLast(4))
         let trailer = data.suffix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard let inflated = try? (raw as NSData).decompressed(using: .zlib) as Data,
-              inflated.count == expectedLength, adler32(inflated) == trailer else {
+        let limit = min(expectedLength, Int(maxUncompressedTOC))
+
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stream.deallocate() }
+        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw failure(AppText.text("安装包目录解压失败或长度不符"))
+        }
+        defer { compression_stream_destroy(stream) }
+
+        var inflated = Data()
+        inflated.reserveCapacity(min(limit, 1024 * 1024))
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        var status = COMPRESSION_STATUS_OK
+        try raw.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress, rawBuf.count > 0 else {
+                throw failure(AppText.text("安装包目录解压失败或长度不符"))
+            }
+            stream.pointee.src_ptr = base
+            stream.pointee.src_size = rawBuf.count
+            while status == COMPRESSION_STATUS_OK {
+                let srcBefore = stream.pointee.src_size
+                let produced = chunk.withUnsafeMutableBufferPointer { dstBuf -> Int in
+                    stream.pointee.dst_ptr = dstBuf.baseAddress!
+                    stream.pointee.dst_size = dstBuf.count
+                    status = compression_stream_process(stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    return dstBuf.count - stream.pointee.dst_size
+                }
+                if status == COMPRESSION_STATUS_ERROR {
+                    throw failure(AppText.text("安装包目录解压失败或长度不符"))
+                }
+                if produced > 0 {
+                    if inflated.count + produced > limit {
+                        throw failure(AppText.text("安装包目录解压失败或长度不符"))
+                    }
+                    inflated.append(contentsOf: chunk[0..<produced])
+                } else if status == COMPRESSION_STATUS_OK && stream.pointee.src_size == srcBefore {
+                    throw failure(AppText.text("安装包目录解压失败或长度不符"))
+                }
+            }
+        }
+        guard status == COMPRESSION_STATUS_END,
+              inflated.count == expectedLength,
+              adler32(inflated) == trailer else {
             throw failure(AppText.text("安装包目录解压失败或长度不符"))
         }
         return inflated
@@ -240,6 +297,11 @@ enum XARValidator {
             } else if name == "data", inData {
                 inData = false
                 guard let offset = dataOffset, let length = dataLength else { fail(parser); return }
+                guard toc.files.count < XARValidator.maxFileEntries else {
+                    error = failure(AppText.text("安装包头部或目录长度无效"))
+                    parser.abortParsing()
+                    return
+                }
                 toc.files.append(.init(offset: offset, length: length, style: archivedStyle, checksum: archivedChecksum))
             }
             text = ""

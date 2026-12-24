@@ -17,7 +17,7 @@ enum FairPlayLab {
 
     private static let stateLock = NSLock()
     private static var running = false
-    private static var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @MainActor private static var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     static var documents: URL { FairPlayEnvironment.documentsDirectory }
     static var markerURL: URL { documents.appendingPathComponent("fp-lab.on") }
@@ -157,23 +157,25 @@ enum FairPlayLab {
         try? FileManager.default.removeItem(at: markerURL)
     }
 
+    @MainActor
     private static func beginUtilities() {
-        DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = true
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "FairPlayLab") {
-                UIApplication.shared.endBackgroundTask(backgroundTask)
-                backgroundTask = .invalid
+        IdleTimerCoordinator.acquire(token: "fairplay.lab")
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "FairPlayLab") {
+            MainActor.assumeIsolated {
+                if backgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                    backgroundTask = .invalid
+                }
             }
         }
     }
 
+    @MainActor
     private static func endUtilities() {
-        DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = false
-            if backgroundTask != .invalid {
-                UIApplication.shared.endBackgroundTask(backgroundTask)
-                backgroundTask = .invalid
-            }
+        IdleTimerCoordinator.release(token: "fairplay.lab")
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
         }
     }
 

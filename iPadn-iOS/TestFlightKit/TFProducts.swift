@@ -4,13 +4,23 @@ import Foundation
 /// the same app can coexist. This type is the only place that knows the layout.
 public enum TFProducts {
 
-    public struct Product {
+    public struct Product: Equatable, Sendable {
         public let buildID: String
         public let ipa: URL
         public let directory: URL
         public let version: String?
         public let platform: String?
         public let downloadedAt: Date?
+
+        public init(buildID: String, ipa: URL, directory: URL, version: String?,
+                    platform: String?, downloadedAt: Date?) {
+            self.buildID = buildID
+            self.ipa = ipa
+            self.directory = directory
+            self.version = version
+            self.platform = platform
+            self.downloadedAt = downloadedAt
+        }
     }
 
     /// Newest product for a bundle: numeric buildId first, `legacy` last.
@@ -18,16 +28,22 @@ public enum TFProducts {
         all(bundle: bundle).first
     }
 
-    /// Newest product matching a specific platform (for `"ios"`, also accepts legacy products
-    /// whose `product.json` predates the `platform` field).
-    public static func newest(bundle: String, matchingPlatform platform: String) -> Product? {
+    /// All downloaded products matching a specific platform (for `"ios"`, also accepts legacy
+    /// products whose `product.json` predates the `platform` field), ordered newest build first.
+    public static func matching(bundle: String, platform: String) -> [Product] {
         let target = platform.lowercased()
-        return all(bundle: bundle).first { product in
+        return all(bundle: bundle).filter { product in
             guard let recorded = product.platform?.lowercased(), !recorded.isEmpty else {
                 return target == "ios"
             }
             return recorded == target
         }
+    }
+
+    /// Newest product matching a specific platform (for `"ios"`, also accepts legacy products
+    /// whose `product.json` predates the `platform` field).
+    public static func newest(bundle: String, matchingPlatform platform: String) -> Product? {
+        matching(bundle: bundle, platform: platform).first
     }
 
     /// Product for a specific `buildID` inside `<bundle>/<buildID>/`.
@@ -66,10 +82,21 @@ public enum TFProducts {
         return payload
     }
 
+    private static let migrationLock = NSLock()
+    private static var didMigrateFlatLayout = false
+
     /// One-time: a product sitting directly in `<bundle>/` moves into `<bundle>/legacy/`.
-    /// Runs on every launch and is a no-op once done.
+    /// Runs at most once per process launch and is a no-op thereafter.
     @discardableResult
     public static func migrateFlatLayout() -> Int {
+        migrationLock.lock()
+        if didMigrateFlatLayout {
+            migrationLock.unlock()
+            return 0
+        }
+        didMigrateFlatLayout = true
+        migrationLock.unlock()
+
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let root = documents.appendingPathComponent("TestFlight", isDirectory: true)
         guard let bundles = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return 0 }

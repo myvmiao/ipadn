@@ -18,13 +18,48 @@ enum AutoInstall {
               UIApplication.shared.applicationState == .active, !AppLock.shared.locked,
               store.externalDownloadPrompt == nil, store.errorMessage == nil else { return }
 
-        let nextView: AnyView
-        if let id = store.downloads.pendingAutoInstalls.first {
-            guard let job = store.downloads.jobs.first(where: { $0.id == id && $0.status == .completed }) else {
-                store.downloads.pendingAutoInstalls.removeAll { $0 == id }
-                presentNext(store)
+        enum Candidate {
+            case regular(DownloadJob)
+            case external(DownloadManager.ExternalAutoInstallTarget)
+        }
+
+        var candidate: Candidate?
+        while candidate == nil {
+            if let id = store.downloads.pendingAutoInstalls.first {
+                if let job = store.downloads.jobs.first(where: { $0.id == id && $0.status == .completed }) {
+                    candidate = .regular(job)
+                } else {
+                    store.downloads.pendingAutoInstalls.removeAll { $0 == id }
+                }
+            } else if let target = store.downloads.pendingExternalAutoInstalls.first {
+                if FileManager.default.fileExists(atPath: target.fileURL.path) {
+                    candidate = .external(target)
+                } else {
+                    store.downloads.pendingExternalAutoInstalls.removeAll { $0.id == target.id }
+                }
+            } else {
                 return
             }
+        }
+        guard let candidate else { return }
+
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              let window = scene.windows.first(where: { $0.isKeyWindow && $0.windowLevel == .normal })
+                ?? scene.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden && $0.rootViewController != nil }),
+              var top = window.rootViewController else { return }
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        if top.isBeingDismissed || top.presentedViewController != nil || top is UIAlertController || String(describing: type(of: top)).contains("PackageInstallation") {
+            Task { @MainActor in
+                try? await compatSleep(milliseconds: Double(500))
+                presentNext(store)
+            }
+            return
+        }
+
+        let nextView: AnyView
+        switch candidate {
+        case .regular(let job):
             nextView = AnyView(
                 PackageInstallationView(job: job, startsAutomatically: true)
                     .sheetNotice()
@@ -36,13 +71,8 @@ enum AutoInstall {
                     .toggleStyle(TintedSwitchToggleStyle())
                     .preferredColorScheme(store.settings.appearance == "system" ? nil : store.settings.appearance == "dark" ? .dark : .light)
             )
-            store.downloads.pendingAutoInstalls.removeAll { $0 == id }
-        } else if let target = store.downloads.pendingExternalAutoInstalls.first {
-            guard FileManager.default.fileExists(atPath: target.fileURL.path) else {
-                store.downloads.pendingExternalAutoInstalls.removeAll { $0.id == target.id }
-                presentNext(store)
-                return
-            }
+            store.downloads.pendingAutoInstalls.removeAll { $0 == job.id }
+        case .external(let target):
             nextView = AnyView(
                 PackageInstallationView(
                     job: target.job,
@@ -62,22 +92,8 @@ enum AutoInstall {
                     .preferredColorScheme(store.settings.appearance == "system" ? nil : store.settings.appearance == "dark" ? .dark : .light)
             )
             store.downloads.pendingExternalAutoInstalls.removeAll { $0.id == target.id }
-        } else {
-            return
         }
-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState == .foregroundActive }),
-              let window = scene.windows.first(where: { $0.isKeyWindow && $0.windowLevel == .normal })
-                ?? scene.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden && $0.rootViewController != nil }),
-              var top = window.rootViewController else { return }
-        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
-        if top.isBeingDismissed || top.presentedViewController != nil || top is UIAlertController || String(describing: type(of: top)).contains("PackageInstallation") {
-            Task { @MainActor in
-                try? await compatSleep(milliseconds: 500)
-                presentNext(store)
-            }
-            return
-        }
+
         let sheet = AutoInstallHost(rootView: nextView)
         sheet.closed = {
             showing = nil

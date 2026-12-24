@@ -167,18 +167,24 @@ public enum TFLogin {
                               password: String,
                               relay: CodeRelay,
                               phoneRelay: PhoneRelay? = nil,
+                              previousDsid: String? = nil,
                               onChallenge: (@Sendable (VerificationChannel) -> Void)? = nil,
                               log: @escaping @Sendable (String) -> Void) async throws -> TFContext {
         // Four routing values first: nothing leaves the device until they match.
         try TFInvariants.check(log: log)
         let root = try supportDirectory()
         log("sign-in: prepare device identities")
-        // A jar that still holds an earlier run's X-Token/X-Dsid makes the service reject
-        // the whole credential set ("The credentials for this app are invalid"), and the
-        // duplicates also block the cookies this run sets. Start from empty.
+        // Write back any currently loaded account cookies before clearing so another
+        // account's active jar snapshot is never silently discarded.
+        if let activePrevious = (previousDsid?.isEmpty == false ? previousDsid : nil)
+            ?? AccountScope.currentSharedDsid() {
+            AccountScope.writeBack(dsid: activePrevious)
+        }
         let stale = HTTPCookieStorage.shared.cookies?.count ?? 0
-        HTTPCookieStorage.shared.removeCookies(since: .distantPast)
+        AccountScope.clearSharedCookies()
         TFStoreCapture.reset()
+        defer { TFStoreCapture.reset() }
+        let capture = TFStoreCapture.CaptureSession()
         log("sign-in: cleared " + String(stale) + " stored cookies")
 
         // Mac identity first. Its headers() carry the User-Agent Apple's GSA expects;
@@ -186,14 +192,15 @@ public enum TFLogin {
         // provisioning lookup answer 404 with an empty body, which reads exactly like a
         // blocked network. Same order and headers as the working probe.
         let diagnostics = AuthDiagnosticBox()
-        let mac = try makeMacDevice(root: root, diagnostics: diagnostics, onChallenge: onChallenge, log: log)
+        let mac = try makeMacDevice(root: root, capture: capture, diagnostics: diagnostics, onChallenge: onChallenge, log: log)
         try await mac.provision()
         let macHeaders = try await mac.headers()
-        let userAgent = TFConstants.storeUserAgent
+        let userAgent = TFConstants.effectiveUserAgent
         let rinfo = macHeaders["X-Apple-I-MD-RINFO"] ?? "?"
         log("sign-in: mac identity ready, rinfo " + rinfo + ", user agent pinned to the Store line")
 
         let iphone = try await makeIPhoneDevice(root: root, userAgent: userAgent,
+                                                capture: capture,
                                                 diagnostics: diagnostics, onChallenge: onChallenge, log: log)
         let selectPhoneCallback: (@Sendable ([TrustedPhoneNumber]) async throws -> Int64)? = phoneRelay.map { phoneRelay in
             { @Sendable phones in
@@ -234,6 +241,7 @@ public enum TFLogin {
 
         // Switch jars before the store exchange: the exchange writes the cookies this
         // account owns, so a foreign snapshot must be gone first.
+        try Task.checkCancellation()
         AccountScope.activate(dsid: accountDsid, log: log)
 
         log("sign-in: import account into the mac identity")
@@ -247,14 +255,23 @@ public enum TFLogin {
             let store = try await mac.loginStoreWithPET(email: email, account: account)
             log("sign-in: store session ready, storefront " + store.storefront)
         } catch {
+            if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                throw error
+            }
             log("sign-in: store exchange threw (" + shortDescription(error) + "), cookies are the source of truth")
         }
 
+        try Task.checkCancellation()
+        let captured = capture.snapshot()
         let context = try StoreContextBuilder.contextFromCookies(dsid: accountDsid,
-                                                                 macHeaders: macHeaders, log: log)
-        // Snapshot from the auth response's Set-Cookie (never re-read from the shared jar).
+                                                                 macHeaders: macHeaders,
+                                                                 wireCookies: captured.cookies,
+                                                                 amdm: captured.amdm,
+                                                                 storeFront: captured.storeFront,
+                                                                 log: log)
+        // Snapshot from the validated 10-cookie set (already has X-Dsid synthesized & whitelisted).
         do {
-            try AccountScope.store(dsid: accountDsid, wireCookies: TFStoreCapture.cookies, log: log)
+            try AccountScope.store(dsid: accountDsid, wireCookies: context.storeCookies, log: log)
         } catch {
             log("jar: 快照未写入（" + shortDescription(error) + "），本次仍可继续")
         }
@@ -278,8 +295,6 @@ public enum TFLogin {
             AccountScope.writeBack(dsid: currentDsid)
         }
         AccountScope.clearSharedCookies()
-        TFStoreCapture.reset()
-        defer { TFStoreCapture.reset() }
         guard !dsid.isEmpty, !amdm.isEmpty else {
             throw TFError.malformed("缺少可复用的 TestFlight 会话凭据")
         }
@@ -287,10 +302,12 @@ public enum TFLogin {
             throw TFError.malformed("账号未保存 cookie 快照")
         }
         AccountScope.activate(dsid: dsid, currentDsid: nil, log: log)
-        TFStoreCapture.amdm = amdm
-        TFStoreCapture.storeFront = storeFront
-        TFStoreCapture.cookies = snapshot
-        let context = try StoreContextBuilder.contextFromCookies(dsid: dsid, macHeaders: [:], log: log)
+        let context = try StoreContextBuilder.contextFromCookies(dsid: dsid,
+                                                                 macHeaders: [:],
+                                                                 wireCookies: snapshot,
+                                                                 amdm: amdm,
+                                                                 storeFront: storeFront,
+                                                                 log: log)
         log("restore: " + context.summary)
         return context
     }
@@ -363,6 +380,7 @@ public enum TFLogin {
     /// user agent comes from the mac identity: a self-chosen pair is what turned the
     /// provisioning lookup into a bare 404.
     private static func makeIPhoneDevice(root: URL, userAgent: String?,
+                                         capture: TFStoreCapture.CaptureSession,
                                          diagnostics: AuthDiagnosticBox,
                                          onChallenge: (@Sendable (VerificationChannel) -> Void)?,
                                          log: @escaping @Sendable (String) -> Void) async throws -> Device {
@@ -372,7 +390,7 @@ public enum TFLogin {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             return try Device(directory: directory,
                               platform: .iphone,
-                              transport: transport(diagnostics: diagnostics, onChallenge: onChallenge, log: log),
+                              transport: transport(capture: capture, diagnostics: diagnostics, onChallenge: onChallenge, log: log),
                               userAgent: userAgent,
                               clientInfo: TFConstants.authClientInfo,
                               headers: ["X-Apple-Locale": "en_US",
@@ -413,6 +431,7 @@ public enum TFLogin {
     }
 
     private static func makeMacDevice(root: URL,
+                                      capture: TFStoreCapture.CaptureSession,
                                       diagnostics: AuthDiagnosticBox,
                                       onChallenge: (@Sendable (VerificationChannel) -> Void)?,
                                       log: @escaping @Sendable (String) -> Void) throws -> Device {
@@ -423,8 +442,8 @@ public enum TFLogin {
                           model: TFConstants.macModel,
                           macOSVersion: TFConstants.macOSVersion,
                           macOSBuild: TFConstants.macOSBuild,
-                          transport: transport(diagnostics: diagnostics, onChallenge: onChallenge, log: log),
-                          userAgent: TFConstants.storeUserAgent,
+                          transport: transport(capture: capture, diagnostics: diagnostics, onChallenge: onChallenge, log: log),
+                          userAgent: TFConstants.effectiveUserAgent,
                           clientInfo: TFConstants.authClientInfo)
     }
 
@@ -436,7 +455,8 @@ public enum TFLogin {
     /// user agent, client info, client app name, time zone, RINFO, locale — plus the
     /// body's byte count. Those are device fingerprints, never secrets; the body itself
     /// is hashed by length only, so an SRP mismatch shows up as a size delta.
-    private static func transport(diagnostics: AuthDiagnosticBox,
+    private static func transport(capture: TFStoreCapture.CaptureSession,
+                                  diagnostics: AuthDiagnosticBox,
                                   onChallenge: (@Sendable (VerificationChannel) -> Void)?,
                                   log: @escaping @Sendable (String) -> Void) -> HTTPTransport {
         { request in
@@ -471,6 +491,23 @@ public enum TFLogin {
                 log("    gs ci=[" + ci + "] app=[" + app + "]")
                 log("    gs tz=[" + tz + "] rinfo=[" + rinfo + "] locale=[" + locale + "] lang=[" + lang + "]")
                 log("    gs names=" + names)
+                if path == "/grandslam/GsService2", !data.isEmpty,
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                    let resp = (plist["Response"] as? [String: Any]) ?? plist
+                    let st = resp["Status"] as? [String: Any]
+                    var parts: [String] = []
+                    if let ec = st?["ec"] { parts.append("ec=\(ec)") }
+                    if let hsc = st?["hsc"] { parts.append("hsc=\(hsc)") }
+                    if let au = st?["au"] as? String, !au.isEmpty { parts.append("au=\(au)") }
+                    if let ed = st?["ed"] as? String, !ed.isEmpty { parts.append("ed=\(String(ed.prefix(80)))") }
+                    if let em = st?["em"] as? String, !em.isEmpty { parts.append("em=\(String(em.prefix(80)))") }
+                    if resp["spd"] != nil { parts.append("hasSpd=1") }
+                    if resp["c"] != nil { parts.append("hasC=1") }
+                    if resp["M2"] != nil { parts.append("hasM2=1") }
+                    if !parts.isEmpty {
+                        log("    gs resp: " + parts.joined(separator: " "))
+                    }
+                }
             }
 
             if host.lowercased().hasSuffix("apple.com") {
@@ -502,23 +539,26 @@ public enum TFLogin {
             // (myacinfo/dsid/…) without ever writing their values.
             if path.contains("/auth/v1/") {
                 if let amdm = request.value(forHTTPHeaderField: "X-Apple-AMD-M"), !amdm.isEmpty {
+                    capture.amdm = amdm
                     TFStoreCapture.amdm = amdm
                     log("    captured X-Apple-AMD-M (" + String(amdm.count) + " chars)")
                 }
                 if let front = http.value(forHTTPHeaderField: "x-set-apple-store-front") {
+                    capture.storeFront = front
                     TFStoreCapture.storeFront = front
                     log("    captured store front " + front)
                 }
                 // Parse Set-Cookie from the wire, not from the shared jar: the jar
                 // silently drops several of them on this OS.
                 let raw = http.value(forHTTPHeaderField: "Set-Cookie") ?? ""
-                for pair in raw.split(separator: ",") {
-                    let head = pair.split(separator: ";").first.map(String.init) ?? ""
-                    let parts = head.split(separator: "=", maxSplits: 1).map(String.init)
-                    guard parts.count == 2 else { continue }
-                    let name = parts[0].trimmingCharacters(in: .whitespaces)
-                    let value = parts[1].trimmingCharacters(in: .whitespaces)
-                    if !name.isEmpty, !value.isEmpty { TFStoreCapture.cookies[name] = value }
+                for parsed in parseSetCookieHeader(raw) {
+                    if let value = parsed.value {
+                        capture.setCookie(parsed.name, value: value)
+                        TFStoreCapture.setCookie(parsed.name, value: value)
+                    } else {
+                        capture.removeCookie(parsed.name)
+                        TFStoreCapture.removeCookie(parsed.name)
+                    }
                 }
             }
             let cookieNames = HTTPCookie.cookies(withResponseHeaderFields: http.allHeaderFields as? [String: String] ?? [:],
@@ -604,6 +644,56 @@ public enum TFLogin {
                 diagnostics.record(summaryBits.joined(separator: ", "))
             }
         }
+    }
+
+    /// Splits Foundation's comma-joined `Set-Cookie` header without breaking on commas
+    /// inside `Expires=Day, DD Mon YYYY ...` attributes, and marks `Max-Age<=0` or empty
+    /// values as removals (`value == nil`).
+    static func parseSetCookieHeader(_ raw: String) -> [(name: String, value: String?)] {
+        guard !raw.isEmpty else { return [] }
+        var combined: [String] = []
+        for piece in raw.split(separator: ",", omittingEmptySubsequences: false) {
+            let segment = String(piece)
+            let firstAttr = segment.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            let looksLikeNewCookie: Bool = {
+                guard let eq = firstAttr.firstIndex(of: "=") else { return false }
+                let candidateName = firstAttr[..<eq].trimmingCharacters(in: .whitespaces)
+                guard !candidateName.isEmpty else { return false }
+                return !candidateName.contains(where: { $0.isWhitespace })
+            }()
+            if combined.isEmpty || looksLikeNewCookie {
+                combined.append(segment)
+            } else {
+                combined[combined.count - 1] += "," + segment
+            }
+        }
+        var results: [(name: String, value: String?)] = []
+        for cookieStr in combined {
+            let attrs = cookieStr.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let head = attrs.first, !head.isEmpty else { continue }
+            let parts = head.split(separator: "=", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { continue }
+            let name = parts[0].trimmingCharacters(in: .whitespaces)
+            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            var expiredByMaxAge = false
+            for attr in attrs.dropFirst() {
+                let kv = attr.split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2,
+                   kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "max-age",
+                   let seconds = Int(kv[1].trimmingCharacters(in: .whitespaces)),
+                   seconds <= 0 {
+                    expiredByMaxAge = true
+                    break
+                }
+            }
+            if expiredByMaxAge || value.isEmpty {
+                results.append((name: name, value: nil))
+            } else {
+                results.append((name: name, value: value))
+            }
+        }
+        return results
     }
 
     public static func shortDescription(_ error: Error) -> String {

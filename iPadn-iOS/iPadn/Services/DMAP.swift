@@ -105,6 +105,67 @@ enum CommercePurchaseHistory {
         return normalized.hasSuffix(" app")
     }
 
+    private static let ymdRegex = try? NSRegularExpression(pattern: #"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})"#)
+    private static let mdyRegex = try? NSRegularExpression(pattern: #"([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2})\D+?(\d{4})"#)
+    private static let dmyRegex = try? NSRegularExpression(pattern: #"(\d{1,2})\D+?([A-Za-z]{3})[A-Za-z]*\.?\D*?(\d{4})"#)
+    private static let englishMonths: [String: Int] = [
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
+    ]
+    private static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
+
+    private final class DateFormatterCache: @unchecked Sendable {
+        static let shared = DateFormatterCache()
+        private let lock = NSLock()
+        private let isoStandard = ISO8601DateFormatter()
+        private let isoFractional: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions.insert(.withFractionalSeconds)
+            return f
+        }()
+        private let fallbackFormatters: [DateFormatter] = {
+            let utc = TimeZone(secondsFromGMT: 0)!
+            let locales = ["en_US_POSIX", "ru_RU", "zh_CN", "zh_TW", "ja_JP", "ko_KR", "de_DE", "fr_FR", "es_ES", "pt_BR"]
+            let formats = [
+                "d MMM yyyy 'г.'", "d MMM yyyy", "d. MMM yyyy",
+                "d MMMM yyyy 'г.'", "d MMMM yyyy", "d. MMMM yyyy",
+                "MM/dd/yyyy", "dd/MM/yyyy", "dd.MM.yyyy"
+            ]
+            var list: [DateFormatter] = []
+            list.reserveCapacity(locales.count * formats.count)
+            for localeID in locales {
+                let locale = Locale(identifier: localeID)
+                for format in formats {
+                    let f = DateFormatter()
+                    f.timeZone = utc
+                    f.locale = locale
+                    f.dateFormat = format
+                    list.append(f)
+                }
+            }
+            return list
+        }()
+
+        func parseISO8601(_ text: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return isoStandard.date(from: text) ?? isoFractional.date(from: text)
+        }
+
+        func parseFallback(_ text: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            for formatter in fallbackFormatters {
+                if let date = formatter.date(from: text) { return date }
+            }
+            return nil
+        }
+    }
+
     static func parseDate(_ raw: String) -> Date? {
         let text = raw
             .replacingOccurrences(of: "\u{00A0}", with: " ")
@@ -115,22 +176,16 @@ enum CommercePurchaseHistory {
             let seconds = number > 10_000_000_000 ? number / 1000 : number
             return Date(timeIntervalSince1970: seconds)
         }
-        let iso = ISO8601DateFormatter()
-        if let date = iso.date(from: text) { return date }
-        iso.formatOptions.insert(.withFractionalSeconds)
-        if let date = iso.date(from: text) { return date }
-
-        var utc = Calendar(identifier: .gregorian)
-        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        if let date = DateFormatterCache.shared.parseISO8601(text) { return date }
 
         func makeDate(year: Int, month: Int, day: Int) -> Date? {
             guard (2000...2100).contains(year), (1...12).contains(month), (1...31).contains(day) else { return nil }
-            return utc.date(from: DateComponents(year: year, month: month, day: day))
+            return utcCalendar.date(from: DateComponents(year: year, month: month, day: day))
         }
 
         // Fast regex matches for ISO date prefix, CJK dates (`2026年11月19日`), and slash/dot dates.
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        if let ymd = try? NSRegularExpression(pattern: #"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})"#),
+        if let ymd = ymdRegex,
            let match = ymd.firstMatch(in: text, range: nsRange),
            let y = Range(match.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
            let m = Range(match.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
@@ -140,39 +195,26 @@ enum CommercePurchaseHistory {
         }
 
         // Flexible English month names (`Nov 19, 2026`, `Nov. 19, 2026`, `19 Nov 2026`, `5 Sept. 2024`).
-        let months: [String: Int] = [
-            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
-            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
-        ]
-        if let mdy = try? NSRegularExpression(pattern: #"([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2})\D+?(\d{4})"#),
+        if let mdy = mdyRegex,
            let match = mdy.firstMatch(in: text, range: nsRange),
            let mon = Range(match.range(at: 1), in: text).map({ text[$0].lowercased() }),
-           let m = months[mon],
+           let m = englishMonths[mon],
            let d = Range(match.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
            let y = Range(match.range(at: 3), in: text).flatMap({ Int(text[$0]) }),
            let date = makeDate(year: y, month: m, day: d) {
             return date
         }
-        if let dmy = try? NSRegularExpression(pattern: #"(\d{1,2})\D+?([A-Za-z]{3})[A-Za-z]*\.?\D*?(\d{4})"#),
+        if let dmy = dmyRegex,
            let match = dmy.firstMatch(in: text, range: nsRange),
            let d = Range(match.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
            let mon = Range(match.range(at: 2), in: text).map({ text[$0].lowercased() }),
-           let m = months[mon],
+           let m = englishMonths[mon],
            let y = Range(match.range(at: 3), in: text).flatMap({ Int(text[$0]) }),
            let date = makeDate(year: y, month: m, day: d) {
             return date
         }
 
-        let formatter = DateFormatter()
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for localeID in ["en_US_POSIX", "ru_RU", "zh_CN", "zh_TW", "ja_JP", "ko_KR", "de_DE", "fr_FR", "es_ES", "pt_BR"] {
-            formatter.locale = Locale(identifier: localeID)
-            for format in ["d MMM yyyy 'г.'", "d MMM yyyy", "d MMMM yyyy 'г.'", "d MMMM yyyy", "MM/dd/yyyy", "dd.MM.yyyy"] {
-                formatter.dateFormat = format
-                if let date = formatter.date(from: text) { return date }
-            }
-        }
-        return nil
+        return DateFormatterCache.shared.parseFallback(text)
     }
 
     static func parsePage(_ data: Data, seenOrderIDs: inout Set<String>) throws -> PageResult {

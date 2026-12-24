@@ -16,6 +16,26 @@ struct PackageInfo: Equatable {
         var path: String = ""
         var id: String { path.isEmpty ? (point + "|" + name) : path }
     }
+    struct SizeCategory: Equatable, Identifiable, Sendable {
+        var id: String
+        var title: String
+        var uncompressedBytes: Int64
+        var compressedBytes: Int64
+        var fileCount: Int
+    }
+    struct LargeFile: Equatable, Identifiable, Sendable {
+        var path: String
+        var uncompressedBytes: Int64
+        var compressedBytes: Int64
+        var id: String { path }
+    }
+    struct EmbeddedProfile: Equatable, Sendable {
+        var name: String
+        var teamName: String
+        var teamID: String
+        var expirationDate: Date?
+        var appGroups: [String]
+    }
     var name = ""
     var bundleID = ""
     var version = ""
@@ -37,10 +57,18 @@ struct PackageInfo: Equatable {
     var backgroundModes: [String] = []
     var hasWatchApp = false
     var hasAppClip = false
+    var fileSharingEnabled = false
     var frameworks = 0
     var frameworkNames: [String] = []
     /// The package file's size on disk.
     var packageSize: Int64 = 0
+    /// Total uncompressed bytes of all files in the archive.
+    var uncompressedSize: Int64 = 0
+    var sizeBreakdown: [SizeCategory] = []
+    var largestFiles: [LargeFile] = []
+    var rawInfoPlistXML = ""
+    /// Present only for packages that embed an `embedded.mobileprovision` (e.g. imported signed IPAs).
+    var embeddedProfile: EmbeddedProfile? = nil
 
     /// Canonical client platform key (`"appletvos"`, `"xros"`, `"macosx"`, `"ipad"`, `"ios"`).
     var platformKey: String {
@@ -128,12 +156,42 @@ enum PackageInfoService {
         let prefix = String(main.path.dropLast("Info.plist".count))
         let plist = try readPlist(main, archive: archive)
         var paths: [String] = []
-        for entry in archive where entry.path.hasPrefix(prefix) { paths.append(String(entry.path.dropFirst(prefix.count))) }
+        var totalUncompressed: Int64 = 0
+        var bucketBytes: [String: (uncompressed: Int64, compressed: Int64, count: Int)] = [:]
+        var topFiles: [PackageInfo.LargeFile] = []
+        let executableName = plistString(plist["CFBundleExecutable"])
+        for entry in archive {
+            guard entry.path.hasPrefix(prefix) else { continue }
+            let relative = String(entry.path.dropFirst(prefix.count))
+            paths.append(relative)
+            guard entry.type == .file else { continue }
+            let uSize = Int64(clamping: entry.uncompressedSize)
+            let cSize = Int64(clamping: entry.compressedSize)
+            totalUncompressed = totalUncompressed.addingReportingOverflow(uSize).partialValue
+            let categoryKey = classifySizeCategory(relativePath: relative, executableName: executableName)
+            var bucket = bucketBytes[categoryKey] ?? (0, 0, 0)
+            bucket.uncompressed = bucket.uncompressed.addingReportingOverflow(uSize).partialValue
+            bucket.compressed = bucket.compressed.addingReportingOverflow(cSize).partialValue
+            bucket.count += 1
+            bucketBytes[categoryKey] = bucket
+            if topFiles.count < 15 || uSize > (topFiles.last?.uncompressedBytes ?? 0) {
+                topFiles.append(.init(path: relative, uncompressedBytes: uSize, compressedBytes: cSize))
+                topFiles.sort { $0.uncompressedBytes > $1.uncompressedBytes }
+                if topFiles.count > 15 { topFiles.removeLast() }
+            }
+        }
 
         var info = describe(plist)
-        let executableName = plistString(plist["CFBundleExecutable"])
+        info.fileSharingEnabled = (plist["UIFileSharingEnabled"] as? Bool) == true
+        if let xmlData = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+           let xml = String(data: xmlData, encoding: .utf8) {
+            info.rawInfoPlistXML = xml
+        }
         if !executableName.isEmpty {
             info.machOSDKVersion = readMachOSDKVersion(executableName: executableName, appPrefix: prefix, archive: archive)
+        }
+        if let profileEntry = archive[prefix + "embedded.mobileprovision"] {
+            info.embeddedProfile = readEmbeddedProfile(profileEntry, archive: archive)
         }
         let metadata: [String: Any]
         if let entry = archive["iTunesMetadata.plist"] { metadata = (try? readPlist(entry, archive: archive)) ?? [:] }
@@ -151,6 +209,26 @@ enum PackageInfoService {
         }).sorted()
         info.frameworks = info.frameworkNames.count
         info.packageSize = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        info.uncompressedSize = totalUncompressed
+        let categoryLabels: [(String, String)] = [
+            ("executable", AppText.text("主程序")),
+            ("frameworks", AppText.text("框架")),
+            ("plugins", AppText.text("扩展")),
+            ("watch", "Watch / App Clip"),
+            ("assets", AppText.text("图像与媒体资源")),
+            ("other", AppText.text("其他资源"))
+        ]
+        info.sizeBreakdown = categoryLabels.compactMap { key, title in
+            guard let bucket = bucketBytes[key], bucket.count > 0 else { return nil }
+            return PackageInfo.SizeCategory(
+                id: key,
+                title: title,
+                uncompressedBytes: bucket.uncompressed,
+                compressedBytes: bucket.compressed,
+                fileCount: bucket.count
+            )
+        }.sorted { $0.uncompressedBytes > $1.uncompressedBytes }
+        info.largestFiles = topFiles
         // Extensions: PlugIns/*.appex and Extensions/*.appex, each with its own Info.plist.
         var seenExtensionPaths = Set<String>()
         for path in paths where isExtensionInfo(path) && seenExtensionPaths.insert(path).inserted {
@@ -171,7 +249,7 @@ enum PackageInfoService {
 
     /// Fast read of SDK version, Xcode version and MinimumOSVersion from an IPA without scanning all bundle entries.
     static func quickBuildInfo(_ url: URL) -> QuickBuildInfo? {
-        guard let archive = try? Archive(url: url, accessMode: .read),
+        guard let archive = try? Archive(url: url, accessMode: .read, pathEncoding: nil),
               let main = archive.first(where: { entry in
                   let parts = entry.path.split(separator: "/")
                   return parts.count == 3 && parts[0] == "Payload" && parts[1].hasSuffix(".app") && parts[2] == "Info.plist"
@@ -246,6 +324,54 @@ enum PackageInfoService {
     }
 
     private struct MachOHeaderStop: Error {}
+
+    private static func classifySizeCategory(relativePath: String, executableName: String) -> String {
+        if !executableName.isEmpty && relativePath == executableName {
+            return "executable"
+        }
+        if relativePath.hasPrefix("Frameworks/") { return "frameworks" }
+        if relativePath.hasPrefix("PlugIns/") || relativePath.hasPrefix("Extensions/") { return "plugins" }
+        if relativePath.hasPrefix("Watch/") || relativePath.hasPrefix("AppClips/") { return "watch" }
+        let ext = (relativePath as NSString).pathExtension.lowercased()
+        if ["car", "png", "jpg", "jpeg", "webp", "heic", "gif", "mp4", "mov", "mp3", "m4a", "wav", "caf", "ttf", "otf"].contains(ext) {
+            return "assets"
+        }
+        return "other"
+    }
+
+    private static func readEmbeddedProfile(_ entry: Entry, archive: Archive) -> PackageInfo.EmbeddedProfile? {
+        guard entry.type == .file, entry.uncompressedSize <= 512 * 1024 else { return nil }
+        var raw = Data()
+        do {
+            _ = try archive.extract(entry, bufferSize: 16 * 1024) { chunk in
+                guard raw.count + chunk.count <= 512 * 1024 else { throw MachOHeaderStop() }
+                raw.append(chunk)
+            }
+        } catch {
+            return nil
+        }
+        guard let start = raw.range(of: Data("<?xml".utf8)),
+              let end = raw.range(of: Data("</plist>".utf8), in: start.lowerBound..<raw.endIndex) else {
+            return nil
+        }
+        let xmlData = raw.subdata(in: start.lowerBound..<end.upperBound)
+        guard let dict = try? PropertyListSerialization.propertyList(from: xmlData, format: nil) as? [String: Any] else {
+            return nil
+        }
+        let name = plistString(dict["Name"])
+        let teamName = plistString(dict["TeamName"])
+        let teamID = (dict["TeamIdentifier"] as? [String])?.first ?? ""
+        let expiration = dict["ExpirationDate"] as? Date
+        let entitlements = dict["Entitlements"] as? [String: Any] ?? [:]
+        let appGroups = entitlements["com.apple.security.application-groups"] as? [String] ?? []
+        return PackageInfo.EmbeddedProfile(
+            name: name,
+            teamName: teamName,
+            teamID: teamID,
+            expirationDate: expiration,
+            appGroups: appGroups
+        )
+    }
 
     private static func readEntryPrefix(_ entry: Entry, archive: Archive, limit: Int) -> Data {
         var data = Data()

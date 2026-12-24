@@ -38,7 +38,7 @@ enum TemporaryExportSweeper {
             func isStale(_ url: URL) -> Bool {
                 guard maxAge > 0 else { return true }
                 let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                return (modified ?? .distantPast) <= cutoff
+                return (modified ?? .distantPast).timeIntervalSinceReferenceDate <= cutoff.timeIntervalSinceReferenceDate
             }
 
             for subfolder in ["Share", "PackageExports", "PackageContents"] {
@@ -96,6 +96,13 @@ enum PackageFileActions {
         do { try FileManager.default.linkItem(at: source, to: target) }
         catch { try FileManager.default.copyItem(at: source, to: target) }
         return PackageFilePresentation(url: target, kind: kind)
+    }
+
+    /// Offloads hard-link / fallback full-IPA copy off `@MainActor`.
+    static func prepareAsync(_ source: URL, name: String? = nil, kind: PackageFilePresentation.Kind) async throws -> PackageFilePresentation {
+        try await Task.detached(priority: .userInitiated) {
+            try Self.prepare(source, name: name, kind: kind)
+        }.value
     }
 
     static func removeTemporary(_ url: URL) {

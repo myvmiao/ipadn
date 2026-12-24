@@ -12,11 +12,18 @@ struct PackageSourceDetailView: View {
     @State private var confirmingDelete = false
     @State private var deleting = false
     @State private var quickBuildInfo: QuickBuildInfo?
+    @State private var quickBuildInfoLoaded = false
+    @State private var fileExistsCache: Bool?
     @Environment(\.dismiss) private var dismiss
 
     private var job: DownloadJob? { manager.jobs.first { $0.id == jobID } }
     private var url: URL? { job.flatMap { manager.fileURL($0) } ?? file }
-    private var exists: Bool { url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+    private var exists: Bool {
+        if let cached = fileExistsCache { return cached }
+        guard let resolved = url else { return false }
+        if job != nil { return true }
+        return FileManager.default.fileExists(atPath: resolved.path)
+    }
     private var attempts: [DecryptRecord] { url.map { ui.attempts(url: $0, jobID: jobID) } ?? [] }
     private var localMeta: StandalonePackageMeta? { url.flatMap { ui.localMetadata[$0] } }
     #if canImport(TestFlightKit)
@@ -78,10 +85,21 @@ struct PackageSourceDetailView: View {
     }
 
     var body: some View {
+        let resolvedURL = url
+        let fileAvailable = exists && resolvedURL != nil
         List {
             heroSection
-            if exists, let url {
-                detailsSection(url)
+            if fileAvailable, let resolvedURL {
+                if ui.detections[resolvedURL]?.state != .plain {
+                    Section {
+                        Toggle("解密后清理商店与账号信息", isOn: $service.stripStoreMetadata)
+                            .disabled(service.isRunning)
+                            .accessibilityIdentifier("source.strip-store-metadata")
+                    } footer: {
+                        Text("默认开启。完全解密时会自动清理商店购买记录、Apple ID 信息与原加密授权文件；部分解密仍保留原授权文件。")
+                    }
+                }
+                detailsSection(resolvedURL)
                 exportSection
             }
             if !attempts.isEmpty {
@@ -96,7 +114,7 @@ struct PackageSourceDetailView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(verbatim: style.title).font(.body)
                                     Text(record.startedAt.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.footnote)
+                                        .font(.footnote.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -105,7 +123,7 @@ struct PackageSourceDetailView: View {
                     }
                 }
             }
-            if exists {
+            if fileAvailable {
                 Section {
                     Button("删除原始 IPA", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                         .disabled(isProtected || deleting)
@@ -116,42 +134,73 @@ struct PackageSourceDetailView: View {
         .navigationTitle("原始 IPA")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .compatibleTopBarTrailing) {
-                Menu {
-                    if exists, let url {
+            if fileAvailable, let resolvedURL {
+                ToolbarItem(placement: .compatibleTopBarTrailing) {
+                    Menu {
                         Button("重新检查", systemImage: "arrow.clockwise") {
-                            Task { await ui.detect(url, force: true) }
-                        }.disabled(ui.detecting.contains(url))
-                        if ui.detections[url]?.state != .plain {
-                            Button("重新解密", systemImage: "lock.open") { ui.requestStart(url: url, job: job) }
+                            Task { await ui.detect(resolvedURL, force: true) }
+                        }.disabled(ui.detecting.contains(resolvedURL))
+                        if ui.detections[resolvedURL]?.state != .plain {
+                            Button("重新解密", systemImage: "lock.open") { ui.requestStart(url: resolvedURL, job: job) }
                         }
                         Button("删除原始 IPA", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                             .disabled(isProtected || deleting)
+                    } label: {
+                        Image(systemName: UX.toolbarMoreSymbol)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("更多操作")
                 }
-                .accessibilityLabel("更多操作")
             }
         }
-        .task(id: url) {
-            if let url, exists {
-                if job == nil { await ui.loadMetadata(for: url) }
-                quickBuildInfo = await Task.detached(priority: .utility) { PackageInfoService.quickBuildInfo(url) }.value
-                await ui.detect(url)
+        .task(id: resolvedURL) {
+            quickBuildInfoLoaded = false
+            guard let resolvedURL else {
+                fileExistsCache = false
+                quickBuildInfo = nil
+                quickBuildInfoLoaded = true
+                return
+            }
+            let present = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: resolvedURL.path)
+            }.value
+            guard !Task.isCancelled else { return }
+            fileExistsCache = present
+            if present {
+                if job == nil { await ui.loadMetadata(for: resolvedURL) }
+                let info = await Task.detached(priority: .utility) { PackageInfoService.quickBuildInfo(resolvedURL) }.value
+                guard !Task.isCancelled else { return }
+                quickBuildInfo = info
+                quickBuildInfoLoaded = true
+                await ui.detect(resolvedURL)
             } else {
                 quickBuildInfo = nil
+                quickBuildInfoLoaded = true
             }
+        }
+        .onAppear {
+            MicroHintStore.shared.complete(.packagesSegmentIntro)
         }
         .packageFilePresenter($presentation)
         .actionConfirmation(
             isPresented: $confirmingDelete,
             title: "删除原始 IPA？",
-            message: "对应下载任务和原始文件会一并移除。解密产物和处理记录保留。",
+            message: deleteConfirmationMessage,
             confirmTitle: "删除原始 IPA"
         ) {
             remove()
         }
+    }
+
+    private var deleteConfirmationMessage: LocalizedStringKey {
+        if job != nil {
+            return "对应下载任务和原始文件会一并移除。已生成的解密文件和记录会保留。"
+        }
+        #if canImport(TestFlightKit)
+        if tfItem != nil {
+            return "已下载的 TestFlight 安装包会被删除，TestFlight 页对应应用将恢复为「获取」。已生成的解密文件和记录会保留。"
+        }
+        #endif
+        return "将从设备删除这个原始 IPA 文件。已生成的解密文件和记录会保留。"
     }
 
     private var isProtected: Bool {
@@ -235,6 +284,7 @@ struct PackageSourceDetailView: View {
                 Text("查看解密进度").frame(maxWidth: .infinity)
             }
             .buttonStyle(PrimaryButtonStyle())
+            .frame(maxWidth: 420)
         } else if let output = latestCleanOutput {
             VStack(spacing: 10) {
                 Button {
@@ -243,12 +293,13 @@ struct PackageSourceDetailView: View {
                     Text("查看解密结果").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PrimaryButtonStyle())
+                .frame(maxWidth: 420)
 
                 if ui.detections[url]?.state != .plain {
                     Button("重新解密") { ui.requestStart(url: url, job: job) }
                         .font(.subheadline.weight(.medium))
                         .buttonStyle(.borderless)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
             }
         } else if ui.detections[url]?.state == .plain {
@@ -258,19 +309,22 @@ struct PackageSourceDetailView: View {
                 Text("保存原始 IPA").frame(maxWidth: .infinity)
             }
             .buttonStyle(PrimaryButtonStyle())
+            .frame(maxWidth: 420)
         } else {
+            let isDetecting = ui.detecting.contains(url)
             Button {
                 ui.requestStart(url: url, job: job)
             } label: {
                 HStack(spacing: 8) {
-                    if ui.detecting.contains(url) { ProgressView().tint(UX.onAccent) }
-                    Text(ui.detecting.contains(url) ? "正在检查…"
+                    if isDetecting { ProgressView().tint(UX.onAccent) }
+                    Text(isDetecting ? "正在检查…"
                          : ui.detections[url]?.state == .encrypted ? "解密 IPA" : "检查并解密…")
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(PrimaryButtonStyle())
-            .disabled(ui.detecting.contains(url))
+            .buttonStyle(PrimaryButtonStyle(isLoading: isDetecting))
+            .frame(maxWidth: 420)
+            .disabled(isDetecting)
             .accessibilityIdentifier("source.decrypt")
         }
     }
@@ -282,7 +336,10 @@ struct PackageSourceDetailView: View {
                 value: ui.detecting.contains(url) ? AppText.text("正在检查…") : PackageStage.detection(ui.detections[url])
             )
             if let checked = ui.detections[url]?.checkedAt {
-                LabeledContent("检测时间", value: checked.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("检测时间") {
+                    Text(checked.formatted(date: .abbreviated, time: .shortened))
+                        .monospacedDigit()
+                }
             }
             if let platformKey = resolvedDetailPlatform {
                 LabeledContent("客户端") {
@@ -293,7 +350,7 @@ struct PackageSourceDetailView: View {
                     }
                 }
             }
-            PackageBuildInfoRows(file: url)
+            PackageBuildInfoRows(file: url, preloaded: quickBuildInfo, preloadedReady: quickBuildInfoLoaded)
             if let detection = ui.detections[url] {
                 DisclosureGroup("检测详情") {
                     if let note = detection.note {
@@ -315,6 +372,21 @@ struct PackageSourceDetailView: View {
             NavigationLink { PackageContentsView(file: url) } label: {
                 Label("浏览安装包内容", systemImage: "folder")
             }
+            if ui.detections[url]?.state == .plain, store.settings.proMode {
+                NavigationLink {
+                    PackageRepackagerView(sourceURL: url, displayName: name, iconURL: iconURL)
+                } label: {
+                    Label("裁剪与定制 IPA", systemImage: "scissors")
+                }
+                .accessibilityIdentifier("source.repackage")
+            }
+            if ui.detections[url]?.state != .plain {
+                NavigationLink {
+                    SINFTransferView(sourceURL: url, displayName: name, iconURL: iconURL)
+                } label: {
+                    Label("转移 SINF 授权", systemImage: "arrow.left.arrow.right.circle")
+                }
+            }
             Text(verbatim: url.lastPathComponent)
                 .font(.footnote.monospaced())
                 .foregroundStyle(.secondary)
@@ -335,15 +407,19 @@ struct PackageSourceDetailView: View {
         Section {
             Button("保存原始 IPA", systemImage: "folder") { export(.save) }
             Button("分享原始 IPA", systemImage: "square.and.arrow.up") { export(.share) }
+            SideloadHandoffMenu(fileURL: url, style: .formRow)
         } footer: {
-            Text("解密会生成独立产物，原始 IPA 保持不变。")
+            Text("解密会生成独立的新安装包，原始 IPA 保持不变。")
         }
     }
 
     private func export(_ kind: PackageFilePresentation.Kind) {
         guard let url else { return }
-        do { presentation = try PackageFileActions.prepare(url, name: name + ".ipa", kind: kind) }
-        catch { store.errorMessage = error.localizedDescription }
+        let fileName = name + ".ipa"
+        Task { @MainActor in
+            do { presentation = try await PackageFileActions.prepareAsync(url, name: fileName, kind: kind) }
+            catch { store.errorMessage = error.localizedDescription }
+        }
     }
 
     private func remove() {
@@ -359,16 +435,20 @@ struct PackageSourceDetailView: View {
                 } else if let url {
                     #if canImport(TestFlightKit)
                     if let tfItem = TFProductIndex.shared.item(forFile: url) {
-                        TFProductIndex.shared.delete(tfItem)
+                        await TFProductIndex.shared.deleteAsync(tfItem)
                         ui.markFilesChanged()
                         store.infoMessage = AppText.text("已删除原始 IPA")
                     } else {
-                        try FileManager.default.removeItem(at: url)
+                        try await Task.detached(priority: .userInitiated) {
+                            try FileManager.default.removeItem(at: url)
+                        }.value
                         ui.markFilesChanged()
                         store.infoMessage = AppText.text("已删除原始 IPA")
                     }
                     #else
-                    try FileManager.default.removeItem(at: url)
+                    try await Task.detached(priority: .userInitiated) {
+                        try FileManager.default.removeItem(at: url)
+                    }.value
                     ui.markFilesChanged()
                     store.infoMessage = AppText.text("已删除原始 IPA")
                     #endif

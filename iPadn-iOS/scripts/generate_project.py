@@ -80,9 +80,9 @@ shortcut_group = add("File/Resources/AppShortcuts.xcstrings", "PBXVariantGroup",
                      name="AppShortcuts.strings", sourceTree="<group>")
 app_files.append(shortcut_group)
 resources.append(add("Build/Resources/AppShortcuts.xcstrings", "PBXBuildFile", fileRef=shortcut_group))
-# The primary icon is the dark 立体 icon. AppIconAuto and AppIconFlat follow
-# the system appearance; the others are fixed light or dark. AppIconDark is
-# kept for installs that chose it before the primary icon became dark.
+# The primary icon is the dark flat icon. AppIconFlat and AppIconAuto follow
+# the system appearance; the others are fixed light or dark. AppIconFlatDark is
+# kept for installs that chose it before the primary icon became dark flat.
 ALTERNATE_ICONS = ["AppIconAuto", "AppIconFlat", "AppIconLight", "AppIconDark", "AppIconFlatLight", "AppIconFlatDark"]
 # Alternate icons also ship as standalone PNGs for SpringBoard and signing tools.
 for path in sorted((ROOT / "iPadn/Resources/AlternateIcons").glob("*.png")):
@@ -138,7 +138,7 @@ base = {"IPHONEOS_DEPLOYMENT_TARGET": "15.0", "SDKROOT": "iphoneos", "SWIFT_VERS
 project_configs = configs("Project", base, {"SWIFT_COMPILATION_MODE": "wholemodule", "VALIDATE_PRODUCT": "YES"})
 app_settings = {"PRODUCT_BUNDLE_IDENTIFIER": "app.local.iPadn", "PRODUCT_NAME": "$(TARGET_NAME)", "CODE_SIGN_STYLE": "Automatic",
                 "DEVELOPMENT_TEAM": "", "TARGETED_DEVICE_FAMILY": "1,2", "INFOPLIST_FILE": "iPadn/Info.plist",
-                "GENERATE_INFOPLIST_FILE": "NO", "MARKETING_VERSION": "2.3.5", "CURRENT_PROJECT_VERSION": "41",
+                "GENERATE_INFOPLIST_FILE": "NO", "MARKETING_VERSION": "2.5.6", "CURRENT_PROJECT_VERSION": "62",
                 "SWIFT_EMIT_LOC_STRINGS": "YES", "LOCALIZATION_PREFERS_STRING_CATALOGS": "YES",
                 "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
                 "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS": "YES", "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
@@ -215,15 +215,40 @@ add("ExtensionTarget", "PBXNativeTarget", buildConfigurationList=extension_confi
 extension_proxy = add("ExtensionProxy", "PBXContainerItemProxy", containerPortal=uid("Project"), proxyType="1", remoteGlobalIDString=extension_id, remoteInfo="iPadnLiveActivity")
 objects[app_id]["dependencies"].append(add("ExtensionDependency", "PBXTargetDependency", target=extension_id, targetProxy=extension_proxy))
 embed = add("EmbedExtension", "PBXBuildFile", fileRef=extension_product, settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})
+# Optional built-in loopback Packet Tunnel extension (10.7.0.1/32 only; runtime-gated on NetworkExtension entitlement).
+loopback_id = uid("LoopbackExtensionTarget")
+loopback_product = add("LoopbackExtensionProduct", "PBXFileReference", explicitFileType="wrapper.app-extension", includeInIndex="0", path="iPadnLoopback.appex", sourceTree="BUILT_PRODUCTS_DIR")
+objects[products]["children"].append(loopback_product)
+loopback_files, loopback_sources = [], []
+for path in sorted((ROOT / "iPadnLoopback").glob("*.swift")):
+    reference = add("LoopbackFile/" + path.name, "PBXFileReference", lastKnownFileType="sourcecode.swift", path=path.name, sourceTree="<group>")
+    loopback_files.append(reference)
+    loopback_sources.append(add("LoopbackBuild/" + path.name, "PBXBuildFile", fileRef=reference))
+loopback_files.append(add("LoopbackInfoPlist", "PBXFileReference", lastKnownFileType="text.plist.xml", path="Info.plist", sourceTree="<group>"))
+objects[root_group]["children"].append(add("LoopbackGroup", "PBXGroup", children=loopback_files, path="iPadnLoopback", sourceTree="<group>"))
+loopback_phase = add("LoopbackSources", "PBXSourcesBuildPhase", buildActionMask="2147483647", files=loopback_sources, runOnlyForDeploymentPostprocessing="0")
+loopback_settings = {"PRODUCT_BUNDLE_IDENTIFIER": "app.local.iPadn.Loopback", "PRODUCT_NAME": "$(TARGET_NAME)", "CODE_SIGN_STYLE": "Automatic",
+                     "DEVELOPMENT_TEAM": "", "TARGETED_DEVICE_FAMILY": "1,2", "INFOPLIST_FILE": "iPadnLoopback/Info.plist",
+                     "GENERATE_INFOPLIST_FILE": "NO", "MARKETING_VERSION": app_settings["MARKETING_VERSION"],
+                     "CURRENT_PROJECT_VERSION": app_settings["CURRENT_PROJECT_VERSION"], "SKIP_INSTALL": "YES",
+                     "APPLICATION_EXTENSION_API_ONLY": "YES",
+                     "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks"]}
+loopback_configs = configs("LoopbackExtension", loopback_settings)
+add("LoopbackExtensionTarget", "PBXNativeTarget", buildConfigurationList=loopback_configs, buildPhases=[loopback_phase], buildRules=[], dependencies=[],
+    name="iPadnLoopback", productName="iPadnLoopback", productReference=loopback_product,
+    productType="com.apple.product-type.app-extension")
+loopback_proxy = add("LoopbackExtensionProxy", "PBXContainerItemProxy", containerPortal=uid("Project"), proxyType="1", remoteGlobalIDString=loopback_id, remoteInfo="iPadnLoopback")
+objects[app_id]["dependencies"].append(add("LoopbackExtensionDependency", "PBXTargetDependency", target=loopback_id, targetProxy=loopback_proxy))
+embed_loopback = add("EmbedLoopbackExtension", "PBXBuildFile", fileRef=loopback_product, settings={"ATTRIBUTES": ["RemoveHeadersOnCopy"]})
 objects[app_id]["buildPhases"].append(add("EmbedExtensions", "PBXCopyFilesBuildPhase", buildActionMask="2147483647", dstPath="",
-    dstSubfolderSpec="13", files=[embed], name="Embed Foundation Extensions", runOnlyForDeploymentPostprocessing="0"))
+    dstSubfolderSpec="13", files=[embed, embed_loopback], name="Embed Foundation Extensions", runOnlyForDeploymentPostprocessing="0"))
 project_id = add("Project", "PBXProject", attributes={"BuildIndependentTargetsInParallel": "1", "LastUpgradeCheck": "1600",
     "TargetAttributes": {app_id: {"CreatedOnToolsVersion": "16.0"}, test_id: {"CreatedOnToolsVersion": "16.0", "TestTargetID": app_id}}},
     # English is the fallback for devices whose language the app doesn't ship,
     # while the Chinese source strings stay the keys of the string catalogs.
     buildConfigurationList=project_configs, compatibilityVersion="Xcode 14.0", developmentRegion=OPTIONS.development_language,
     hasScannedForEncodings="0", knownRegions=["zh-Hans", "en", "zh-Hant", "ja", "ko", "ru", "es", "fr", "de", "pt-BR", "ar", "Base"], mainGroup=root_group, productRefGroup=products,
-    projectDirPath="", projectRoot="", targets=[app_id, test_id, ui_id, extension_id], packageReferences=[package])
+    projectDirPath="", projectRoot="", targets=[app_id, test_id, ui_id, extension_id, loopback_id], packageReferences=[package])
 
 def render(value, indent=0):
     tab = "\t" * indent
@@ -275,9 +300,14 @@ info = {"CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)", "CFBundleExecuta
         "UISupportedInterfaceOrientations": ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
         "UISupportedInterfaceOrientations~ipad": ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
         "CFBundleURLTypes": [{"CFBundleURLName": "app.local.iPadn", "CFBundleURLSchemes": ["ipadn"]}],
-        "LSApplicationQueriesSchemes": ["itms-services"],
-        # audio keeps iPadn answering while the user pairs in Settings (on-device pairing only).
-        "UIBackgroundModes": ["fetch", "audio"], "BGTaskSchedulerPermittedIdentifiers": ["app.local.iPadn.update-check"],
+        "LSApplicationQueriesSchemes": ["itms-services", "feather", "ksign", "sidestore", "altstore", "apple-magnifier"],
+        # processing enables iOS 26+ BGContinuedProcessingTask for real-time background downloads;
+        # audio keeps iPadn answering while the user pairs in Settings or on older iOS fallback;
+        # location optionally keeps custom ActivityKit download progress updating past iOS's 30s MediaPlayback limit.
+        "UIBackgroundModes": ["fetch", "processing", "audio", "location"], "BGTaskSchedulerPermittedIdentifiers": ["app.local.iPadn.update-check", "app.local.iPadn.download.*"],
+        "NSLocationWhenInUseUsageDescription": "仅用于在后台下载时维持灵动岛实时进度刷新（突破系统 30 秒限制），iPadn 不会读取、保存或上传你的位置信息。",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "仅用于在后台下载时维持灵动岛实时进度刷新（突破系统 30 秒限制），iPadn 不会读取、保存或上传你的位置信息。",
+        "NSLocationDefaultAccuracyReduced": True,
         "NSSupportsLiveActivities": True,
         "NSSupportsLiveActivitiesFrequentUpdates": True,
         "CADisableMinimumFrameDurationOnPhone": True,
@@ -285,10 +315,19 @@ info = {"CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)", "CFBundleExecuta
                                                     for name in ALTERNATE_ICONS}},
         "CFBundleIcons~ipad": {"CFBundleAlternateIcons": {name: {"CFBundleIconFiles": [name + "60x60", name + "76x76", name + "83x83"], "UIPrerenderedIcon": False}
                                                          for name in ALTERNATE_ICONS}},
-        "CFBundleDocumentTypes": [{"CFBundleTypeName": "IPA 安装包", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
-                                   "LSItemContentTypes": ["com.apple.itunes.ipa", "public.zip-archive"]}],
-        "UTImportedTypeDeclarations": [{"UTTypeIdentifier": "com.apple.itunes.ipa", "UTTypeDescription": "iOS App Archive",
-                                        "UTTypeConformsTo": ["public.zip-archive"], "UTTypeTagSpecification": {"public.filename-extension": ["ipa"]}}],
+        "CFBundleDocumentTypes": [
+            {"CFBundleTypeName": "IPA 安装包", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
+             "LSItemContentTypes": ["com.apple.itunes.ipa"]},
+            {"CFBundleTypeName": "配对文件", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
+             "LSItemContentTypes": ["com.ipadn.rppairing", "com.apple.mobiledevicepairing", "com.apple.property-list", "public.xml"]}
+        ],
+        "UTImportedTypeDeclarations": [
+            {"UTTypeIdentifier": "com.apple.itunes.ipa", "UTTypeDescription": "iOS App Archive",
+             "UTTypeConformsTo": ["public.zip-archive"], "UTTypeTagSpecification": {"public.filename-extension": ["ipa"]}},
+            {"UTTypeIdentifier": "com.ipadn.rppairing", "UTTypeDescription": "Remote Pairing File",
+             "UTTypeConformsTo": ["com.apple.property-list", "public.data"],
+             "UTTypeTagSpecification": {"public.filename-extension": ["rppairing", "mobiledevicepairing", "pairing"]}}
+        ],
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True,
                                     "NSExceptionDomains": {"127.0.0.1": {"NSExceptionAllowsInsecureHTTPLoads": True}}},
         "NSLocalNetworkUsageDescription": "通过本机回环地址加载签名资源和提供安装包文件，并查找本机的安装服务。",

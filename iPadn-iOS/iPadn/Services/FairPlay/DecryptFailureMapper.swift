@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(TestFlightKit)
+import TestFlightKit
+#endif
 
 /// Turns whatever the decryptor threw into a structured, actionable failure.
 /// Only the phenomenon is stated as fact; account mismatch, family sharing and
@@ -37,10 +40,13 @@ enum DecryptFailureMapper {
                                   errno: errno)
 
         case .noStagingRoot:
+            let doubleSuffix = SigningCapability.diagnostic.detectedDoubleTeamIDSuffix
             return DecryptFailure(kind: .appGroupUnavailable,
                                   title: AppText.text("解密不可用：签名缺少 App Group"),
-                                  reason: AppText.text("系统 FairPlay 只读取共享容器里的安装包，当前签名没有可用的共享容器。"),
-                                  advice: AppText.text("请用包含 App Group 权限的签名重新安装 iPadn 后再试；免费账号或 AltStore 重签无法提供这项能力。"),
+                                  reason: doubleSuffix
+                                      ? AppText.text("检测到当前签名的 App Group 标识被重签工具重复拼接了 TeamID，系统无法挂载共享容器。")
+                                      : AppText.text("系统 FairPlay 只读取共享容器里的安装包，当前签名没有可用的共享容器。"),
+                                  advice: AppText.text("请使用支持正确分配 App Group 权限的证书或签名工具（个人或开发者签名声明 App Group 均可，并关闭多余的 TeamID 改写）重新安装 iPadn 后再试；无 App Group 时也可在「应用包 › 处理选项 › SINF 授权模型管理」导入离线授权模型或 16 字节凭据直接解密。"),
                                   details: details,
                                   errno: errno)
 
@@ -98,8 +104,8 @@ enum DecryptFailureMapper {
                 return DecryptFailure(
                     kind: .fairplayDenied,
                     title: AppText.text("系统拒绝了解密请求"),
-                    reason: AppText.text("fairplayd 对这次请求返回了 \(codeLabel)。常见原因有三种：当前设备没有下载该应用所用 Apple 账号的解密授权；IPA 的下载账号与系统 App Store 当前授权账号不一致；这个应用来自家庭共享或其他账号的购买记录。"),
-                    advice: AppText.text("用下载该应用时所用的 Apple 账号在系统 App Store 登录一次（App Store → 头像 → 登录），回到这里重新解密。如果已登录仍被拒绝，请核对下载账号是否直接拥有该应用。"),
+                    reason: AppText.text("fairplayd 对这次请求返回了 \(codeLabel)。常见原因包括：当前设备缺少下载该应用所用 Apple 账号的本机 FairPlay 授权、系统 App Store 登录账号不一致、来自家庭共享，或 Apple Arcade 订阅游戏的本机离线租约未刷新。"),
+                    advice: AppText.text("请用下载该应用时所用的 Apple 账号在系统 App Store 登录一次（App Store → 头像 → 登录），然后重试解密；若是 Apple Arcade 游戏，请先确认订阅有效并在系统 App Store 或启动一次该游戏刷新本机授权后再试。"),
                     isCertain: false,
                     details: details,
                     errno: errno)
@@ -111,6 +117,26 @@ enum DecryptFailureMapper {
                                       advice: AppText.text("确认包内每个 Mach-O 都有同名的 SC_Info 授权文件；必要时反馈这个样本。"),
                                       details: details,
                                       errno: errno)
+            }
+            if isKernelOKHighEntropy(logLines) {
+                if hasUUIDUniversalSinf(logLines) {
+                    return DecryptFailure(
+                        kind: .unsupportedBinary,
+                        title: AppText.text("此应用使用 Apple 通用加密授权，暂不支持本机解密"),
+                        reason: AppText.text("检测到该 IPA 的授权文件（SC_Info/*.sinf）为 Apple 非个性化 UUID 通用格式，而非传统的账号绑定 sinf 格式。系统内核在免越狱解密路径下虽返回成功，但输出内容仍为高熵密文，无法还原有效代码。"),
+                        advice: AppText.text("请删除此旧版或外部导入的 IPA，改用当前版本 iPadn（登录与系统 App Store 一致的 Apple 账号）重新下载以获取传统账号绑定授权后再解密；若暂不解密且已配置本机配对，也可直接通过「原生安装」使用。"),
+                        isCertain: true,
+                        details: details,
+                        errno: nil)
+                }
+                return DecryptFailure(
+                    kind: .unsupportedBinary,
+                    title: AppText.text("内核解密输出未通过校验"),
+                    reason: AppText.text("系统内核返回了成功并读回全部页面，但解密结果仍为高熵密文（未还原出有效 ARM64 指令），已中止导出以防产出损坏的 IPA。"),
+                    advice: AppText.text("该应用可能使用了本机免越狱静态解密暂不支持的 FairPlay 授权或加密模式；展开技术详情可查看内核返回与熵值记录。"),
+                    isCertain: false,
+                    details: details,
+                    errno: nil)
             }
             return DecryptFailure(kind: .unknown,
                                   title: AppText.text("解密没有完成"),
@@ -166,25 +192,46 @@ enum DecryptFailureMapper {
 
     // MARK: - log helpers
 
+    private static func hasUUIDUniversalSinf(_ lines: [String]) -> Bool {
+        lines.contains { $0.contains("SINF format: UUID universal") }
+    }
+
+    private static func isKernelOKHighEntropy(_ lines: [String]) -> Bool {
+        lines.contains { line in
+            let lower = line.lowercased()
+            return lower.contains("heuristic rejected: kernel ok")
+                || (lower.contains("mremap=0(ok)")
+                    && lower.contains("changed=1")
+                    && lower.contains("verdict new=ent_high"))
+        }
+    }
+
     private static func technicalDetail(_ lines: [String]) -> String? {
+        let sinfLine = lines.first { $0.hasPrefix("SINF format:") }
         let failures = lines.filter { $0.lowercased().contains("mremap=") }
-        guard !failures.isEmpty else { return lines.last }
-        return failures.suffix(6).joined(separator: "\n")
+        var picked: [String] = []
+        if let sinfLine { picked.append(sinfLine) }
+        picked.append(contentsOf: failures.suffix(6))
+        guard !picked.isEmpty else { return lines.last }
+        return picked.joined(separator: "\n")
     }
 
     /// Reads the errno only out of the `mremap=-1(...)` parenthesis.
     ///
     /// The same log line also reports the `mmap=` errno, and the fallback modes
-    /// (`READ|EXEC/cryptid1`) fail for their own reasons: taking either as the
-    /// verdict is how ENOMEM used to be shown as "no decryption key for this
-    /// Apple ID". Main path (`…cid2…`) wins; the exec fallback is only used when
-    /// the main path never reported an errno.
+    /// (`READ|EXEC/cryptid1`) fail for their own reasons (typically `EINVAL` or
+    /// `mmap=EPERM` on an unentitled process). Main path (`READ/cryptid2`) wins;
+    /// the exec fallback is only used when the main path never reported an errno.
     private static func lastErrno(_ lines: [String]) -> Int32? {
         var main: Int32?
         var fallback: Int32?
-        for line in lines where line.contains("mremap=-1(") {
-            guard let code = errnoInsideMremap(line) else { continue }
-            if line.contains("cid2") && !line.contains("EXEC") {
+        for line in lines where line.contains("mremap=-1(") || line.contains("mremap=skipped") {
+            let code = line.contains("mremap=skipped")
+                ? errnoInsideMmap(line)
+                : errnoInsideMremap(line)
+            guard let code else { continue }
+            let lowered = line.lowercased()
+            if (lowered.contains("cryptid2") || lowered.contains("cid2")) && !lowered.contains("exec") {
                 main = code
             } else {
                 fallback = code
@@ -193,15 +240,26 @@ enum DecryptFailureMapper {
         return main ?? fallback
     }
 
+    private static func mapErrnoText(_ text: Substring) -> Int32? {
+        let lowered = text.lowercased()
+        if lowered.contains("not permitted") { return EPERM }
+        if lowered.contains("permission denied") { return EACCES }
+        if lowered.contains("invalid argument") { return EINVAL }
+        if lowered.contains("cannot allocate memory") { return ENOMEM }
+        if lowered.contains("no space") { return ENOSPC }
+        return nil
+    }
+
     private static func errnoInsideMremap(_ line: String) -> Int32? {
         guard let open = line.range(of: "mremap=-1(")?.upperBound,
               let close = line[open...].firstIndex(of: ")") else { return nil }
-        let text = line[open..<close].lowercased()
-        if text.contains("not permitted") { return EPERM }
-        if text.contains("permission denied") { return EACCES }
-        if text.contains("invalid argument") { return EINVAL }
-        if text.contains("cannot allocate memory") { return ENOMEM }
-        if text.contains("no space") { return ENOSPC }
-        return nil
+        return mapErrnoText(line[open..<close])
+    }
+
+    private static func errnoInsideMmap(_ line: String) -> Int32? {
+        guard let start = line.range(of: "mmap=")?.upperBound else { return nil }
+        let rest = line[start...]
+        let end = rest.range(of: " pages=")?.lowerBound ?? rest.endIndex
+        return mapErrnoText(rest[..<end])
     }
 }

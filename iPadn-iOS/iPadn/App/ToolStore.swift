@@ -34,6 +34,8 @@ struct AppBackup: Codable {
     var preferredActiveAccountID: String? = nil
     var deviceGUID: String? = nil
     var storeProofRecords: [String: StoreProofRecord]? = nil
+    /// Optional custom account avatars (normalized account ID -> base64 PNG/JPEG).
+    var accountAvatars: [String: String]? = nil
 
     var effectiveAccountEntries: [AccountSessionEntry] {
         if let sessions = accountSessions, !sessions.isEmpty {
@@ -51,28 +53,104 @@ struct AppBackup: Codable {
             || !(storeProofRecords?.isEmpty ?? true)
     }
 
-    static func decode(_ data: Data) throws -> AppBackup {
+    private enum CodingKeys: String, CodingKey {
+        case format, app, created, settings, favorites, watch, keptVersions, searchHistory
+        case accountProfiles, accountSessions, preferredActiveAccountID, deviceGUID, storeProofRecords, accountAvatars
+    }
+
+    init(
+        format: Int = AppBackup.currentFormat,
+        app: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+        created: Date = Date(),
+        settings: ToolSettings,
+        favorites: [StoreApp],
+        watch: [String: WatchRecord],
+        keptVersions: [String: String],
+        searchHistory: [SearchHistoryItem],
+        accountProfiles: [AccountProfileEntry]? = nil,
+        accountSessions: [AccountSessionEntry]? = nil,
+        preferredActiveAccountID: String? = nil,
+        deviceGUID: String? = nil,
+        storeProofRecords: [String: StoreProofRecord]? = nil,
+        accountAvatars: [String: String]? = nil
+    ) {
+        self.format = format
+        self.app = app
+        self.created = created
+        self.settings = settings
+        self.favorites = favorites
+        self.watch = watch
+        self.keptVersions = keptVersions
+        self.searchHistory = searchHistory
+        self.accountProfiles = accountProfiles
+        self.accountSessions = accountSessions
+        self.preferredActiveAccountID = preferredActiveAccountID
+        self.deviceGUID = deviceGUID
+        self.storeProofRecords = storeProofRecords
+        self.accountAvatars = accountAvatars
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.format = try container.decode(Int.self, forKey: .format)
+        self.app = try container.decodeIfPresent(String.self, forKey: .app) ?? ""
+        self.created = try container.decodeIfPresent(Date.self, forKey: .created) ?? Date.distantPast
+        self.settings = try container.decode(ToolSettings.self, forKey: .settings)
+        self.favorites = try container.decodeIfPresent([StoreApp].self, forKey: .favorites) ?? []
+        self.watch = try container.decodeIfPresent([String: WatchRecord].self, forKey: .watch) ?? [:]
+        self.keptVersions = try container.decodeIfPresent([String: String].self, forKey: .keptVersions) ?? [:]
+        self.searchHistory = try container.decodeIfPresent([SearchHistoryItem].self, forKey: .searchHistory) ?? []
+        self.accountProfiles = try container.decodeIfPresent([AccountProfileEntry].self, forKey: .accountProfiles)
+        self.accountSessions = try container.decodeIfPresent([AccountSessionEntry].self, forKey: .accountSessions)
+        self.preferredActiveAccountID = try container.decodeIfPresent(String.self, forKey: .preferredActiveAccountID)
+        self.deviceGUID = try container.decodeIfPresent(String.self, forKey: .deviceGUID)
+        self.storeProofRecords = try container.decodeIfPresent([String: StoreProofRecord].self, forKey: .storeProofRecords)
+        self.accountAvatars = try container.decodeIfPresent([String: String].self, forKey: .accountAvatars)
+    }
+
+    static func decode(_ rawData: Data) throws -> AppBackup {
+        let data = AccountProfileBackup.stripUTF8BOM(from: rawData)
         guard data.count <= AccountProfileBackup.maxImportBytes else {
             throw ToolError.message(AppText.text("备份文件过大，请确认它是有效的 iPadn 备份文件。"))
         }
-        if EncryptedBackupEnvelope.isEncryptedEnvelope(data) {
-            throw AccountBackupError.encryptedPasswordRequired
-        }
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if (object["schema"] as? String) == EncryptedBackupEnvelope.schemaIdentifier {
+                throw AccountBackupError.encryptedPasswordRequired
+            }
             if let kind = object["kind"] as? String, ["encrypted", "vault", "secrets"].contains(kind.lowercased()) {
                 throw AccountBackupError.encryptedUnsupported
             }
             if object["sealedBox"] != nil || object["cipher"] != nil {
                 throw AccountBackupError.encryptedUnsupported
             }
+            if let rawFormat = object["format"] as? Int, rawFormat > currentFormat {
+                throw ToolError.message(AppText.text("这个备份来自更新版本的 iPadn，请先更新 iPadn。"))
+            }
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard var backup = try? decoder.decode(AppBackup.self, from: data), backup.format >= 1 else {
+        let decoder = AccountProfileBackup.makeFlexibleJSONDecoder()
+        var backup: AppBackup
+        do {
+            backup = try decoder.decode(AppBackup.self, from: data)
+        } catch let backupError as AccountBackupError {
+            throw backupError
+        } catch {
+            RequestFailureLog.record(nil, status: nil, error: error, stage: "backup-decode")
+            throw ToolError.message(AppText.text("这不是有效的 iPadn 备份文件。"))
+        }
+        guard backup.format >= 1 else {
             throw ToolError.message(AppText.text("这不是有效的 iPadn 备份文件。"))
         }
         guard backup.format <= currentFormat else {
             throw ToolError.message(AppText.text("这个备份来自更新版本的 iPadn，请先更新 iPadn。"))
+        }
+        guard backup.favorites.count <= 10_000,
+              backup.searchHistory.count <= 500,
+              backup.watch.count <= 20_000,
+              backup.keptVersions.count <= 10_000,
+              (backup.accountSessions?.count ?? 0) <= 200,
+              (backup.accountProfiles?.count ?? 0) <= 200,
+              (backup.accountAvatars?.count ?? 0) <= 200 else {
+            throw AccountBackupError.fileTooLarge
         }
         if let rawSessions = backup.accountSessions {
             let cleanSessions = try AccountBackupService.deduplicatedSessions(from: rawSessions)
@@ -155,6 +233,9 @@ enum AccountRoute: Hashable, Codable {
     case installedApps
     case wifiTransfer
     case testFlight
+    case testFlightAccount
+    case testFlightDiagnostics
+    case testFlightInvites
     case settings(SettingsView.Page)
     case searchRegions
     case installation
@@ -163,6 +244,7 @@ enum AccountRoute: Hashable, Codable {
     case versionSource(UUID)
     case appUpdate
     case support
+    case feedback
 }
 
 struct ExternalDownloadPrompt: Identifiable, Equatable {
@@ -220,17 +302,23 @@ final class AccountNavigation: ObservableObject {
 
 @MainActor
 final class TabState: ObservableObject {
-    @Published private(set) var selection = 0
-    @Published private(set) var id: TabID = .search
+    struct State: Equatable {
+        var selection: Int = 0
+        var id: TabID = .search
+    }
+
+    @Published private(set) var current = State()
+    var selection: Int { current.selection }
+    var id: TabID { current.id }
 
     /// User or code selected a tab: resolve against the live tab order so `id`
-    /// and `selection` update atomically without index-shift races.
+    /// and `selection` update atomically in a single `objectWillChange` broadcast.
     func select(_ target: TabID, in order: [TabID]) {
         let fallback: TabID = order.contains(.downloads) ? .downloads : (order.first ?? .search)
         let resolved = order.contains(target) ? target : fallback
-        if id != resolved { id = resolved }
         let nextIndex = order.firstIndex(of: resolved) ?? 0
-        if selection != nextIndex { selection = nextIndex }
+        let next = State(selection: nextIndex, id: resolved)
+        if current != next { current = next }
     }
 
     /// Legacy integer setter: maps a valid index in `order` to its `TabID`.
@@ -251,21 +339,159 @@ final class NoticeCenter: ObservableObject {
     @Published var undoNotice: UndoNotice?
 }
 
+/// Isolated search state so keystrokes and search results only re-render `SearchView`
+/// instead of broadcasting `ToolStore.objectWillChange` to all 57 observing views.
+@MainActor
+final class SearchState: ObservableObject {
+    @Published var searchText = ""
+    @Published var searchError: String?
+    @Published var lastSearchTerm = ""
+    @Published var results: [StoreApp] = []
+    @Published var localResults: [StoreApp] = []
+    @Published var searching = false
+    @Published var hasSearched = false
+    @Published var searchHistory: [SearchHistoryItem] = []
+}
+
+/// Isolated purchased-library state with an O(1) `ownedIDSet` lookup table so
+/// `owned` artwork batches and history sync ticks only invalidate `PurchasedView`
+/// and `AppDetailView`.
+@MainActor
+final class OwnedState: ObservableObject {
+    var applyingArtworkOnly = false
+    @Published var owned: [OwnedApp] = [] {
+        didSet {
+            ownedIDSet = Set(owned.map(\.id))
+            if applyingArtworkOnly {
+                ownedArtworkVersion &+= 1
+            } else {
+                ownedStructureVersion &+= 1
+            }
+        }
+    }
+    private(set) var ownedIDSet = Set<String>()
+    private(set) var ownedStructureVersion = 0
+    private(set) var ownedArtworkVersion = 0
+    private(set) var ownedListedVersion = 0
+    @Published var ownedRevision = UUID()
+    @Published var ownedError: String?
+    @Published var ownedLoading = false
+    @Published var ownedHistoryProgress: (done: Int, total: Int)?
+    @Published var ownedListed: [String: Bool] = [:] {
+        didSet { ownedListedVersion &+= 1 }
+    }
+    @Published var ownedOtherRegionCountries: [String: String] = [:]
+    @Published var checkingListings = false
+}
+
+/// Isolated download-preparation state so tapping Download only invalidates
+/// `StoreDownloadActionButton` instances instead of the entire app tree.
+@MainActor
+final class DownloadPrepState: ObservableObject {
+    @Published var preparingDownloads: Set<ToolStore.DownloadTargetKey> = []
+    @Published var resolvedLatestVersionIDs: [String: String] = [:]
+}
+
+/// Minimal chrome & root-presentation state observed by `iPadnApp` and `RootView`,
+/// decoupling the root `TabView` hierarchy from high-frequency store/download/search state.
+@MainActor
+final class AppChromeState: ObservableObject {
+    @Published var appearance: String = "system"
+    @Published var proMode: Bool = false
+    @Published var iPadNavigationStyle: IPadNavigationStyle = .topAndSidebar
+    @Published var appLock: Bool = false
+    @Published var appLockDelay: Int = 0
+    @Published var appUpdate: AppRelease?
+    @Published var appUpdateChecking: Bool = false
+    @Published var externalDownloadPrompt: ExternalDownloadPrompt?
+    @Published var externalPairingPrompt: ToolStore.ExternalPairingPrompt?
+    @Published var verificationRequest: ToolStore.VerificationRequest?
+    @Published var installingJob: DownloadJob?
+    @Published var loginPrompt: ToolStore.LoginPrompt?
+    @Published var showingWelcome: Bool = false
+    @Published var welcomeIsReplay: Bool = false
+    @Published var errorMessage: String? {
+        didSet {
+            if errorMessage == nil {
+                errorAction = nil
+            } else if errorMessage != oldValue {
+                UX.error()
+            }
+        }
+    }
+    @Published var errorAction: ToolStore.ErrorAction?
+
+    func sync(from settings: ToolSettings) {
+        if appearance != settings.appearance { appearance = settings.appearance }
+        if proMode != settings.proMode { proMode = settings.proMode }
+        if iPadNavigationStyle != settings.iPadNavigationStyle { iPadNavigationStyle = settings.iPadNavigationStyle }
+        if appLock != settings.appLock { appLock = settings.appLock }
+        if appLockDelay != settings.appLockDelay { appLockDelay = settings.appLockDelay }
+    }
+}
+
+/// Deduplicated active-downloads badge counter so `RootView` only invalidates when
+/// the integer badge count actually changes (not on every job mutation).
+@MainActor
+final class DownloadsBadgeState: ObservableObject {
+    @Published private(set) var count: Int = 0
+    private var cancellables = Set<AnyCancellable>()
+
+    init(downloads: DownloadManager) {
+        let regularCount = downloads.$jobs
+            .map { jobs in jobs.filter { DownloadFilter.active.includes($0.status) }.count }
+            .removeDuplicates()
+        #if canImport(TestFlightKit)
+        regularCount
+            .combineLatest(TFTransferBadge.shared.$activeCount.removeDuplicates())
+            .map { $0 + $1 }
+            .removeDuplicates()
+            .sink { [weak self] next in
+                guard let self, self.count != next else { return }
+                self.count = next
+            }
+            .store(in: &cancellables)
+        #else
+        regularCount
+            .sink { [weak self] next in
+                guard let self, self.count != next else { return }
+                self.count = next
+            }
+            .store(in: &cancellables)
+        #endif
+    }
+}
+
 @MainActor
 final class ToolStore: ObservableObject {
     let signer = SAPSigner()
     let versions = VersionService()
     let metadataStore = VersionMetadataStore()
     let downloads: DownloadManager
+    let downloadsBadge: DownloadsBadgeState
+    let searchState = SearchState()
+    let ownedState = OwnedState()
+    let downloadPrep = DownloadPrepState()
+    let chrome = AppChromeState()
     let installation = InstallationService()
     let packageFileRemovals = PackageFileRemovalStore.shared
     lazy var apple = AppleService(signer: signer)
     @Published var settings: ToolSettings {
         didSet {
-            do {
-                let encoded = try JSONEncoder().encode(settings)
-                cacheWrites.async { LocalResources.defaults.set(encoded, forKey: LocalResources.settings) }
-            } catch { errorMessage = AppText.text("设置保存失败：\(error.localizedDescription)") }
+            chrome.sync(from: settings)
+            if AccountAvatarStore.shared.defaultStyle != settings.accountAvatarStyle {
+                AccountAvatarStore.shared.defaultStyle = settings.accountAvatarStyle
+            }
+            let snapshot = settings
+            cacheWrites.async { [weak self] in
+                do {
+                    let encoded = try JSONEncoder().encode(snapshot)
+                    LocalResources.defaults.set(encoded, forKey: LocalResources.settings)
+                } catch {
+                    let message = AppText.text("设置保存失败：\(error.localizedDescription)")
+                    Task { @MainActor [weak self] in self?.errorMessage = message }
+                }
+            }
             downloads.configure(settings)
             if oldValue.proMode != settings.proMode {
                 tabs.reconcile(with: tabOrder)
@@ -307,16 +533,39 @@ final class ToolStore: ObservableObject {
             tabs.selectIndex(newValue, in: tabOrder)
         }
     }
-    @Published var searchText = ""
-    @Published private(set) var searchError: String?
-    @Published private(set) var lastSearchTerm = ""
+    var searchText: String {
+        get { searchState.searchText }
+        set { searchState.searchText = newValue }
+    }
+    private(set) var searchError: String? {
+        get { searchState.searchError }
+        set { searchState.searchError = newValue }
+    }
+    private(set) var lastSearchTerm: String {
+        get { searchState.lastSearchTerm }
+        set { searchState.lastSearchTerm = newValue }
+    }
     @Published private(set) var favorites: [StoreApp] = []
+    private static let favoritesFilename = "favorites.json"
     private var favoritesStorageError: String?
     private var ownedStorageError: String?
-    @Published private(set) var ownedRevision = UUID()
-    @Published private(set) var ownedError: String?
-    @Published private(set) var results: [StoreApp] = []
-    @Published private(set) var localResults: [StoreApp] = []
+    private var watchStorageError: String?
+    private(set) var ownedRevision: UUID {
+        get { ownedState.ownedRevision }
+        set { ownedState.ownedRevision = newValue }
+    }
+    private(set) var ownedError: String? {
+        get { ownedState.ownedError }
+        set { ownedState.ownedError = newValue }
+    }
+    private(set) var results: [StoreApp] {
+        get { searchState.results }
+        set { searchState.results = newValue }
+    }
+    private(set) var localResults: [StoreApp] {
+        get { searchState.localResults }
+        set { searchState.localResults = newValue }
+    }
     private var appCatalog: [String: [StoreApp]] = [:]
     private var nameCatalog: [AppNameEntry] = []
     @Published private(set) var cacheLoading = true
@@ -330,8 +579,23 @@ final class ToolStore: ObservableObject {
     private var resultsContext: StoreContext?
     private var favoriteTask: Task<Void, Never>?
     @Published private(set) var accountRemoving: String?
-    @Published var externalDownloadPrompt: ExternalDownloadPrompt?
-    private var pendingExternalURL: URL?
+    struct ExternalPairingPrompt: Identifiable {
+        let id = UUID()
+        let filename: String
+        let data: Data
+    }
+    var externalDownloadPrompt: ExternalDownloadPrompt? {
+        get { chrome.externalDownloadPrompt }
+        set { chrome.externalDownloadPrompt = newValue }
+    }
+    var externalPairingPrompt: ExternalPairingPrompt? {
+        get { chrome.externalPairingPrompt }
+        set { chrome.externalPairingPrompt = newValue }
+    }
+    @Published var pairingFileRevision = 0
+    private var pendingExternalURLs: [(url: URL, scoped: Bool)] = []
+    private var inFlightInboxPaths = Set<String>()
+    private var lastExternalURL: (path: String, time: TimeInterval)?
     private var isImportingBackup = false
 
     private func saveCache<T: Encodable>(_ value: T, filename: String) async throws {
@@ -344,31 +608,98 @@ final class ToolStore: ObservableObject {
     }
     private var catalogRequested = false
     private var ownedAutoAttempted = Set<String>()
-    @Published private(set) var searching = false
-    @Published private(set) var hasSearched = false
-    @Published private(set) var searchHistory: [SearchHistoryItem] = []
-    @Published private(set) var owned: [OwnedApp] = []
-    @Published private(set) var ownedLoading = false
-    @Published private(set) var ownedHistoryProgress: (done: Int, total: Int)?
+    private(set) var searching: Bool {
+        get { searchState.searching }
+        set { searchState.searching = newValue }
+    }
+    private(set) var hasSearched: Bool {
+        get { searchState.hasSearched }
+        set { searchState.hasSearched = newValue }
+    }
+    private(set) var searchHistory: [SearchHistoryItem] {
+        get { searchState.searchHistory }
+        set { searchState.searchHistory = newValue }
+    }
+    private(set) var owned: [OwnedApp] {
+        get { ownedState.owned }
+        set { ownedState.owned = newValue }
+    }
+    var ownedStructureVersion: Int { ownedState.ownedStructureVersion }
+    var ownedArtworkVersion: Int { ownedState.ownedArtworkVersion }
+    var ownedListedVersion: Int { ownedState.ownedListedVersion }
+    private var fallbackArtworkEpoch = 0
+    private var promotingArtworkIDs = Set<String>()
+    private var failedArtworkVersionKeys = Set<String>()
+    private var ownedArtworkToken = UUID()
+    /// Shared cross-screen remote `https://` artwork index persisted to `Caches/app-artwork-index.json`.
+    /// Kept non-`@Published` so background index fills never trigger whole-tree SwiftUI redraws.
+    private var sharedRemoteArtwork: [String: URL] = [:]
+    /// On-device SpringBoard & bundle-ID artwork (`lowercased bundleID -> URL`), bridged from InstalledAppsCache.
+    private var bundleDeviceArtwork: [String: URL] = [:]
+    private var sharedArtworkPersistTask: Task<Void, Never>?
+    private var detailDelistedArtworkInFlight = Set<String>()
+    private func setOwnedArtworkOnly(_ updated: [OwnedApp]) {
+        ownedState.applyingArtworkOnly = true
+        defer { ownedState.applyingArtworkOnly = false }
+        ownedState.owned = updated
+    }
+    @Published private(set) var fallbackArtwork: [String: URL] = [:]
+    private(set) var ownedLoading: Bool {
+        get { ownedState.ownedLoading }
+        set { ownedState.ownedLoading = newValue }
+    }
+    private(set) var ownedHistoryProgress: (done: Int, total: Int)? {
+        get { ownedState.ownedHistoryProgress }
+        set { ownedState.ownedHistoryProgress = newValue }
+    }
     private var ownedHistoryState: [String: OwnedHistorySyncState] = [:]
     struct ErrorAction {
         let title: String
         let perform: @MainActor () -> Void
     }
 
-    @Published var errorMessage: String? {
-        didSet {
-            if errorMessage == nil { errorAction = nil }
-        }
+    var errorMessage: String? {
+        get { chrome.errorMessage }
+        set { chrome.errorMessage = newValue }
     }
-    @Published var errorAction: ErrorAction?
+    var errorAction: ErrorAction? {
+        get { chrome.errorAction }
+        set { chrome.errorAction = newValue }
+    }
 
     func clearError() {
         errorAction = nil
         errorMessage = nil
     }
+
+    private var evaluatedOnboarding = false
+
+    func evaluateFirstLaunchOnboardingIfNeeded() async {
+        guard !evaluatedOnboarding, !LocalResources.isPreview, !AppLock.shared.locked else { return }
+        evaluatedOnboarding = true
+        await downloads.loaded()
+        await cacheLoadTask?.value
+        guard !AppLock.shared.locked,
+              pendingExternalURLs.isEmpty,
+              chrome.externalDownloadPrompt == nil,
+              chrome.externalPairingPrompt == nil,
+              chrome.loginPrompt == nil,
+              chrome.verificationRequest == nil,
+              chrome.installingJob == nil else { return }
+        if OnboardingGate.shouldPresentOnLaunch(store: self) {
+            chrome.welcomeIsReplay = false
+            chrome.showingWelcome = true
+        }
+    }
+
+    func presentWelcomeReplay() {
+        chrome.welcomeIsReplay = true
+        chrome.showingWelcome = true
+    }
     /// Newer store versions of downloaded apps, by `DownloadJob.updateKey`.
     @Published private(set) var availableUpdates: [String: StoreApp] = [:]
+    /// Invite code passed in from a widget or deep link (`ipadn://tf-join?code=...`).
+    @Published var pendingTFInviteCode: String?
     private var updatesChecked: (date: Date, keys: Set<String>)?
     /// Apps kept at a downloaded version: no update reminders. Keyed by
     /// `DownloadJob.updateKey`, valued by the kept version.
@@ -389,13 +720,170 @@ final class ToolStore: ObservableObject {
     struct VerificationRequest: Identifiable {
         let id = UUID()
         let accountID: String
+        var codeAlreadySent: Bool = false
+        var initialIssue: String? = nil
         let retry: (@MainActor () -> Void)?
     }
-    @Published var verificationRequest: VerificationRequest?
-    /// Opens the code page for the active account, then runs `retry`.
+    var verificationRequest: VerificationRequest? {
+        get { chrome.verificationRequest }
+        set { chrome.verificationRequest = newValue }
+    }
+    private var lastSilentVerificationByAccount: [String: Date] = [:]
+    private var silentVerificationTask: Task<Bool, Never>?
+    private var silentVerificationAccountID: String?
+    private var pendingVerificationRetries: [@MainActor () -> Void] = []
+    private var pendingVerificationSheetRetries: [@MainActor () -> Void] = []
+
+    func hasRecentSilentVerification(for accountID: String) -> Bool {
+        guard let last = lastSilentVerificationByAccount[accountID] else { return false }
+        return Date().timeIntervalSince(last) < 60
+    }
+
+    func recordSilentVerification(for accountID: String) {
+        lastSilentVerificationByAccount[accountID] = Date()
+    }
+
+    func clearRecentSilentVerification(for accountID: String) {
+        lastSilentVerificationByAccount.removeValue(forKey: accountID)
+    }
+
+    /// Silently attempts background verification first; only presents the
+    /// two-factor sheet when Apple actually requires a 6-digit code.
     func requestVerification(retry: (@MainActor () -> Void)? = nil) {
-        guard let id = apple.activeID else { errorMessage = AppText.text("请先在「账号」中登录 Apple 账号"); return }
-        verificationRequest = VerificationRequest(accountID: id, retry: retry)
+        Task { @MainActor in
+            _ = await performVerification(retry: retry, invokeRetryInline: true)
+        }
+    }
+
+    /// Runs a silent password sign-in in the background before showing any UI.
+    /// Returns `true` when Apple verified the session silently without a code.
+    /// When `invokeRetryInline` is `true`, calls `retry` immediately on silent success.
+    @discardableResult
+    func performVerification(
+        retry: (@MainActor () -> Void)? = nil,
+        invokeRetryInline: Bool = true
+    ) async -> Bool {
+        guard let id = apple.activeID else {
+            errorMessage = AppText.text("请先在「账号」中登录 Apple 账号")
+            return false
+        }
+        guard verificationRequest == nil else { return false }
+        if let existing = silentVerificationTask {
+            if silentVerificationAccountID == id {
+                if let retry {
+                    if invokeRetryInline {
+                        pendingVerificationRetries.append(retry)
+                    } else {
+                        pendingVerificationSheetRetries.append(retry)
+                    }
+                }
+                return await existing.value
+            }
+            existing.cancel()
+            silentVerificationTask = nil
+            silentVerificationAccountID = nil
+            pendingVerificationRetries.removeAll()
+            pendingVerificationSheetRetries.removeAll()
+        }
+        // If a silent sign-in succeeded < 60s ago and Apple still requires
+        // verification, stop looping silently and ask for a 6-digit code directly.
+        if hasRecentSilentVerification(for: id) {
+            clearRecentSilentVerification(for: id)
+            let guardedRetry: (@MainActor () -> Void)? = retry.map { action in
+                { [weak self] in
+                    guard let self, self.apple.activeID == id else { return }
+                    action()
+                }
+            }
+            verificationRequest = VerificationRequest(
+                accountID: id,
+                codeAlreadySent: true,
+                initialIssue: AppText.text("Apple 仍要求验证此账号。请在登录了该账户的设备上打开「设置 › [你的姓名] › 登录与安全 › 获取验证码」，输入显示的验证码。"),
+                retry: guardedRetry
+            )
+            return false
+        }
+        func makeCombinedRetry() -> (@MainActor () -> Void)? {
+            let allRetries = ([retry].compactMap { $0 }) + pendingVerificationRetries + pendingVerificationSheetRetries
+            pendingVerificationRetries.removeAll()
+            pendingVerificationSheetRetries.removeAll()
+            guard !allRetries.isEmpty else { return nil }
+            return { [weak self] in
+                guard let self, self.apple.activeID == id else { return }
+                for action in allRetries {
+                    guard self.apple.activeID == id else { break }
+                    action()
+                }
+            }
+        }
+        silentVerificationAccountID = id
+        let task = Task<Bool, Never> { @MainActor in
+            do {
+                let needsCode = try await apple.requestVerificationCode(expectedID: id, useCache: settings.useSignerCache)
+                guard !Task.isCancelled, apple.activeID == id else {
+                    pendingVerificationRetries.removeAll()
+                    pendingVerificationSheetRetries.removeAll()
+                    return false
+                }
+                if needsCode {
+                    // Apple already pushed a 6-digit code to trusted devices; open
+                    // the sheet in ready-to-type mode without sending a second code.
+                    verificationRequest = VerificationRequest(
+                        accountID: id,
+                        codeAlreadySent: true,
+                        initialIssue: nil,
+                        retry: makeCombinedRetry()
+                    )
+                    return false
+                }
+                recordSilentVerification(for: id)
+                UX.success()
+                return true
+            } catch AppleAuthError.reauthenticationRequired {
+                guard !Task.isCancelled, apple.activeID == id else {
+                    pendingVerificationRetries.removeAll()
+                    pendingVerificationSheetRetries.removeAll()
+                    return false
+                }
+                loginPrompt = LoginPrompt(accountID: id, retry: makeCombinedRetry())
+                return false
+            } catch {
+                if Task.isCancelled || isCancellation(error) {
+                    pendingVerificationRetries.removeAll()
+                    pendingVerificationSheetRetries.removeAll()
+                    return false
+                }
+                guard apple.activeID == id else {
+                    pendingVerificationRetries.removeAll()
+                    pendingVerificationSheetRetries.removeAll()
+                    return false
+                }
+                verificationRequest = VerificationRequest(
+                    accountID: id,
+                    codeAlreadySent: true,
+                    initialIssue: error.localizedDescription,
+                    retry: makeCombinedRetry()
+                )
+                return false
+            }
+        }
+        silentVerificationTask = task
+        let verifiedSilently = await task.value
+        if silentVerificationAccountID == id {
+            silentVerificationTask = nil
+            silentVerificationAccountID = nil
+        }
+        let queuedInlineRetries = pendingVerificationRetries
+        pendingVerificationRetries.removeAll()
+        pendingVerificationSheetRetries.removeAll()
+        if verifiedSilently, apple.activeID == id {
+            if invokeRetryInline { retry?() }
+            for action in queuedInlineRetries {
+                guard apple.activeID == id else { break }
+                action()
+            }
+        }
+        return verifiedSilently && apple.activeID == id
     }
     struct DownloadTargetKey: Hashable {
         let appID: String
@@ -414,10 +902,22 @@ final class ToolStore: ObservableObject {
         let accountID: String?
         let retry: (@MainActor () -> Void)?
     }
-    @Published private(set) var preparingDownloads: Set<DownloadTargetKey> = []
-    @Published private(set) var resolvedLatestVersionIDs: [String: String] = [:]
-    @Published var installingJob: DownloadJob?
-    @Published var loginPrompt: LoginPrompt?
+    private(set) var preparingDownloads: Set<DownloadTargetKey> {
+        get { downloadPrep.preparingDownloads }
+        set { downloadPrep.preparingDownloads = newValue }
+    }
+    private(set) var resolvedLatestVersionIDs: [String: String] {
+        get { downloadPrep.resolvedLatestVersionIDs }
+        set { downloadPrep.resolvedLatestVersionIDs = newValue }
+    }
+    var installingJob: DownloadJob? {
+        get { chrome.installingJob }
+        set { chrome.installingJob = newValue }
+    }
+    var loginPrompt: LoginPrompt? {
+        get { chrome.loginPrompt }
+        set { chrome.loginPrompt = newValue }
+    }
     private var prepareTasks: [DownloadTargetKey: Task<Void, Never>] = [:]
     private var prepareTokens: [DownloadTargetKey: UUID] = [:]
     private var ownedRefreshTask: Task<Void, Never>?
@@ -434,14 +934,36 @@ final class ToolStore: ObservableObject {
     private var lastLocalCandidates: [StoreApp] = []
     private var lastLocalAliases: [String: [String]] = [:]
     private var delistedStatusCache: [String: (date: Date, delisted: Bool)] = [:]
-    private var ownedByAccount: [String: [OwnedApp]] = [:]
+    private var ownedByAccount: [String: [OwnedApp]] = [:] {
+        didSet {
+            var nextIndex: [String: Set<String>] = [:]
+            nextIndex.reserveCapacity(ownedByAccount.count)
+            for (acctID, items) in ownedByAccount {
+                nextIndex[acctID] = Set(items.map(\.id))
+            }
+            ownedIDSetByAccount = nextIndex
+        }
+    }
+    private var ownedIDSetByAccount: [String: Set<String>] = [:]
     private var subscriptions = Set<AnyCancellable>()
     private var lastAccountID: String?
     private var accountSyncTask: Task<Void, Never>?
     private var ownedArtworkAttempted = Set<String>()
+    private var ownedFastTierExhausted = Set<String>()
+    private var visiblePublicLookupBuffer = Set<String>()
+    private var visiblePublicLookupTask: Task<Void, Never>?
+    private var delistedArtworkAttempted = Set<String>()
+    private var visibleMissingOwnedArtwork = Set<String>()
+    private var delistedArtworkQueue: [String] = []
+    private var delistedArtworkQueued = Set<String>()
+    private var delistedArtworkTask: Task<Void, Never>?
+    private var delistedArtworkBudgetUsed = 0
+    private static let delistedArtworkSessionBudget = 40
 
     init(downloadManager: DownloadManager? = nil) {
-        downloads = downloadManager ?? DownloadManager()
+        let resolvedDownloads = downloadManager ?? DownloadManager()
+        downloads = resolvedDownloads
+        downloadsBadge = DownloadsBadgeState(downloads: resolvedDownloads)
         if let data = LocalResources.defaults.data(forKey: LocalResources.settings),
            let saved = try? JSONDecoder().decode(ToolSettings.self, from: data) { settings = saved }
         else { settings = ToolSettings() }
@@ -449,17 +971,25 @@ final class ToolStore: ObservableObject {
             searchHistory = (try? JSONDecoder().decode([SearchHistoryItem].self, from: data)) ?? []
         }
         if ["https://api.scripting.fun/ipa-plist", "https://xiaobai.app/install"].contains(settings.plistServer) { settings.plistServer = "" }
+        chrome.sync(from: settings)
+        AccountAvatarStore.shared.defaultStyle = settings.accountAvatarStyle
         downloads.configure(settings)
-        // Restore the decryption log once per process; runs that did not survive
-        // the last launch are re-labelled "interrupted" there.
-        DecryptRecordStore.shared.load()
-        FairPlayDecryptor.cleanupStaleStaging()
+        // Offload decryption-log restore and FairPlay staging cleanup (which probes
+        // Mach-O entitlements & App Group writability) off the cold-launch main thread.
+        Task(priority: .utility) {
+            await DecryptRecordStore.shared.loadAsync()
+            await Task.detached(priority: .utility) {
+                FairPlayDecryptor.cleanupStaleStaging()
+            }.value
+        }
         apple.$activeID.dropFirst().removeDuplicates().sink { [weak self] id in
             guard let self else { return }
             self.ownedRevision = UUID()
             self.ownedError = nil
             self.owned = id.flatMap { self.ownedByAccount[$0] } ?? []
+            self.ownedOtherRegionCountries = [:]
             self.ownedListed = [:]
+            self.resetDelistedArtworkQueue()
             self.updateLocalResults()
             Task { @MainActor in self.accountChanged(to: id) }
         }.store(in: &subscriptions)
@@ -474,20 +1004,55 @@ final class ToolStore: ObservableObject {
             var watch: [String: WatchRecord] = [:]
             var owned: [String: [OwnedApp]] = [:]
             var ownedHistoryState: [String: OwnedHistorySyncState] = [:]
+            var fallbackArtwork: [String: URL] = [:]
+            var sharedRemoteArtwork: [String: URL] = [:]
+            var bundleDeviceArtwork: [String: URL] = [:]
             var catalog: [String: [StoreApp]] = [:]
             var names: [AppNameEntry] = []
             var favoritesError: String?
             var ownedError: String?
+            var watchError: String?
         }
         let snapshot = await Task.detached(priority: .userInitiated) {
             var snapshot = Snapshot()
-            do { snapshot.favorites = try LocalResources.loadChecked([StoreApp].self, filename: "favorites.json") ?? [] }
+            do { snapshot.favorites = try LocalResources.loadChecked([StoreApp].self, filename: Self.favoritesFilename) ?? [] }
             catch { snapshot.favoritesError = AppText.text("关注列表读取失败；已保留原文件。") }
             do { snapshot.owned = try LocalResources.loadChecked([String: [OwnedApp]].self, filename: LocalResources.ownedFilename) ?? [:] }
             catch { snapshot.ownedError = AppText.text("已购缓存读取失败；已保留原文件，不能覆盖其他账号记录。") }
             snapshot.ownedHistoryState = LocalResources.load([String: OwnedHistorySyncState].self, filename: LocalResources.ownedHistoryStateFilename) ?? [:]
-            snapshot.watch = LocalResources.load([String: WatchRecord].self, filename: "watch.json") ?? [:]
+            snapshot.fallbackArtwork = Self.loadFallbackArtworkMap()
+            snapshot.sharedRemoteArtwork = Self.loadSharedRemoteArtworkIndex()
+            snapshot.bundleDeviceArtwork = Self.loadInstalledDeviceIconsMap()
+            do {
+                snapshot.watch = try LocalResources.loadChecked([String: WatchRecord].self, filename: "watch.json") ?? [:]
+            } catch {
+                let source = LocalResources.support.appendingPathComponent("watch.json")
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = LocalResources.support.appendingPathComponent("watch.corrupt-\(stamp).json")
+                try? FileManager.default.moveItem(at: source, to: backup)
+                snapshot.watchError = AppText.text("关注列表读取失败；已保留原文件。")
+            }
             snapshot.catalog = LocalResources.load([String: [StoreApp]].self, filename: "app-catalog.json") ?? [:]
+            // Seed shared artwork index from all cached catalogs, favorites, and cross-account purchases.
+            for apps in snapshot.catalog.values {
+                for app in apps where !app.id.isEmpty {
+                    if let url = app.iconURL, Self.isSafeRemoteArtworkURL(url), snapshot.sharedRemoteArtwork[app.id] == nil {
+                        snapshot.sharedRemoteArtwork[app.id] = url
+                    }
+                }
+            }
+            for fav in snapshot.favorites where !fav.id.isEmpty {
+                if let url = fav.iconURL, Self.isSafeRemoteArtworkURL(url), snapshot.sharedRemoteArtwork[fav.id] == nil {
+                    snapshot.sharedRemoteArtwork[fav.id] = url
+                }
+            }
+            for list in snapshot.owned.values {
+                for item in list where !item.id.isEmpty {
+                    if let url = item.iconURL, Self.isSafeRemoteArtworkURL(url), snapshot.sharedRemoteArtwork[item.id] == nil {
+                        snapshot.sharedRemoteArtwork[item.id] = url
+                    }
+                }
+            }
             snapshot.names = Self.mergeNameEntries((LocalResources.load([AppNameEntry].self, filename: AppNameCatalog.cacheFile) ?? []) + AppNameCatalog.bundled())
             return snapshot
         }.value
@@ -499,12 +1064,23 @@ final class ToolStore: ObservableObject {
         #endif
         favorites = snapshot.favorites; watch = snapshot.watch; ownedByAccount = snapshot.owned
         ownedHistoryState = snapshot.ownedHistoryState
+        fallbackArtwork = snapshot.fallbackArtwork.merging(fallbackArtwork) { _, live in live }
+        sharedRemoteArtwork = snapshot.sharedRemoteArtwork.merging(sharedRemoteArtwork) { _, live in live }
+        bundleDeviceArtwork = snapshot.bundleDeviceArtwork.merging(bundleDeviceArtwork) { _, live in live }
         appCatalog = snapshot.catalog; nameCatalog = snapshot.names
         favoritesStorageError = snapshot.favoritesError; ownedStorageError = snapshot.ownedError
+        watchStorageError = snapshot.watchError
         if let issue = snapshot.favoritesError ?? snapshot.ownedError { errorMessage = issue }
         owned = apple.activeID.flatMap { ownedByAccount[$0] } ?? []
         cacheLoading = false
         updateLocalResults()
+        // Pre-warm favorites + first-screen owned icons in the background so switching tabs is instant.
+        let warmURLs = favorites.compactMap(\.iconURL) + owned.prefix(14).compactMap {
+            $0.iconURL ?? localArtwork($0.id, bundleID: $0.bundleID)
+        }
+        if !warmURLs.isEmpty {
+            IconCache.prefetch(warmURLs, size: 64, scope: "launch-warm")
+        }
     }
 
     func search(_ text: String? = nil) {
@@ -601,8 +1177,17 @@ final class ToolStore: ObservableObject {
                     lastLocalAliases = [:]
                     publishSearchResults(primary: uniqueApps, secondary: localResults)
                 }
-                // The results are in: missing artwork fills in quietly.
+                // The results are in: register & prefetch visible icons right away, then stream missing artwork.
                 searching = false
+                let immediateMap = Dictionary(
+                    (results + localResults).compactMap { app in app.iconURL.map { (app.id, $0) } },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                registerSharedArtwork(immediateMap)
+                let immediatePrefetch = (results.prefix(14) + localResults.prefix(4)).compactMap(\.iconURL)
+                if !immediatePrefetch.isEmpty {
+                    IconCache.prefetch(immediatePrefetch, size: 64, scope: "search")
+                }
                 await fillMissingArtwork(searchID: id, store: context, accountCountry: accountCountry)
             } catch is CancellationError { }
             catch {
@@ -616,28 +1201,277 @@ final class ToolStore: ObservableObject {
         let known = owned.map(\.storeApp) + favorites + downloads.jobs.map(\.app)
             + appCatalog.values.flatMap { $0 } + nameCatalog.map(\.app)
         guard var app = known.first(where: { $0.id == id }) else { return nil }
-        if app.iconURL == nil { app.iconURL = localArtwork(id) ?? known.first { $0.id == id && $0.iconURL != nil }?.iconURL }
+        if app.iconURL == nil { app.iconURL = localArtwork(id, bundleID: app.bundleID) ?? known.first { $0.id == id && $0.iconURL != nil }?.iconURL }
         return app
     }
 
-    /// Artwork we already hold for an App ID from a download: the icon in
-    /// the package, or the artwork Apple sent with the download. Delisted
-    /// apps have no public listing, so this is often the only source.
-    func localArtwork(_ id: String) -> URL? {
+    /// Artwork we already hold for an App ID from a download, shared cross-screen index,
+    /// on-device SpringBoard icons, or promoted from version history / authenticated tickets.
+    func localArtwork(_ id: String, bundleID: String = "") -> URL? {
         for job in downloads.jobs where job.app.id == id {
             if let icon = job.displayApp(packageIcon: downloads.packageIconURL(job)).iconURL { return icon }
         }
+        if let local = fallbackArtwork[id] { return local }
+        if let shared = sharedRemoteArtwork[id] { return shared }
+        let trimmedBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !trimmedBundle.isEmpty, let device = bundleDeviceArtwork[trimmedBundle] { return device }
         return nil
     }
 
+    func bundleLocalArtwork(_ bundleID: String) -> URL? {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        return bundleDeviceArtwork[trimmed]
+    }
+
+    /// Single-pass lookup table for large lists so rendering does not scan
+    /// `downloads.jobs` per row.
+    func localArtworkMap() -> [String: URL] {
+        var map = sharedRemoteArtwork
+        for (id, url) in fallbackArtwork { map[id] = url }
+        var seenFromJobs = Set<String>()
+        for job in downloads.jobs where !seenFromJobs.contains(job.app.id) {
+            if let icon = job.displayApp(packageIcon: downloads.packageIconURL(job)).iconURL {
+                map[job.app.id] = icon
+                seenFromJobs.insert(job.app.id)
+            }
+        }
+        return map
+    }
+
+    private nonisolated static var sharedArtworkIndexFileURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("app-artwork-index.json")
+    }
+
+    private nonisolated static func isSafeRemoteArtworkURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              !DownloadManager.isLoopbackHost(host),
+              url.user == nil, url.password == nil else { return false }
+        return true
+    }
+
+    private nonisolated static func loadSharedRemoteArtworkIndex() -> [String: URL] {
+        guard let data = try? Data(contentsOf: sharedArtworkIndexFileURL),
+              let raw = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        var map: [String: URL] = [:]
+        map.reserveCapacity(raw.count)
+        for (id, value) in raw {
+            guard let safeID = sanitizedArtworkID(id),
+                  let url = URL(string: value),
+                  isSafeRemoteArtworkURL(url) else { continue }
+            map[safeID] = url
+        }
+        return map
+    }
+
+    private nonisolated static func loadInstalledDeviceIconsMap() -> [String: URL] {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("installed-device-icons", isDirectory: true)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [:] }
+        var map: [String: URL] = [:]
+        for name in names where name.hasSuffix(".png") {
+            let stem = String(name.dropLast(4)).lowercased()
+            if !stem.isEmpty { map[stem] = dir.appendingPathComponent(name) }
+        }
+        return map
+    }
+
+    func registerSharedArtwork(_ map: [String: URL]) {
+        guard !map.isEmpty else { return }
+        var changed = false
+        for (rawID, url) in map {
+            guard let safeID = Self.sanitizedArtworkID(rawID),
+                  Self.isSafeRemoteArtworkURL(url) else { continue }
+            let normalized = StoreService.sharpArtwork(url)
+            if sharedRemoteArtwork[safeID] != normalized {
+                sharedRemoteArtwork[safeID] = normalized
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if sharedRemoteArtwork.count > 5_000 {
+            let overflow = sharedRemoteArtwork.count - 4_500
+            for key in Array(sharedRemoteArtwork.keys.prefix(overflow)) {
+                sharedRemoteArtwork.removeValue(forKey: key)
+            }
+        }
+        scheduleSharedArtworkPersist()
+    }
+
+    func registerBundleArtwork(_ icons: [String: URL]) {
+        guard !icons.isEmpty else { return }
+        for (bid, url) in icons {
+            let key = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            bundleDeviceArtwork[key] = url
+        }
+    }
+
+    private func scheduleSharedArtworkPersist() {
+        sharedArtworkPersistTask?.cancel()
+        sharedArtworkPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let raw = self.sharedRemoteArtwork.mapValues(\.absoluteString)
+            let dest = Self.sharedArtworkIndexFileURL
+            self.cacheWrites.async {
+                if let data = try? JSONEncoder().encode(raw) {
+                    try? data.write(to: dest, options: .atomic)
+                }
+            }
+        }
+    }
+
+    private nonisolated static var fallbackArtworkDirectory: URL {
+        LocalResources.support.appendingPathComponent("AppArtwork", isDirectory: true)
+    }
+
+    private nonisolated static func sanitizedArtworkID(_ appID: String) -> String? {
+        let trimmed = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private nonisolated static func loadFallbackArtworkMap() -> [String: URL] {
+        let dir = fallbackArtworkDirectory
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var map: [String: URL] = [:]
+        for url in urls where url.pathExtension.lowercased() == "png" {
+            let id = url.deletingPathExtension().lastPathComponent
+            if !id.isEmpty { map[id] = url }
+        }
+        return map
+    }
+
+    /// Promotes the newest already-cached `VersionIcons` PNG for an app whose
+    /// listing lacks artwork (healing apps viewed before `AppArtwork` existed
+    /// and promoting newly fetched version-history icons).
+    func promoteCachedVersionIconIfNeeded(appID: String, platform: AppPlatform, versionIDs: [String]) {
+        guard !versionIDs.isEmpty, let safeID = Self.sanitizedArtworkID(appID) else { return }
+        // Do not overwrite an existing sharp remote `https://` ticket icon or local PNG.
+        guard fallbackArtwork[safeID] == nil, !promotingArtworkIDs.contains(safeID) else { return }
+        let storeKeys = versionIDs
+            .map { VersionMetadataStore.key(platform: platform, appID: safeID, versionID: $0) }
+            .filter { !failedArtworkVersionKeys.contains($0) }
+        guard !storeKeys.isEmpty else { return }
+        let candidateURLs = storeKeys.map(VersionMetadataStore.iconURL)
+        let dest = Self.fallbackArtworkDirectory.appendingPathComponent(safeID + ".png")
+        let queue = cacheWrites
+        let epoch = fallbackArtworkEpoch
+        promotingArtworkIDs.insert(safeID)
+        Task { @MainActor [weak self] in
+            let promoted = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                queue.async {
+                    let fm = FileManager()
+                    if fm.fileExists(atPath: dest.path) {
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    for source in candidateURLs {
+                        guard let data = try? Data(contentsOf: source), !data.isEmpty else { continue }
+                        do {
+                            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try data.write(to: dest, options: .atomic)
+                            continuation.resume(returning: true)
+                            return
+                        } catch {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                    }
+                    continuation.resume(returning: false)
+                }
+            }
+            guard let self else { return }
+            self.promotingArtworkIDs.remove(safeID)
+            guard self.fallbackArtworkEpoch == epoch else { return }
+            if promoted {
+                if self.fallbackArtwork[safeID] == nil, self.fallbackArtwork[safeID] != dest {
+                    self.fallbackArtwork[safeID] = dest
+                }
+            } else {
+                self.failedArtworkVersionKeys.formUnion(storeKeys)
+            }
+        }
+    }
+
+    /// Backfills a remote `https://` artwork URL returned by an authenticated
+    /// Apple download ticket for a delisted app (never persists `file://` paths).
+    func backfillRemoteArtwork(_ url: URL, for appID: String) {
+        guard Self.isSafeRemoteArtworkURL(url),
+              let safeID = Self.sanitizedArtworkID(appID) else { return }
+        let normalized = StoreService.sharpArtwork(url)
+        registerSharedArtwork([safeID: normalized])
+        if fallbackArtwork[safeID] == nil {
+            fallbackArtwork[safeID] = normalized
+        }
+        var changedActive = false
+        if owned.contains(where: { $0.id == safeID && $0.iconURL == nil }) {
+            var updated = owned
+            for index in updated.indices where updated[index].id == safeID && updated[index].iconURL == nil {
+                updated[index].iconURL = normalized
+                changedActive = true
+            }
+            if changedActive { setOwnedArtworkOnly(updated) }
+        }
+        var changedStore = false
+        for (acct, list) in ownedByAccount {
+            guard list.contains(where: { $0.id == safeID && $0.iconURL == nil }) else { continue }
+            var copy = list
+            for index in copy.indices where copy[index].id == safeID && copy[index].iconURL == nil {
+                copy[index].iconURL = normalized
+                changedStore = true
+            }
+            ownedByAccount[acct] = copy
+        }
+        if changedStore, ownedStorageError == nil, accountRemoving == nil {
+            let snapshot = ownedByAccount
+            Task { @MainActor [weak self] in
+                guard let self, self.accountRemoving == nil else { return }
+                try? await self.saveCache(snapshot, filename: LocalResources.ownedFilename)
+            }
+        }
+    }
+
+    /// High-priority direct ticket artwork lookup when the user opens a delisted,
+    /// owned app's detail page without waiting for the list queue or RemoteZip.
+    func fetchDelistedDetailArtwork(for appID: String) async {
+        #if DEBUG
+        if visualPreview { return }
+        #endif
+        guard let safeID = Self.sanitizedArtworkID(appID),
+              safeID.allSatisfy({ $0.isASCII && $0.isNumber }),
+              localArtwork(safeID) == nil,
+              let accountID = apple.activeID,
+              isOwned(safeID) else { return }
+        let key = "\(accountID)|\(safeID)"
+        guard !detailDelistedArtworkInFlight.contains(key) else { return }
+        detailDelistedArtworkInFlight.insert(key)
+        defer { detailDelistedArtworkInFlight.remove(key) }
+        if let iconURL = await apple.ticketArtworkURL(appID: safeID, useCache: settings.useSignerCache) {
+            guard !Task.isCancelled, apple.activeID == accountID else { return }
+            backfillRemoteArtwork(iconURL, for: safeID)
+            IconCache.prefetch([iconURL], size: 118, scope: "detail-\(safeID)")
+        }
+    }
+
     /// Results from local records or other regions can lack artwork; look it
-    /// up across storefronts (artwork is public even when the app is not
-    /// available to the signed-in account's region).
+    /// up across storefronts with tiered concurrency and incremental UI streaming
+    /// so a single delisted app never stalls healthy icons behind 14 serial lookups.
     private func fillMissingArtwork(searchID id: UUID, store context: StoreContext, accountCountry: String?) async {
         func local(_ apps: [StoreApp]) -> [StoreApp] {
             apps.map { app in
                 var app = app
-                if app.iconURL == nil { app.iconURL = localArtwork(app.id) }
+                if app.iconURL == nil { app.iconURL = localArtwork(app.id, bundleID: app.bundleID) }
                 return app
             }
         }
@@ -645,19 +1479,29 @@ final class ToolStore: ObservableObject {
         let missing = Array(Set((results + localResults)
             .filter { $0.iconURL == nil && !$0.id.isEmpty && $0.id.allSatisfy({ $0.isASCII && $0.isNumber }) }
             .map(\.id))).prefix(50)
-        guard !missing.isEmpty,
-              let icons = try? await StoreService.artwork(Array(missing), store: context, accountCountry: accountCountry),
-              !icons.isEmpty, searchID == id else { return }
-        func filled(_ apps: [StoreApp]) -> [StoreApp] {
-            apps.map { app in
-                var app = app
-                if app.iconURL == nil { app.iconURL = icons[app.id] }
-                return app
+        guard !missing.isEmpty else { return }
+        _ = try? await StoreService.artworkStreaming(
+            Array(missing),
+            store: context,
+            accountCountry: accountCountry,
+            onBatch: { [weak self] delta in
+                await MainActor.run {
+                    guard let self, self.searchID == id, !delta.isEmpty else { return }
+                    self.registerSharedArtwork(delta)
+                    func filled(_ apps: [StoreApp]) -> [StoreApp] {
+                        apps.map { app in
+                            var app = app
+                            if app.iconURL == nil { app.iconURL = delta[app.id] }
+                            return app
+                        }
+                    }
+                    self.publishSearchResults(primary: filled(self.results), secondary: filled(self.localResults))
+                    self.lastRemoteResults = filled(self.lastRemoteResults)
+                    self.lastLocalCandidates = filled(self.lastLocalCandidates)
+                    IconCache.prefetch(Array(delta.values), size: 64, scope: "search-delta")
+                }
             }
-        }
-        publishSearchResults(primary: filled(results), secondary: filled(localResults))
-        lastRemoteResults = filled(lastRemoteResults)
-        lastLocalCandidates = filled(lastLocalCandidates)
+        )
     }
 
     nonisolated private static func mergeNameEntries(_ entries: [AppNameEntry]) -> [AppNameEntry] {
@@ -904,8 +1748,14 @@ final class ToolStore: ObservableObject {
         guard id != lastAccountID else { return }
         accountSyncTask?.cancel()
         accountSyncTask = nil
-        ownedRefreshTask?.cancel()
-        ownedRefreshTask = nil
+        cancelOwnedRefresh()
+        silentVerificationTask?.cancel()
+        silentVerificationTask = nil
+        silentVerificationAccountID = nil
+        pendingVerificationRetries.removeAll()
+        pendingVerificationSheetRetries.removeAll()
+        verificationRequest = nil
+        loginPrompt = nil
         for task in prepareTasks.values { task.cancel() }
         prepareTasks.removeAll()
         prepareTokens.removeAll()
@@ -921,7 +1771,7 @@ final class ToolStore: ObservableObject {
             if let previous, apple.accounts.contains(where: { $0.id == previous }) { infoMessage = AppText.text("已退出登录") }
             return
         }
-        infoMessage = AppText.text("已切换到 \(account.name.isEmpty ? account.id : account.name)")
+        infoMessage = AppText.text("已切换到 \(account.displayName(order: settings.accountNameOrder))")
         let switchedID = id
         let storefrontCountry = StoreService.country(forStorefront: account.storeFront)
         let debounce = tabs.id == .accounts
@@ -963,6 +1813,33 @@ final class ToolStore: ObservableObject {
         lastRemoteResults = []; lastLocalCandidates = []; lastLocalAliases = [:]; resultsContext = nil
     }
     func isFavorite(_ app: StoreApp) -> Bool { favorites.contains { $0.id == app.id } }
+
+    /// Adds `app` to followed apps if not already followed. Returns `true` if newly followed.
+    func follow(_ app: StoreApp) async -> Bool {
+        await cacheLoadTask?.value
+        await favoriteTask?.value
+        guard favoritesStorageError == nil else {
+            errorMessage = favoritesStorageError
+            return false
+        }
+        guard !favorites.contains(where: { $0.id == app.id }) else { return false }
+        var next = favorites
+        next.insert(app, at: 0)
+        do {
+            try await saveCache(next, filename: Self.favoritesFilename)
+            favorites = next
+            updateLocalResults()
+        } catch {
+            errorMessage = AppText.text("关注保存失败：\(error.localizedDescription)")
+            return false
+        }
+        Task { await checkWatched(force: true) }
+        if settings.watchNotifications {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        return true
+    }
+
     func toggleFavorite(_ app: StoreApp) {
         let previous = favoriteTask
         favoriteTask = Task {
@@ -979,6 +1856,7 @@ final class ToolStore: ObservableObject {
         if following { next.insert(app, at: 0) } else { next.removeAll { $0.id == app.id } }
         do { try await saveCache(next, filename: "favorites.json"); favorites = next; updateLocalResults() }
         catch { errorMessage = AppText.text("关注保存失败：\(error.localizedDescription)"); return }
+        WidgetSnapshotBridge.shared.scheduleSync(reloadCommandCenter: false, reloadTFRadar: false, reloadWatchRadar: true)
         if following {
             // Start the record now, so price changes count from this moment.
             Task { await checkWatched(force: true) }
@@ -1124,13 +2002,15 @@ final class ToolStore: ObservableObject {
     func setWatchTarget(_ target: Double?, id: String, country: String) {
         let key = WatchRecord.key(id: id, country: country)
         guard watch[key] != nil else { return }
-        watch[key]?.target = target.flatMap { $0 > 0 ? $0 : nil }
+        watch[key]?.target = target.flatMap { ($0 > 0 && $0.isFinite && $0 <= 1_000_000_000) ? $0 : nil }
         persistWatch()
     }
 
     private func persistWatch() {
+        guard watchStorageError == nil else { return }
         let snapshot = watch
         cacheWrites.async { try? LocalResources.save(snapshot, filename: "watch.json") }
+        WidgetSnapshotBridge.shared.scheduleSync(reloadCommandCenter: false, reloadTFRadar: false, reloadWatchRadar: true)
     }
 
     /// One notification for the changes a background check found.
@@ -1150,6 +2030,12 @@ final class ToolStore: ObservableObject {
         content.body = lines.count > 4 ? shown + "\n" + AppText.text("等") : shown
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "watch-" + UUID().uuidString, content: content, trigger: nil))
+        WebhookNotificationService.dispatch(
+            event: .watch,
+            title: content.title,
+            body: content.body,
+            settings: settings
+        )
     }
 
     private func remember(_ term: String) {
@@ -1297,7 +2183,7 @@ final class ToolStore: ObservableObject {
             catch { firstError = firstError ?? error }
         }
         for item in tfItems {
-            TFProductIndex.shared.delete(item)
+            await TFProductIndex.shared.deleteAsync(item)
             removed += 1
         }
         if removed > 0 {
@@ -1446,7 +2332,12 @@ final class ToolStore: ObservableObject {
         if removalNotice { removalUndoNoticeID = notice.id }
     }
     private func persistHistory() {
-        if let data = try? JSONEncoder().encode(searchHistory) { LocalResources.defaults.set(data, forKey: LocalResources.searchHistory) }
+        let snapshot = searchHistory
+        cacheWrites.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                LocalResources.defaults.set(data, forKey: LocalResources.searchHistory)
+            }
+        }
     }
 
     func loadVersions(for app: StoreApp, force: Bool = false, official: Bool = false) async throws -> [AppVersion] {
@@ -1571,6 +2462,183 @@ final class ToolStore: ObservableObject {
         try await versions.clearCache()
         try await metadataStore.clearCache()
         officialVersionCache.removeAll()
+        fallbackArtworkEpoch &+= 1
+        fallbackArtwork.removeAll()
+        sharedArtworkPersistTask?.cancel()
+        sharedArtworkPersistTask = nil
+        sharedRemoteArtwork.removeAll()
+        failedArtworkVersionKeys.removeAll()
+        ownedArtworkAttempted.removeAll()
+        ownedFastTierExhausted.removeAll()
+        delistedArtworkAttempted.removeAll()
+        await IconCache.clearAllCaches()
+        await StoreService.ArtworkNegativeCache.shared.clear()
+        let dir = Self.fallbackArtworkDirectory
+        let indexFile = Self.sharedArtworkIndexFileURL
+        let queue = cacheWrites
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                let fm = FileManager()
+                try? fm.removeItem(at: dir)
+                try? fm.removeItem(at: indexFile)
+                continuation.resume()
+            }
+        }
+    }
+
+    func isOwned(_ appID: String) -> Bool {
+        ownedState.ownedIDSet.contains(appID)
+    }
+
+    struct CrossAccountOwnedBucket: Sendable {
+        let accountID: String
+        let accountName: String
+        let accountCountry: String?
+        let items: [OwnedApp]
+    }
+
+    struct CrossAccountOwnedMatch: Identifiable, Sendable {
+        var id: String { "\(accountID):\(app.id)" }
+        let accountID: String
+        let accountName: String
+        let accountCountry: String?
+        let app: OwnedApp
+    }
+
+    /// Returns other signed-in Apple accounts whose local Purchased cache contains `appID`.
+    /// O(accounts.count) pure in-memory hash lookup — zero disk I/O.
+    func otherAccountOwners(of appID: String) -> [AppleAccount] {
+        guard !appID.isEmpty else { return [] }
+        let activeID = apple.activeID
+        return apple.accounts.filter { account in
+            account.id != activeID
+                && !account.needsReauthentication
+                && (ownedIDSetByAccount[account.id]?.contains(appID) == true)
+        }
+    }
+
+    /// Finds the best signed-in Apple account for updating/downloading `appID`:
+    /// active account if it owns `appID`, else any signed-in account owning `appID`
+    /// (preferring one whose region matches `preferredCountry`), else a signed-in account in `preferredCountry`.
+    func preferredOwnerAccount(for appID: String, preferredCountry: String? = nil) -> AppleAccount? {
+        let targetCountry = preferredCountry?.uppercased()
+        if let active = apple.active, !active.needsReauthentication,
+           ownedIDSetByAccount[active.id]?.contains(appID) == true {
+            return active
+        }
+        let owners = apple.accounts.filter { !$0.needsReauthentication && ownedIDSetByAccount[$0.id]?.contains(appID) == true }
+        if let targetCountry,
+           let matchedCountryOwner = owners.first(where: { StoreService.country(forStorefront: $0.storeFront)?.uppercased() == targetCountry }) {
+            return matchedCountryOwner
+        }
+        if let firstOwner = owners.first { return firstOwner }
+        if let targetCountry,
+           let regionAccount = apple.accounts.first(where: {
+               !$0.needsReauthentication && StoreService.country(forStorefront: $0.storeFront)?.uppercased() == targetCountry
+           }) {
+            return regionAccount
+        }
+        return apple.active
+    }
+
+    /// Snapshot of all other accounts' cached Purchased lists for off-main-thread search in `PurchasedView`.
+    func otherAccountOwnedBuckets(excluding activeAccountID: String?) -> [CrossAccountOwnedBucket] {
+        let order = settings.accountNameOrder
+        return apple.accounts.compactMap { account in
+            guard account.id != activeAccountID,
+                  let items = ownedByAccount[account.id], !items.isEmpty else { return nil }
+            let country = StoreService.country(forStorefront: account.storeFront)
+            return CrossAccountOwnedBucket(
+                accountID: account.id,
+                accountName: account.displayName(order: order),
+                accountCountry: country,
+                items: items
+            )
+        }
+    }
+
+    /// All distinct storefront country codes across the user's signed-in Apple accounts (for multi-region update checks).
+    var signedInAccountCountries: [String] {
+        var seen = Set<String>()
+        var countries: [String] = []
+        if !watchCountry.isEmpty, seen.insert(watchCountry.uppercased()).inserted {
+            countries.append(watchCountry.uppercased())
+        }
+        for account in apple.accounts {
+            if let country = StoreService.country(forStorefront: account.storeFront)?.uppercased(),
+               !country.isEmpty, seen.insert(country).inserted {
+                countries.append(country)
+            }
+        }
+        return countries
+    }
+
+    /// When `settings.autoSelectAccountByRegion` is enabled and the active account belongs to
+    /// a different storefront than `country`, activates a signed-in matching-region account.
+    /// Returns the newly activated account if a switch happened.
+    @discardableResult
+    func autoSelectAccountForStorefrontIfEnabled(_ country: String? = nil) -> AppleAccount? {
+        guard settings.autoSelectAccountByRegion else { return nil }
+        let target = (country ?? settings.store.country).uppercased()
+        guard !target.isEmpty else { return nil }
+        if let active = apple.active, !active.needsReauthentication,
+           StoreService.country(forStorefront: active.storeFront)?.uppercased() == target {
+            return nil
+        }
+        guard let matching = apple.accounts.first(where: { account in
+            !account.needsReauthentication
+                && StoreService.country(forStorefront: account.storeFront)?.uppercased() == target
+        }) else {
+            return nil
+        }
+        apple.select(matching.id)
+        let flag = StoreRegions.flag(target)
+        let name = matching.displayName(order: settings.accountNameOrder)
+        infoMessage = AppText.text("已自动切换至 \(flag) \(name)")
+        return matching
+    }
+
+    /// Claims a free app's license into the active account's Purchased history without starting
+    /// a download. Returns `true` when newly added, or `false` if already owned.
+    func claimFreeAppLicense(_ app: StoreApp) async throws -> Bool {
+        guard app.isFree else {
+            throw ToolError.message(AppText.text("仅免费应用支持直接添加到已购项目"))
+        }
+        autoSelectAccountForStorefrontIfEnabled(settings.store.country)
+        guard let targetAccountID = apple.activeID else {
+            throw ToolError.message(AppText.text("请先在「账号」中登录 Apple 账号"))
+        }
+        let newlyClaimed = try await apple.claimFreeLicense(
+            appID: app.id,
+            store: settings.store,
+            useCache: settings.useSignerCache
+        )
+        invalidateOfficialVersionCache(for: app.id)
+        let entry = OwnedApp(
+            id: app.id,
+            bundleID: app.bundleID,
+            name: app.name,
+            version: app.version,
+            purchaseDate: Date(),
+            iconURL: app.iconURL
+        )
+        // Only persist back to `ownedByAccount` when this account has already loaded its
+        // full purchase history; otherwise keep `nil` so the Purchased tab still runs its
+        // initial full sync.
+        if var cachedOwned = ownedByAccount[targetAccountID] {
+            if !cachedOwned.contains(where: { $0.id == app.id }) {
+                cachedOwned.insert(entry, at: 0)
+                ownedByAccount[targetAccountID] = cachedOwned
+                if ownedStorageError == nil {
+                    let snapshot = ownedByAccount
+                    Task { try? await self.saveCache(snapshot, filename: LocalResources.ownedFilename) }
+                }
+            }
+        }
+        if apple.activeID == targetAccountID, !owned.contains(where: { $0.id == app.id }) {
+            owned.insert(entry, at: 0)
+        }
+        return newlyClaimed
     }
 
     func invalidateOfficialVersionCache(for appID: String) {
@@ -1590,17 +2658,21 @@ final class ToolStore: ObservableObject {
         }
         let asset = try await apple.asset(appID: app.id, versionID: nil, store: context,
                                           useCache: settings.useSignerCache, allowLicenseAcquisition: false)
+        if let ticketIcon = asset.app.iconURL {
+            backfillRemoteArtwork(ticketIcon, for: app.id)
+        }
         let third = context.platform == .iOS ? (try? await versions.thirdParty(app.id, sources: settings.versionSources, force: force)) ?? [] : []
         var names: [String: String] = [:]
         for item in third {
             names[item.id] = VersionService.preferredVersion(item.version, over: names[item.id] ?? AppVersion.unknown, rejectingID: item.id)
         }
-        let ids = asset.externalVersionIDs.isEmpty ? [asset.app.externalVersionID ?? ""] : Array(asset.externalVersionIDs.reversed())
-        let filteredIDs = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
-        let cachedMeta = await metadataStore.cached(filteredIDs.map {
-            VersionMetadataStore.key(platform: context.platform, appID: app.id, versionID: $0)
+        let appleIDs = asset.externalVersionIDs.isEmpty ? [asset.app.externalVersionID ?? ""] : Array(asset.externalVersionIDs.reversed())
+        let mergedEntries = Self.mergeOfficialAndThirdPartyVersions(appleIDs: appleIDs, thirdParty: third)
+        let cachedMeta = await metadataStore.cached(mergedEntries.map {
+            VersionMetadataStore.key(platform: context.platform, appID: app.id, versionID: $0.id)
         })
-        return filteredIDs.map { id in
+        return mergedEntries.map { entry in
+            let id = entry.id
             let metaKey = VersionMetadataStore.key(platform: context.platform, appID: app.id, versionID: id)
             let meta = cachedMeta[metaKey]
             let metaIsLegacyUnseparated = meta != nil && meta?.bundleShortVersion == nil &&
@@ -1615,8 +2687,41 @@ final class ToolStore: ObservableObject {
                     : [storeVersion, cachedVersion, thirdPartyVersion, ticketVersion],
                 rejectingID: id
             )
-            return AppVersion(id: id, version: known, source: "Apple")
+            return AppVersion(id: id, version: known, source: entry.source)
         }
+    }
+
+    /// Merges Apple's official version ID list with third-party historical IDs so
+    /// re-listed apps whose `softwareVersionExternalIdentifiers` were truncated by
+    /// Apple still expose pre-delisting versions to owned accounts.
+    nonisolated static func mergeOfficialAndThirdPartyVersions(
+        appleIDs: [String],
+        thirdParty: [AppVersion]
+    ) -> [(id: String, source: String)] {
+        var seen = Set<String>()
+        var official: [(id: String, source: String)] = []
+        official.reserveCapacity(appleIDs.count)
+        for raw in appleIDs {
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            official.append((id: id, source: "Apple"))
+        }
+        var extra: [(id: String, source: String)] = []
+        for item in thirdParty {
+            let id = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let src = item.source.trimmingCharacters(in: .whitespacesAndNewlines)
+            extra.append((id: id, source: src.isEmpty ? "Apple" : src))
+        }
+        guard !extra.isEmpty else { return official }
+        var indexed = (official + extra).enumerated().map { ($0.offset, $0.element) }
+        indexed.sort { lhs, rhs in
+            let lNum = UInt64(lhs.1.id)
+            let rNum = UInt64(rhs.1.id)
+            if let lNum, let rNum, lNum != rNum { return lNum > rNum }
+            return lhs.0 < rhs.0
+        }
+        return indexed.map(\.1)
     }
 
     func cachedVersionMetadata(app: StoreApp, versionIDs: [String]) async -> [String: VersionMetadata] {
@@ -1739,6 +2844,10 @@ final class ToolStore: ObservableObject {
         }
         await reconcileVersionNumber(platform: platform, appID: app.id, versionID: versionID,
                                      version: loaded.version, replaceStaleDotless: previousWasStale || knownWasStaleFallback)
+        if app.iconURL == nil, loaded.iconAvailable == true {
+            failedArtworkVersionKeys.remove(key)
+            promoteCachedVersionIconIfNeeded(appID: app.id, platform: platform, versionIDs: [versionID])
+        }
         return loaded
     }
 
@@ -1849,11 +2958,15 @@ final class ToolStore: ObservableObject {
         if visualPreview { return nil }
         #endif
         let platform = settings.store.platform
-        return await metadataStore.satisfiedCached(
+        let result = await metadataStore.satisfiedCached(
             VersionMetadataStore.key(platform: platform, appID: app.id, versionID: versionID),
             requiringPackageSize: platform.supportsIPA,
             requiringIcon: requiringIcon && platform.supportsIPA
         )
+        if app.iconURL == nil, result?.iconAvailable == true {
+            promoteCachedVersionIconIfNeeded(appID: app.id, platform: platform, versionIDs: [versionID])
+        }
+        return result
     }
 
     func cachedVersionImage(app: StoreApp, versionID: String) async -> UIImage? {
@@ -2013,6 +3126,7 @@ final class ToolStore: ObservableObject {
                     let key = DownloadTargetKey(appID: app.id, platform: targetPlatform, versionID: versionID ?? job.resolvedExternalVersionID)
                     runDownloadPreparation(
                         key: key,
+                        appName: app.name,
                         onRequireVerification: onRequireVerification,
                         onRequireReauthentication: onRequireReauthentication,
                         retry: {
@@ -2057,6 +3171,7 @@ final class ToolStore: ObservableObject {
         let key = DownloadTargetKey(appID: app.id, platform: targetPlatform, versionID: targetVersionID)
         runDownloadPreparation(
             key: key,
+            appName: app.name,
             onRequireVerification: onRequireVerification,
             onRequireReauthentication: onRequireReauthentication,
             retry: retryAction,
@@ -2080,6 +3195,7 @@ final class ToolStore: ObservableObject {
 
     private func runDownloadPreparation(
         key: DownloadTargetKey,
+        appName: String,
         onRequireVerification: (@MainActor () -> Void)?,
         onRequireReauthentication: (@MainActor (String?) -> Void)?,
         retry: @escaping @MainActor () -> Void,
@@ -2089,27 +3205,35 @@ final class ToolStore: ObservableObject {
         let token = UUID()
         prepareTokens[key] = token
         preparingDownloads.insert(key)
+        DownloadActivity.shared.beginPreparing(token: token, name: appName)
+        let actionAccountID = apple.activeID
         prepareTasks[key] = Task {
+            var retryAfterCleanup = false
             defer {
+                DownloadActivity.shared.endPreparing(token: token)
                 if prepareTokens[key] == token {
                     preparingDownloads.remove(key)
                     prepareTasks.removeValue(forKey: key)
                     prepareTokens.removeValue(forKey: key)
+                }
+                if retryAfterCleanup, apple.activeID == actionAccountID {
+                    Task { @MainActor in retry() }
                 }
             }
             do {
                 try await operation()
             } catch AppleLoginError.verificationRequired {
                 if let onRequireVerification { onRequireVerification() }
-                else { requestVerification(retry: retry) }
+                else {
+                    retryAfterCleanup = await performVerification(retry: retry, invokeRetryInline: false)
+                }
             } catch AppleAuthError.reauthenticationRequired {
                 if let onRequireReauthentication { onRequireReauthentication(apple.activeID) }
                 else { loginPrompt = LoginPrompt(accountID: apple.activeID, retry: retry) }
-            } catch is CancellationError { }
-            catch let regionError as AppleStorefrontDownloadError {
+            } catch let regionError as AppleStorefrontDownloadError {
                 presentStorefrontDownloadError(regionError, retry: retry)
-            }
-            catch {
+            } catch {
+                if Task.isCancelled || isCancellation(error) { return }
                 errorAction = nil
                 errorMessage = error.localizedDescription
             }
@@ -2145,8 +3269,10 @@ final class ToolStore: ObservableObject {
     }
 
     func startDownload(app: StoreApp, versionID: String?, marketingVersion: String? = nil, switchToDownloadsTab: Bool = false) async throws {
+        autoSelectAccountForStorefrontIfEnabled(settings.store.country)
+        let store = settings.store
         var asset = try await SAPSigner.$userInitiated.withValue(true) {
-            try await apple.asset(appID: app.id, versionID: versionID, store: settings.store, useCache: settings.useSignerCache)
+            try await apple.asset(appID: app.id, versionID: versionID, store: store, useCache: settings.useSignerCache)
         }
         // Apple DownloadDispatch often omits artwork even when the store
         // listing showed it. Do not lose that listing before enqueuing.
@@ -2163,7 +3289,7 @@ final class ToolStore: ObservableObject {
         if versionID == nil,
            let extID = asset.app.externalVersionID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !extID.isEmpty {
-            resolvedLatestVersionIDs["\(settings.store.platform.rawValue)|\(app.id)"] = extID
+            resolvedLatestVersionIDs["\(store.platform.rawValue)|\(app.id)"] = extID
         }
         // A delisted app's only artwork may arrive with the download itself.
         if let icon = asset.app.iconURL {
@@ -2229,11 +3355,18 @@ final class ToolStore: ObservableObject {
         }
         availableUpdates = updates
         updatesChecked = (Date(), keys)
+        WidgetSnapshotBridge.shared.scheduleSync(reloadCommandCenter: true, reloadTFRadar: false)
     }
 
     /// A newer iPadn release than the running one, when found.
-    @Published private(set) var appUpdate: AppRelease?
-    @Published private(set) var appUpdateChecking = false
+    private(set) var appUpdate: AppRelease? {
+        get { chrome.appUpdate }
+        set { chrome.appUpdate = newValue }
+    }
+    private(set) var appUpdateChecking: Bool {
+        get { chrome.appUpdateChecking }
+        set { chrome.appUpdateChecking = newValue }
+    }
     private(set) var appUpdateDiagnostic = "No update check attempted in this session."
 
     /// Automatic check cooldown (1 hour; manual checks bypass this).
@@ -2277,41 +3410,100 @@ final class ToolStore: ObservableObject {
 
     /// Notifies once per new iPadn version.
     func notifyAppUpdate() {
-        guard let release = appUpdate else { return }
+        guard settings.appUpdateNotifications, let release = appUpdate else { return }
         let key = "storage_appUpdateNotified"
         guard LocalResources.defaults.string(forKey: key) != release.version else { return }
         LocalResources.defaults.set(release.version, forKey: key)
         let content = UNMutableNotificationContent()
         content.title = AppText.text("iPadn \(release.version) 可以更新了")
-        content.body = AppText.text("打开 iPadn，在「设置」中查看更新内容并下载新版本。")
+        content.body = release.hasAnyPackage
+            ? AppText.text("打开 iPadn，在「设置」中查看更新内容并下载新版本。")
+            : AppText.text("打开 iPadn，在「设置」中查看更新内容并前往爱发电获取新版本。")
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "app-update-" + release.version, content: content, trigger: nil))
+        WebhookNotificationService.dispatch(
+            event: .appUpdate,
+            title: content.title,
+            body: content.body,
+            settings: settings
+        )
     }
 
-    /// Whether each purchase is still on sale in the account's storefront
-    /// (false: removed, but the account can still download it). Empty until checked.
-    @Published private(set) var ownedListed: [String: Bool] = [:]
-    @Published private(set) var checkingListings = false
+    /// Whether each purchase is still on sale in at least one storefront
+    /// (false: removed globally, but the account can still download it). Empty until checked.
+    private(set) var ownedListed: [String: Bool] {
+        get { ownedState.ownedListed }
+        set { ownedState.ownedListed = newValue }
+    }
+    /// Storefront country code where an app was found when it is NOT listed
+    /// in the active account's current storefront (only populated after a clean primary probe).
+    private(set) var ownedOtherRegionCountries: [String: String] {
+        get { ownedState.ownedOtherRegionCountries }
+        set { ownedState.ownedOtherRegionCountries = newValue }
+    }
+    private(set) var checkingListings: Bool {
+        get { ownedState.checkingListings }
+        set { ownedState.checkingListings = newValue }
+    }
 
-    /// Looks up every purchase in the account's storefront; returns how many
-    /// are no longer on sale, or nil when the lookup failed.
-    func checkOwnedListings() async -> Int? {
+    struct OwnedListingsCheckResult: Equatable, Sendable {
+        let delistedCount: Int
+        let otherRegionCount: Int
+    }
+
+    /// Looks up every purchase across the account's storefront and major storefronts
+    /// so cross-region purchases (after switching Apple ID regions) or rate-limited
+    /// chunks are never falsely flagged as delisted. Returns counts of globally
+    /// delisted and other-region-only apps, or nil when the lookup could not be verified.
+    func checkOwnedListings() async -> OwnedListingsCheckResult? {
         guard !owned.isEmpty, !checkingListings else { return nil }
         let accountID = apple.activeID
-        let country = watchCountry
+        let primary = watchCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let secondary = settings.store.country.uppercased()
         let ids = owned.map(\.id)
         checkingListings = true
         defer { checkingListings = false }
-        guard var found = try? await StoreService.lookup(ids: ids, country: country).apps else { return nil }
-        // The list lookup can leave out an app now and then: ask again for those.
-        let missing = ids.filter { found[$0] == nil }
-        if !missing.isEmpty {
-            guard let again = try? await StoreService.lookup(ids: missing, country: country).apps else { return nil }
-            found.merge(again) { first, _ in first }
+        let result = await StoreService.verifyOwnedListings(
+            ids: ids,
+            primaryCountry: primary,
+            secondaryCountry: secondary == primary ? nil : secondary
+        )
+        guard !Task.isCancelled, apple.activeID == accountID else { return nil }
+        guard result.anySucceeded else { return nil }
+        let verified = result.statuses
+        let hasUnverifiedOnly = !verified.values.contains(.delisted) && verified.values.contains(.inconclusive)
+        if hasUnverifiedOnly && !verified.values.contains(.listed) {
+            return nil
         }
-        guard apple.activeID == accountID else { return nil }
-        ownedListed = Dictionary(uniqueKeysWithValues: ids.map { ($0, found[$0] != nil) })
-        return ownedListed.values.filter { !$0 }.count
+        var updated: [String: Bool] = [:]
+        var otherRegions: [String: String] = [:]
+        updated.reserveCapacity(ids.count)
+        for id in ids {
+            switch verified[id] {
+            case .listed:
+                updated[id] = true
+                if result.primaryCleanlyProbed,
+                   let foundCountry = result.listedCountries[id],
+                   foundCountry != primary {
+                    otherRegions[id] = foundCountry
+                }
+            case .delisted:
+                updated[id] = false
+            case .inconclusive, nil:
+                break
+            }
+        }
+        ownedOtherRegionCountries = otherRegions
+        ownedListed = updated
+        if let accountID {
+            for id in visibleMissingOwnedArtwork where ownedListed[id] == false {
+                enqueueDelistedArtworkIfEligible(id, accountID: accountID)
+            }
+        }
+        return OwnedListingsCheckResult(
+            delistedCount: ownedListed.values.filter { !$0 }.count,
+            otherRegionCount: otherRegions.count
+        )
     }
 
     /// The purchase list as a CSV file for sharing.
@@ -2340,8 +3532,35 @@ final class ToolStore: ObservableObject {
         LocalResources.defaults.set(keptVersions, forKey: "storage_keptVersions")
     }
 
+    /// Synchronizes apps installed with "Block App Store Updates" into `keptVersions`
+    /// so iPadn will not nag about updates for apps the user explicitly froze.
+    func syncBlockedUpdateApps(_ installed: [NativeInstaller.InstalledApp]) {
+        let blocked = installed.filter(\.updatesBlocked)
+        guard !blocked.isEmpty else { return }
+        let blockedBundleIDs = Set(blocked.compactMap { $0.bundleID?.lowercased() }.filter { !$0.isEmpty })
+        let blockedStoreIDs = Set(blocked.compactMap(\.storeItemID).filter { !$0.isEmpty })
+        var changed = false
+        for job in downloads.jobs where job.status == .completed {
+            guard let key = job.updateKey, !job.storeVersion.isEmpty else { continue }
+            let bundleMatch = !job.app.bundleID.isEmpty && blockedBundleIDs.contains(job.app.bundleID.lowercased())
+            let idMatch = !job.app.id.isEmpty && blockedStoreIDs.contains(job.app.id)
+            guard bundleMatch || idMatch else { continue }
+            if keptVersions[key] != job.storeVersion {
+                keptVersions[key] = job.storeVersion
+                changed = true
+            }
+            if availableUpdates[key] != nil {
+                availableUpdates[key] = nil
+            }
+        }
+        if changed {
+            LocalResources.defaults.set(keptVersions, forKey: "storage_keptVersions")
+        }
+    }
+
     /// Notifies about updates found in the background, once per version.
     func notifyNewUpdates() {
+        guard settings.updateNotifications else { return }
         let key = "storage_notifiedUpdates"
         var notified = LocalResources.defaults.dictionary(forKey: key) as? [String: String] ?? [:]
         let fresh = availableUpdates.filter { notified[$0.key] != $0.value.version }
@@ -2355,6 +3574,12 @@ final class ToolStore: ObservableObject {
         content.body = AppText.text("\(list)。打开 iPadn 下载新版本。")
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "update-" + UUID().uuidString, content: content, trigger: nil))
+        WebhookNotificationService.dispatch(
+            event: .updates,
+            title: content.title,
+            body: content.body,
+            settings: settings
+        )
     }
 
     /// Downloads the store's current version of a finished download.
@@ -2426,17 +3651,19 @@ final class ToolStore: ObservableObject {
     /// Adds the latest version of several apps, one at a time. A problem
     /// that would repeat for every app (sign-in, the queue limit) stops the
     /// batch; anything else is reported per app.
-    func startDownloads(_ apps: [StoreApp], progress: @escaping (Int) -> Void) async -> (added: Int, failures: [String]) {
+    func startDownloads(_ apps: [StoreApp], platformOverride: AppPlatform? = nil, progress: @escaping (Int) -> Void) async -> (added: Int, failures: [String]) {
+        let effectivePlatform = platformOverride ?? settings.store.platform
+        let effectiveStore = StoreContext(country: settings.store.country, platform: effectivePlatform)
         var added = 0
         var failures: [String] = []
         for (index, app) in apps.enumerated() {
             if Task.isCancelled { break }
             do {
-                if settings.store.platform == .macOS {
+                if effectivePlatform == .macOS {
                     let offer = try await apple.macPackageOffer(app, useCache: settings.useSignerCache)
                     try downloads.enqueueOfficialMacPackage(offer, for: app)
                 } else {
-                    var asset = try await apple.asset(appID: app.id, versionID: nil, store: settings.store,
+                    var asset = try await apple.asset(appID: app.id, versionID: nil, store: effectiveStore,
                                                       useCache: settings.useSignerCache)
                     if asset.app.iconURL == nil { asset.app.iconURL = app.iconURL }
                     try downloads.enqueue(asset)
@@ -2449,7 +3676,7 @@ final class ToolStore: ObservableObject {
                 requestVerification { [weak self] in
                     Task { @MainActor in
                         guard let self else { return }
-                        let result = await self.startDownloads(remaining) { _ in }
+                        let result = await self.startDownloads(remaining, platformOverride: platformOverride) { _ in }
                         if result.added > 0 { self.infoMessage = AppText.text("已添加 \(result.added) 个下载任务") }
                         if !result.failures.isEmpty { self.errorMessage = result.failures.joined(separator: "\n") }
                     }
@@ -2464,6 +3691,73 @@ final class ToolStore: ObservableObject {
                 if error is DownloadQueueLimitError { break }
             }
             progress(index + 1)
+        }
+        return (added, failures)
+    }
+
+    /// Routes batch downloads (e.g. Installed Apps multi-region updates) through each app's
+    /// matching signed-in owner account & storefront, restoring the user's active account afterwards.
+    func startDownloadsRouted(
+        _ items: [(app: StoreApp, accountID: String?, country: String?)],
+        platformOverride: AppPlatform? = nil,
+        progress: @escaping (Int) -> Void
+    ) async -> (added: Int, failures: [String]) {
+        guard !items.isEmpty else { return (0, []) }
+        let effectivePlatform = platformOverride ?? settings.store.platform
+        let originalActiveID = apple.activeID
+        defer {
+            if let originalActiveID, apple.activeID != originalActiveID,
+               apple.accounts.contains(where: { $0.id == originalActiveID }) {
+                apple.select(originalActiveID)
+            }
+        }
+        // Group by resolved account ID so we switch accounts at most once per account.
+        var groupedOrder: [String] = []
+        var buckets: [String: [(app: StoreApp, country: String?)]] = [:]
+        for item in items {
+            let resolvedID = item.accountID ?? originalActiveID ?? ""
+            if buckets[resolvedID] == nil { groupedOrder.append(resolvedID) }
+            buckets[resolvedID, default: []].append((item.app, item.country))
+        }
+        var added = 0
+        var failures: [String] = []
+        var completed = 0
+        for accountID in groupedOrder {
+            if Task.isCancelled { break }
+            if !accountID.isEmpty, apple.activeID != accountID,
+               apple.accounts.contains(where: { $0.id == accountID && !$0.needsReauthentication }) {
+                apple.select(accountID)
+            }
+            for entry in (buckets[accountID] ?? []) {
+                if Task.isCancelled { break }
+                let country = entry.country?.uppercased() ?? settings.store.country
+                let effectiveStore = StoreContext(country: country, platform: effectivePlatform)
+                do {
+                    if effectivePlatform == .macOS {
+                        let offer = try await apple.macPackageOffer(entry.app, useCache: settings.useSignerCache)
+                        try downloads.enqueueOfficialMacPackage(offer, for: entry.app)
+                    } else {
+                        var asset = try await apple.asset(appID: entry.app.id, versionID: nil, store: effectiveStore,
+                                                          useCache: settings.useSignerCache)
+                        if asset.app.iconURL == nil { asset.app.iconURL = entry.app.iconURL }
+                        try downloads.enqueue(asset)
+                        invalidateOfficialVersionCache(for: entry.app.id)
+                    }
+                    added += 1
+                } catch AppleLoginError.verificationRequired {
+                    failures.append(AppText.text("\(entry.app.name.isEmpty ? entry.app.id : entry.app.name)：需要验证对应 Apple 账号，请切换账号后重试。"))
+                    break
+                } catch let error where error is AppleAuthError || error is AppleLoginError {
+                    failures.append(AppText.text("\(entry.app.name.isEmpty ? entry.app.id : entry.app.name)：对应 Apple 账号登录已失效。"))
+                    break
+                } catch {
+                    let message = error.localizedDescription
+                    failures.append(AppText.text("\(entry.app.name.isEmpty ? entry.app.id : entry.app.name)：\(message)"))
+                    if error is DownloadQueueLimitError { return (added, failures) }
+                }
+                completed += 1
+                progress(completed)
+            }
         }
         return (added, failures)
     }
@@ -2571,15 +3865,14 @@ final class ToolStore: ObservableObject {
             if ownedStorageError == nil {
                 var snapshot = ownedByAccount; snapshot[id] = mergedInitial
                 try await saveCache(snapshot, filename: LocalResources.ownedFilename)
-                guard ownedRefreshToken == token, accountRemoving == nil,
+                guard !Task.isCancelled, ownedRefreshToken == token, apple.activeID == id, accountRemoving == nil,
                       apple.accounts.contains(where: { $0.id == id }) else { return }
                 ownedByAccount[id] = mergedInitial
                 updateLocalResults()
                 ownedRevision = UUID()
             }
-        } catch is CancellationError {
-            return
         } catch {
+            if Task.isCancelled || isCancellation(error) { return }
             dmapError = error
         }
 
@@ -2628,7 +3921,7 @@ final class ToolStore: ObservableObject {
             guard ownedStorageError == nil else { ownedError = ownedStorageError; return }
             var snapshot = ownedByAccount; snapshot[id] = merged
             try await saveCache(snapshot, filename: LocalResources.ownedFilename)
-            guard ownedRefreshToken == token, accountRemoving == nil,
+            guard !Task.isCancelled, ownedRefreshToken == token, apple.activeID == id, accountRemoving == nil,
                   apple.accounts.contains(where: { $0.id == id }) else { return }
             ownedByAccount[id] = merged
             let completedAll = commerceResult.complete && (fullHistory || priorState?.completedFullSync == true || sinceYear == 2008)
@@ -2638,10 +3931,8 @@ final class ToolStore: ObservableObject {
             try? await saveCache(nextState, filename: LocalResources.ownedHistoryStateFilename)
             updateLocalResults()
             ownedRevision = UUID()
-        } catch is CancellationError {
-            return
         } catch AppleLoginError.verificationRequired {
-            guard ownedRefreshToken == token, apple.activeID == id else { return }
+            guard !Task.isCancelled, ownedRefreshToken == token, apple.activeID == id else { return }
             if fullHistory {
                 requestVerification { [weak self] in
                     Task { await self?.refreshOwned(fullHistory: true) }
@@ -2650,6 +3941,7 @@ final class ToolStore: ObservableObject {
                 ownedError = dmapError.localizedDescription
             }
         } catch {
+            if Task.isCancelled || isCancellation(error) { return }
             guard ownedRefreshToken == token, apple.activeID == id else { return }
             if let dmapError {
                 ownedError = dmapError.localizedDescription
@@ -2669,40 +3961,142 @@ final class ToolStore: ObservableObject {
         // independent of the search tab's platform or debounced country sync.
         let artworkContext = StoreContext(country: effectiveCountry, platform: .iOS)
         let revision = ownedRevision
-        // Each App ID is looked up once per storefront per launch: delisted apps never resolve,
-        // and repeating them on every visit would exceed the lookup rate limit.
-        let attemptKey: (String) -> String = { "\(effectiveCountry)|\($0)" }
-        let ids = owned.filter { $0.iconURL == nil && !ownedArtworkAttempted.contains(attemptKey($0.id)) }.map(\.id)
-        var consecutiveFailures = 0
-        var unsavedBatches = 0
-        func flushArtworkCacheIfNeeded() async {
-            guard unsavedBatches > 0, apple.activeID == account, ownedRevision == revision, accountRemoving == nil else { return }
-            unsavedBatches = 0
-            try? await saveCache(ownedByAccount, filename: LocalResources.ownedFilename)
+        let token = UUID()
+        ownedArtworkToken = token
+
+        // Phase 0: Instant zero-network fill from shared cross-account / catalog artwork index,
+        // plus immediate prefetch of first-screen owned icons.
+        var instantFilled = false
+        var patchedOwned = owned
+        for index in patchedOwned.indices where patchedOwned[index].iconURL == nil {
+            if let shared = sharedRemoteArtwork[patchedOwned[index].id] {
+                patchedOwned[index].iconURL = shared
+                instantFilled = true
+            }
         }
-        for offset in stride(from: 0, to: ids.count, by: 50) {
+        if instantFilled {
+            setOwnedArtworkOnly(patchedOwned)
+            ownedByAccount[account] = patchedOwned
+        }
+        let firstScreenURLs = owned.prefix(16).compactMap {
+            $0.iconURL ?? localArtwork($0.id, bundleID: $0.bundleID)
+        }
+        if !firstScreenURLs.isEmpty {
+            IconCache.prefetch(firstScreenURLs, size: 64, scope: "purchased")
+        }
+
+        // Prioritize visible missing items + top-of-list items first so the user never waits
+        // behind off-screen batches, then sweep remaining rows in background batches.
+        let attemptKey: (String) -> String = { "\(effectiveCountry)|\($0)" }
+        let allMissing = owned.filter {
+            $0.iconURL == nil && localArtwork($0.id, bundleID: $0.bundleID) == nil && !ownedArtworkAttempted.contains(attemptKey($0.id))
+        }.map(\.id)
+        guard !allMissing.isEmpty else {
+            if instantFilled, ownedByAccount[account] != nil {
+                let snapshot = ownedByAccount
+                try? await saveCache(snapshot, filename: LocalResources.ownedFilename)
+            }
+            return
+        }
+        let visibleFirst = allMissing.filter { visibleMissingOwnedArtwork.contains($0) }
+        let visibleSet = Set(visibleFirst)
+        let orderedIDs = visibleFirst + allMissing.filter { !visibleSet.contains($0) }
+
+        var consecutiveFailures = 0
+        var unsavedBatches = instantFilled ? 1 : 0
+        func flushArtworkCacheIfNeeded() async {
+            guard unsavedBatches > 0, ownedStorageError == nil, accountRemoving == nil,
+                  ownedByAccount[account] != nil else { return }
+            unsavedBatches = 0
+            let snapshot = ownedByAccount
+            try? await saveCache(snapshot, filename: LocalResources.ownedFilename)
+        }
+
+        // First batch is smaller (35) for snappy first-screen resolution; subsequent batches are 50.
+        var offset = 0
+        var batchIndex = 0
+        while offset < orderedIDs.count {
+            let chunkSize = batchIndex == 0 ? 35 : 50
+            let batch = Array(orderedIDs[offset..<min(offset + chunkSize, orderedIDs.count)])
+            offset += batch.count
+            batchIndex += 1
             do {
                 try Task.checkCancellation()
-                let batch = Array(ids[offset..<min(offset + 50, ids.count)])
-                let urls = try await StoreService.artwork(batch, store: artworkContext, accountCountry: accountCountry)
+                guard ownedArtworkToken == token else {
+                    await flushArtworkCacheIfNeeded()
+                    return
+                }
+                let outcome = try await StoreService.artworkStreaming(
+                    batch,
+                    store: artworkContext,
+                    accountCountry: accountCountry,
+                    onBatch: { [weak self] delta in
+                        await MainActor.run {
+                            guard let self,
+                                  self.ownedArtworkToken == token,
+                                  self.apple.activeID == account,
+                                  self.ownedRevision == revision,
+                                  self.accountRemoving == nil,
+                                  !delta.isEmpty else { return }
+                            self.registerSharedArtwork(delta)
+                            var updated = self.owned
+                            var changed = false
+                            for index in updated.indices {
+                                if updated[index].iconURL == nil, let url = delta[updated[index].id] {
+                                    updated[index].iconURL = url
+                                    changed = true
+                                }
+                            }
+                            if changed {
+                                self.setOwnedArtworkOnly(updated)
+                                self.ownedByAccount[account] = self.owned
+                            }
+                            IconCache.prefetch(Array(delta.values), size: 64, scope: "purchased-delta")
+                        }
+                    },
+                    onFastTierExhausted: { [weak self] stillMissing in
+                        await MainActor.run {
+                            guard let self,
+                                  self.ownedArtworkToken == token,
+                                  self.apple.activeID == account,
+                                  self.ownedRevision == revision,
+                                  self.accountRemoving == nil else { return }
+                            for missingID in stillMissing {
+                                self.ownedFastTierExhausted.insert(attemptKey(missingID))
+                                if self.visibleMissingOwnedArtwork.contains(missingID) {
+                                    self.enqueueDelistedArtworkIfEligible(missingID, accountID: account, prioritizeFront: true)
+                                }
+                            }
+                        }
+                    }
+                )
                 try Task.checkCancellation()
-                guard apple.activeID == account, ownedRevision == revision, accountRemoving == nil else { return }
+                guard ownedArtworkToken == token, apple.activeID == account, ownedRevision == revision, accountRemoving == nil else {
+                    await flushArtworkCacheIfNeeded()
+                    return
+                }
                 consecutiveFailures = 0
-                ownedArtworkAttempted.formUnion(batch.map(attemptKey))
-                if !urls.isEmpty {
-                    // Apply the batch in one update so the list re-renders once.
-                    var updated = owned
-                    for index in updated.indices { if let url = urls[updated[index].id] { updated[index].iconURL = url } }
-                    owned = updated
-                    ownedByAccount[account] = owned
+                if !outcome.rateLimited {
+                    ownedArtworkAttempted.formUnion(batch.map(attemptKey))
+                } else {
+                    ownedArtworkAttempted.formUnion(outcome.found.keys.map(attemptKey))
+                }
+                if !outcome.found.isEmpty {
                     unsavedBatches += 1
-                    if unsavedBatches >= 4 {
-                        try await saveCache(ownedByAccount, filename: LocalResources.ownedFilename)
+                    if unsavedBatches >= 3 {
+                        let snapshot = ownedByAccount
+                        try await saveCache(snapshot, filename: LocalResources.ownedFilename)
                         unsavedBatches = 0
                     }
                 }
-                // Keep the public lookup service below its documented request budget.
-                if offset + 50 < ids.count { try await Task.sleep(nanoseconds: 2_500_000_000) }
+                for missingID in batch where outcome.found[missingID] == nil && visibleMissingOwnedArtwork.contains(missingID) {
+                    enqueueDelistedArtworkIfEligible(missingID, accountID: account, prioritizeFront: true)
+                }
+                // Keep the public lookup service well below Apple's rate budget (back off longer on 429).
+                if offset < orderedIDs.count {
+                    let sleepNs: UInt64 = outcome.rateLimited ? 2_800_000_000 : 900_000_000
+                    try await Task.sleep(nanoseconds: sleepNs)
+                }
             } catch is CancellationError {
                 await flushArtworkCacheIfNeeded()
                 return
@@ -2721,6 +4115,224 @@ final class ToolStore: ObservableObject {
         await flushArtworkCacheIfNeeded()
     }
 
+    func noteVisibleMissingOwnedArtwork(_ appID: String) {
+        guard !appID.isEmpty, appID.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let accountID = apple.activeID,
+              ownedStorageError == nil, accountRemoving == nil else { return }
+        if let item = owned.first(where: { $0.id == appID }) {
+            if item.iconURL != nil || localArtwork(appID, bundleID: item.bundleID) != nil { return }
+        } else if localArtwork(appID) != nil {
+            return
+        }
+        visibleMissingOwnedArtwork.insert(appID)
+        let country = StoreService.country(forStorefront: apple.active?.storeFront ?? "") ?? settings.store.country
+        let publicAttemptKey = "\(country)|\(appID)"
+        if ownedArtworkAttempted.contains(publicAttemptKey)
+            || ownedFastTierExhausted.contains(publicAttemptKey)
+            || ownedListed[appID] == false {
+            enqueueDelistedArtworkIfEligible(appID, accountID: accountID, prioritizeFront: true)
+            return
+        }
+        // User scrolled rapidly to an unprobed section of a large purchase list:
+        // debounce 150ms and fast-probe visible rows in Tier 1 storefronts immediately
+        // instead of waiting behind off-screen batches.
+        visiblePublicLookupBuffer.insert(appID)
+        scheduleVisiblePublicArtworkProbe(accountID: accountID, country: country)
+    }
+
+    private func scheduleVisiblePublicArtworkProbe(accountID: String, country: String) {
+        let revision = ownedRevision
+        visiblePublicLookupTask?.cancel()
+        visiblePublicLookupTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+            guard let self, !Task.isCancelled,
+                  self.apple.activeID == accountID,
+                  self.ownedRevision == revision,
+                  self.accountRemoving == nil else { return }
+            let attemptKey: (String) -> String = { "\(country)|\($0)" }
+            let pending = Array(self.visiblePublicLookupBuffer.filter { id in
+                !self.ownedArtworkAttempted.contains(attemptKey(id))
+                && !self.ownedFastTierExhausted.contains(attemptKey(id))
+                && self.ownedListed[id] != false
+                && self.localArtwork(id) == nil
+                && self.owned.first(where: { $0.id == id })?.iconURL == nil
+            }.prefix(30))
+            self.visiblePublicLookupBuffer.removeAll()
+            guard !pending.isEmpty else { return }
+            let accountCountry = StoreService.country(forStorefront: self.apple.active?.storeFront ?? "")
+            let context = StoreContext(country: country, platform: .iOS)
+            _ = try? await StoreService.artworkStreaming(
+                pending,
+                store: context,
+                accountCountry: accountCountry,
+                fastCountriesOnly: true,
+                onBatch: { [weak self] delta in
+                    await MainActor.run {
+                        guard let self,
+                              self.apple.activeID == accountID,
+                              self.ownedRevision == revision,
+                              self.accountRemoving == nil,
+                              !delta.isEmpty else { return }
+                        self.registerSharedArtwork(delta)
+                        var updated = self.owned
+                        var changed = false
+                        for index in updated.indices {
+                            if updated[index].iconURL == nil, let url = delta[updated[index].id] {
+                                updated[index].iconURL = url
+                                changed = true
+                            }
+                        }
+                        if changed {
+                            self.setOwnedArtworkOnly(updated)
+                            self.ownedByAccount[accountID] = self.owned
+                        }
+                        IconCache.prefetch(Array(delta.values), size: 64, scope: "purchased-visible")
+                    }
+                },
+                onFastTierExhausted: { [weak self] stillMissing in
+                    await MainActor.run {
+                        guard let self,
+                              self.apple.activeID == accountID,
+                              self.ownedRevision == revision,
+                              self.accountRemoving == nil else { return }
+                        for missingID in stillMissing {
+                            self.ownedFastTierExhausted.insert(attemptKey(missingID))
+                            if self.visibleMissingOwnedArtwork.contains(missingID) {
+                                self.enqueueDelistedArtworkIfEligible(missingID, accountID: accountID, prioritizeFront: true)
+                            }
+                        }
+                    }
+                }
+            )
+            guard !Task.isCancelled, self.apple.activeID == accountID, self.ownedRevision == revision else { return }
+            if self.ownedStorageError == nil, self.accountRemoving == nil, self.ownedByAccount[accountID] != nil {
+                let snapshot = self.ownedByAccount
+                try? await self.saveCache(snapshot, filename: LocalResources.ownedFilename)
+            }
+        }
+    }
+
+    private func resetDelistedArtworkQueue() {
+        visiblePublicLookupTask?.cancel()
+        visiblePublicLookupTask = nil
+        visiblePublicLookupBuffer.removeAll()
+        delistedArtworkTask?.cancel()
+        delistedArtworkTask = nil
+        delistedArtworkQueue.removeAll()
+        delistedArtworkQueued.removeAll()
+        visibleMissingOwnedArtwork.removeAll()
+        delistedArtworkBudgetUsed = 0
+    }
+
+    private func enqueueDelistedArtworkIfEligible(_ appID: String, accountID: String, prioritizeFront: Bool = false) {
+        let country = StoreService.country(forStorefront: apple.active?.storeFront ?? "") ?? settings.store.country
+        let publicAttemptKey = "\(country)|\(appID)"
+        guard ownedArtworkAttempted.contains(publicAttemptKey)
+            || ownedFastTierExhausted.contains(publicAttemptKey)
+            || ownedListed[appID] == false else { return }
+        let ticketKey = "\(accountID)|\(appID)"
+        guard !delistedArtworkAttempted.contains(ticketKey) else { return }
+        if delistedArtworkQueued.contains(ticketKey) {
+            // Promote freshly scrolled-into-view items to the front of the queue (viewport-first LIFO).
+            if prioritizeFront, let idx = delistedArtworkQueue.firstIndex(of: appID), idx > 0 {
+                delistedArtworkQueue.remove(at: idx)
+                delistedArtworkQueue.insert(appID, at: 0)
+            }
+            return
+        }
+        guard delistedArtworkBudgetUsed + delistedArtworkQueue.count < Self.delistedArtworkSessionBudget else { return }
+        delistedArtworkQueued.insert(ticketKey)
+        if prioritizeFront {
+            delistedArtworkQueue.insert(appID, at: 0)
+        } else {
+            delistedArtworkQueue.append(appID)
+        }
+        startDelistedArtworkWorkerIfNeeded()
+    }
+
+    private func popNextDelistedArtwork(accountID: String, revision: UUID) -> String? {
+        while !delistedArtworkQueue.isEmpty {
+            guard apple.activeID == accountID,
+                  ownedRevision == revision,
+                  accountRemoving == nil,
+                  delistedArtworkBudgetUsed < Self.delistedArtworkSessionBudget else { return nil }
+            let appID = delistedArtworkQueue.removeFirst()
+            let ticketKey = "\(accountID)|\(appID)"
+            delistedArtworkQueued.remove(ticketKey)
+            guard !delistedArtworkAttempted.contains(ticketKey) else { continue }
+            if let existing = owned.first(where: { $0.id == appID }),
+               existing.iconURL != nil || localArtwork(appID, bundleID: existing.bundleID) != nil {
+                delistedArtworkAttempted.insert(ticketKey)
+                continue
+            } else if localArtwork(appID) != nil {
+                delistedArtworkAttempted.insert(ticketKey)
+                continue
+            }
+            delistedArtworkAttempted.insert(ticketKey)
+            delistedArtworkBudgetUsed += 1
+            return appID
+        }
+        return nil
+    }
+
+    private func startDelistedArtworkWorkerIfNeeded() {
+        guard delistedArtworkTask == nil, !delistedArtworkQueue.isEmpty else { return }
+        guard let accountID = apple.activeID else { return }
+        let revision = ownedRevision
+        let useCache = settings.useSignerCache
+        let appleRef = apple
+        delistedArtworkTask = Task { @MainActor [weak self] in
+            defer { self?.delistedArtworkTask = nil }
+            var consecutiveFailures = 0
+            let maxWorkers = 2
+            await withTaskGroup(of: (String, URL?).self) { group in
+                var inFlight = 0
+                while inFlight < maxWorkers, !Task.isCancelled,
+                      let nextID = self?.popNextDelistedArtwork(accountID: accountID, revision: revision) {
+                    inFlight += 1
+                    group.addTask {
+                        let url = await appleRef.ticketArtworkURL(appID: nextID, useCache: useCache)
+                        return (nextID, url)
+                    }
+                }
+                while let (appID, iconURL) = await group.next() {
+                    inFlight -= 1
+                    guard let self, !Task.isCancelled,
+                          self.apple.activeID == accountID,
+                          self.ownedRevision == revision else {
+                        group.cancelAll()
+                        return
+                    }
+                    if let iconURL {
+                        consecutiveFailures = 0
+                        self.backfillRemoteArtwork(iconURL, for: appID)
+                        IconCache.prefetch([iconURL], size: 64, scope: "delisted-warm")
+                    } else {
+                        consecutiveFailures += 1
+                        if consecutiveFailures >= 4 {
+                            self.delistedArtworkQueue.removeAll()
+                            self.delistedArtworkQueued.removeAll()
+                            group.cancelAll()
+                            return
+                        }
+                    }
+                    if !self.delistedArtworkQueue.isEmpty {
+                        let delayNs: UInt64 = consecutiveFailures > 0 ? 750_000_000 : 200_000_000
+                        try? await Task.sleep(nanoseconds: delayNs)
+                    }
+                    while inFlight < maxWorkers, !Task.isCancelled, consecutiveFailures < 4,
+                          let nextID = self.popNextDelistedArtwork(accountID: accountID, revision: revision) {
+                        inFlight += 1
+                        group.addTask {
+                            let url = await appleRef.ticketArtworkURL(appID: nextID, useCache: useCache)
+                            return (nextID, url)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func deleteAccount(_ id: String) async throws {
         guard !cacheLoading else { throw ToolError.message(AppText.text("正在载入本地记录，请稍后重试")) }
         guard accountRemoving == nil else { throw ToolError.message(AppText.text("正在移除账号，请稍后重试")) }
@@ -2728,8 +4340,8 @@ final class ToolStore: ObservableObject {
         accountRemoving = id
         defer { accountRemoving = nil }
         if apple.activeID == id {
-            ownedRefreshTask?.cancel()
-            ownedRefreshTask = nil
+            cancelOwnedRefresh()
+            resetDelistedArtworkQueue()
         }
         let removingDsid = apple.accounts.first(where: { $0.id == id })?.dsid ?? ""
         var next = ownedByAccount; next.removeValue(forKey: id)
@@ -2740,6 +4352,7 @@ final class ToolStore: ObservableObject {
             throw error
         }
         ownedByAccount.removeValue(forKey: id)
+        AccountAvatarStore.shared.remove(for: id)
         if ownedHistoryState.removeValue(forKey: id) != nil {
             try? await saveCache(ownedHistoryState, filename: LocalResources.ownedHistoryStateFilename)
         }
@@ -2750,8 +4363,24 @@ final class ToolStore: ObservableObject {
     }
 
     func receiveExternalURL(_ url: URL) {
+        let key = url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+        let now = Date().timeIntervalSinceReferenceDate
+        if let last = lastExternalURL, last.path == key, now - last.time < 2.0 {
+            return
+        }
+        lastExternalURL = (key, now)
+
         if AppLock.shared.locked && AppLock.method != .unavailable {
-            pendingExternalURL = url
+            let duplicate = pendingExternalURLs.contains { entry in
+                (entry.url.isFileURL ? entry.url.standardizedFileURL.path : entry.url.absoluteString) == key
+            }
+            guard !duplicate else { return }
+            if pendingExternalURLs.count >= 32 {
+                let evicted = pendingExternalURLs.removeFirst()
+                if evicted.scoped { evicted.url.stopAccessingSecurityScopedResource() }
+            }
+            let scoped = url.isFileURL ? url.startAccessingSecurityScopedResource() : false
+            pendingExternalURLs.append((url: url, scoped: scoped))
             return
         }
         handleURL(url)
@@ -2759,9 +4388,30 @@ final class ToolStore: ObservableObject {
 
     func flushPendingExternalURL() {
         guard !AppLock.shared.locked || AppLock.method == .unavailable,
-              let url = pendingExternalURL else { return }
-        pendingExternalURL = nil
-        handleURL(url)
+              !pendingExternalURLs.isEmpty else { return }
+        let queued = pendingExternalURLs
+        pendingExternalURLs.removeAll()
+        for entry in queued {
+            handleURL(entry.url, releaseExternalScope: entry.scoped)
+        }
+    }
+
+    /// Scans `Documents/Inbox` for files copied by iOS via Share / Open-In when
+    /// `.onOpenURL` was missed (e.g. cold launch or sideloaded launch handoffs).
+    func importPendingInboxFiles() {
+        guard !LocalResources.isPreview,
+              !AppLock.shared.locked || AppLock.method == .unavailable else { return }
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: inbox,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ), !items.isEmpty else { return }
+        for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            receiveExternalURL(item)
+        }
     }
 
     func confirmExternalDownload(_ prompt: ExternalDownloadPrompt) {
@@ -2775,29 +4425,166 @@ final class ToolStore: ObservableObject {
         }
     }
 
-    func handleURL(_ url: URL) {
+    func confirmExternalPairing(_ prompt: ExternalPairingPrompt) {
+        externalPairingPrompt = nil
+        do {
+            let kind = try NativeInstaller.importPairingFile(prompt.data)
+            pairingFileRevision &+= 1
+            infoMessage = kind == .classic
+                ? AppText.text("已导入经典配对文件（Wi-Fi 或个人热点免回环直连可用），可前往「安装设置」点按「检查通道与连接」。")
+                : AppText.text("已导入远程配对文件。请先开启内置回环或连接本机回环，再点按「检查通道与连接」。")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func handleURL(_ url: URL, releaseExternalScope: Bool = false) {
         if url.isFileURL {
+            let normalizedPath = url.standardizedFileURL.path
+            guard inFlightInboxPaths.insert(normalizedPath).inserted else {
+                if releaseExternalScope { url.stopAccessingSecurityScopedResource() }
+                return
+            }
+            let ext = url.pathExtension.lowercased()
+            let pairingExts: Set<String> = ["plist", "rppairing", "mobiledevicepairing", "pairing"]
+            let isPackageExt = ["ipa", "zip"].contains(ext)
+            if pairingExts.contains(ext) || (!isPackageExt && ext.isEmpty) {
+                let filename = url.lastPathComponent
+                Task { @MainActor [weak self] in
+                    defer {
+                        self?.inFlightInboxPaths.remove(normalizedPath)
+                        if releaseExternalScope { url.stopAccessingSecurityScopedResource() }
+                        DocumentImportReader.cleanupImportedCopyIfTemporary(url)
+                    }
+                    do {
+                        let data = try await Task.detached(priority: .userInitiated) {
+                            try DocumentImportReader.readData(
+                                from: url,
+                                maxBytes: 64 * 1024,
+                                tooLargeError: ToolError.message(AppText.text("这不是有效的配对文件。"))
+                            )
+                        }.value
+                        let kind = try NativeInstaller.validatePairingFile(data)
+                        if NativeInstaller.hasPairingFile(of: kind) {
+                            self?.externalPairingPrompt = ExternalPairingPrompt(filename: filename, data: data)
+                        } else {
+                            try NativeInstaller.importPairingFile(data)
+                            self?.pairingFileRevision &+= 1
+                            self?.infoMessage = kind == .classic
+                                ? AppText.text("已导入经典配对文件（Wi-Fi 或个人热点免回环直连可用），可前往「安装设置」点按「检查通道与连接」。")
+                                : AppText.text("已导入远程配对文件。请先开启内置回环或连接本机回环，再点按「检查通道与连接」。")
+                        }
+                    } catch {
+                        self?.errorMessage = error.localizedDescription
+                    }
+                }
+                return
+            }
             selectTab(.downloads)
-            Task { do { try await downloads.importFile(url) } catch { errorMessage = error.localizedDescription } }
-        } else if url.scheme == "ipadn" {
+            Task { @MainActor [weak self] in
+                defer {
+                    self?.inFlightInboxPaths.remove(normalizedPath)
+                    if releaseExternalScope { url.stopAccessingSecurityScopedResource() }
+                    DocumentImportReader.cleanupImportedCopyIfTemporary(url)
+                }
+                guard let self else { return }
+                do { try await self.downloads.importFile(url) }
+                catch { self.errorMessage = error.localizedDescription }
+            }
+        } else if url.scheme?.lowercased() == "ipadn" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let items = components?.queryItems ?? []
-            if url.host == "open", let value = items.first(where: { $0.name == "tab" })?.value {
-                // Widget shortcuts: support semantic TabIDs and legacy 0..3 indices.
-                let legacyOrder: [TabID] = [.search, .downloads, .purchased, .accounts]
-                if let id = TabID(rawValue: value), tabOrder.contains(id) {
-                    selectTab(id)
-                } else if let target = Int(value), legacyOrder.indices.contains(target) {
-                    selectTab(legacyOrder[target])
+            let host = (url.host ?? "").lowercased()
+
+            if host == "clipboard" {
+                let raw = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else {
+                    selectTab(.search)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        NotificationCenter.default.post(name: .iPadnFocusSearch, object: nil)
+                    }
+                    infoMessage = AppText.text("剪贴板为空，已打开搜索。")
+                    return
                 }
-                if items.contains(where: { $0.name == "check" && $0.value == "updates" }) {
-                    Task { await checkForUpdates(force: true) }
+                if let tfCode = Self.extractPublicTFCode(from: raw) {
+                    openTestFlightInvite(code: tfCode)
+                    return
                 }
-            } else if let id = items.first(where: { $0.name == "id" })?.value { selectTab(.search); search(id) }
+                if let parsed = URL(string: raw),
+                   parsed.scheme?.lowercased() == "https",
+                   let parsedHost = parsed.host, !parsedHost.isEmpty,
+                   !DownloadManager.isLoopbackHost(parsedHost),
+                   parsed.user == nil, parsed.password == nil,
+                   ["ipa", "zip"].contains(parsed.pathExtension.lowercased()) {
+                    selectTab(.downloads)
+                    externalDownloadPrompt = ExternalDownloadPrompt(url: parsed)
+                    return
+                }
+                selectTab(.search)
+                search(raw)
+                return
+            }
+
+            if host == "tf-join" {
+                let rawCode = items.first(where: { $0.name == "code" })?.value ?? ""
+                openTestFlightInvite(code: Self.extractPublicTFCode(from: rawCode))
+                return
+            }
+
+            if host == "app", let id = items.first(where: { $0.name == "id" })?.value, !id.isEmpty {
+                selectTab(.search)
+                search(id)
+                return
+            }
+
+            if host == "open" {
+                if let route = items.first(where: { $0.name == "route" })?.value?.lowercased() {
+                    switch route {
+                    case "installed":
+                        selectTab(.accounts)
+                        accountNav.setRoutes([.installedApps])
+                    case "testflight":
+                        selectTab(.accounts)
+                        accountNav.setRoutes([.testFlight])
+                    case "tf-invites":
+                        selectTab(.accounts)
+                        accountNav.setRoutes([.testFlight, .testFlightInvites])
+                    case "installation":
+                        selectTab(.accounts)
+                        accountNav.setRoutes([.installation])
+                        if items.contains(where: { $0.name == "toggleLoopback" && $0.value == "1" }) {
+                            toggleBuiltInLoopbackFromDeepLink()
+                        }
+                    default:
+                        break
+                    }
+                    return
+                }
+                if let value = items.first(where: { $0.name == "tab" })?.value {
+                    // Widget shortcuts: support semantic TabIDs and legacy 0..3 indices.
+                    let legacyOrder: [TabID] = [.search, .downloads, .purchased, .accounts]
+                    if let id = TabID(rawValue: value), tabOrder.contains(id) {
+                        selectTab(id)
+                    } else if let target = Int(value), legacyOrder.indices.contains(target) {
+                        selectTab(legacyOrder[target])
+                    }
+                    if items.contains(where: { $0.name == "focus" && $0.value == "1" }) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            NotificationCenter.default.post(name: .iPadnFocusSearch, object: nil)
+                        }
+                    }
+                    if items.contains(where: { $0.name == "check" && $0.value == "updates" }) {
+                        Task { await checkForUpdates(force: true) }
+                    }
+                    return
+                }
+            }
+
+            if let id = items.first(where: { $0.name == "id" })?.value { selectTab(.search); search(id) }
             else if let address = items.first(where: { $0.name == "url" })?.value {
                 let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard let download = URL(string: trimmed),
-                      download.scheme == "https",
+                      download.scheme?.lowercased() == "https",
                       let host = download.host, !host.isEmpty,
                       !DownloadManager.isLoopbackHost(host),
                       download.user == nil, download.password == nil else {
@@ -2806,17 +4593,87 @@ final class ToolStore: ObservableObject {
                 }
                 externalDownloadPrompt = ExternalDownloadPrompt(url: download)
             }
-        } else if url.host == "apps.apple.com" { selectTab(.search); search(url.absoluteString) }
+        } else if url.scheme?.lowercased() == "https", url.host?.lowercased() == "apps.apple.com" {
+            selectTab(.search); search(url.absoluteString)
+        }
+    }
+
+    private func openTestFlightInvite(code: String?) {
+        selectTab(.accounts)
+        accountNav.setRoutes([.testFlight, .testFlightInvites])
+        if let code, !code.isEmpty {
+            pendingTFInviteCode = code
+        }
+    }
+
+    private func toggleBuiltInLoopbackFromDeepLink() {
+        guard NativeInstaller.isSystemVersionSupported, BuiltInLoopbackManager.isSupported else { return }
+        Task { @MainActor [weak self] in
+            let loopback = BuiltInLoopbackManager.shared
+            await loopback.refreshStatus()
+            if loopback.isConnected || loopback.isTransitioning {
+                loopback.stop()
+                self?.infoMessage = AppText.text("已关闭内置回环")
+            } else {
+                let ok = await loopback.startAndWait()
+                if ok {
+                    self?.infoMessage = AppText.text("已开启内置回环")
+                } else if let err = loopback.lastError, !err.isEmpty {
+                    self?.errorMessage = err
+                }
+            }
+            WidgetSnapshotBridge.shared.scheduleSync(reloadCommandCenter: true, reloadTFRadar: false, immediate: true)
+        }
+    }
+
+    private static func extractPublicTFCode(from raw: String) -> String? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\/", with: "/")
+        guard !normalized.isEmpty else { return nil }
+        if let regex = try? NSRegularExpression(
+            pattern: #"testflight\.apple\.com/join/([A-Za-z0-9]{6,12})"#,
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+            if let match = regex.firstMatch(in: normalized, options: [], range: range),
+               let codeRange = Range(match.range(at: 1), in: normalized) {
+                return String(normalized[codeRange])
+            }
+        }
+        if normalized.count >= 6 && normalized.count <= 12,
+           normalized.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+           normalized.contains(where: { $0.isASCII && $0.isLetter }) {
+            return normalized
+        }
+        return nil
+    }
+
+    func sweepTemporaryBackups(maxAge: TimeInterval = 0) {
+        TemporaryExportSweeper.sweepStaleFiles(maxAge: maxAge)
     }
 
     /// Writes settings, followed apps with their price records, kept
     /// versions, recent searches, full Apple account sessions (including cookies/tokens/passwords),
     /// device GUID, and StoreProof records to a file (optionally password-encrypted with AES-256-GCM).
     func exportBackup(password: String? = nil) throws -> URL {
+        let backup = buildBackupPayload()
+        return try Self.writeBackupFile(backup, password: password)
+    }
+
+    func exportBackupAsync(password: String? = nil) async throws -> URL {
+        let backup = buildBackupPayload()
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.writeBackupFile(backup, password: password)
+        }.value
+    }
+
+    private func buildBackupPayload() -> AppBackup {
         let flushedAccounts = apple.flushedAccountsForBackup()
         let sessions = AccountBackupService.sessions(from: flushedAccounts)
         let proofs = StoreProofStore.load().filter { !$0.value.identifier.isEmpty }
-        let backup = AppBackup(
+        let avatars = AccountAvatarStore.shared.exportEncodedAvatars(for: flushedAccounts.map(\.id))
+        return AppBackup(
             settings: settings,
             favorites: favorites,
             watch: watch,
@@ -2825,8 +4682,12 @@ final class ToolStore: ObservableObject {
             accountSessions: sessions.isEmpty ? nil : sessions,
             preferredActiveAccountID: sessions.isEmpty ? nil : apple.activeID,
             deviceGUID: apple.guid,
-            storeProofRecords: proofs.isEmpty ? nil : proofs
+            storeProofRecords: proofs.isEmpty ? nil : proofs,
+            accountAvatars: avatars.isEmpty ? nil : avatars
         )
+    }
+
+    nonisolated private static func writeBackupFile(_ backup: AppBackup, password: String?) throws -> URL {
         let plainData = try backup.encoded()
         let outputData: Data
         if let password, !password.isEmpty {
@@ -2841,31 +4702,61 @@ final class ToolStore: ObservableObject {
         return url
     }
 
-    func previewBackup(data: Data) throws -> BackupInspectResult {
-        guard data.count <= AccountProfileBackup.maxImportBytes else {
-            throw AccountBackupError.fileTooLarge
-        }
-        if EncryptedBackupEnvelope.isEncryptedEnvelope(data) {
-            return .needsPassword(data)
-        }
-        return .ready(try inspectPlainBackup(data: data, wasEncrypted: false))
+    func previewBackup(data rawData: Data) throws -> BackupInspectResult {
+        try Self.previewBackupOffActor(data: rawData, existingAccounts: apple.accounts)
+    }
+
+    func previewBackupAsync(data rawData: Data) async throws -> BackupInspectResult {
+        let existingAccounts = apple.accounts
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.previewBackupOffActor(data: rawData, existingAccounts: existingAccounts)
+        }.value
     }
 
     func decryptAndPreviewBackup(data: Data, password: String) throws -> UnifiedBackupPreview {
-        let decrypted = try BackupCrypto.decrypt(data, password: password)
-        return try inspectPlainBackup(data: decrypted, wasEncrypted: true)
+        try Self.decryptAndPreviewBackupOffActor(data: data, password: password, existingAccounts: apple.accounts)
     }
 
-    private func inspectPlainBackup(data: Data, wasEncrypted: Bool) throws -> UnifiedBackupPreview {
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (object["schema"] as? String) == AccountProfileBackup.schemaIdentifier {
-            let legacyAccounts = try AccountBackupService.preview(data: data, existing: apple.accounts)
-            let entries = legacyAccounts.backup.accounts.map(AccountSessionEntry.init(from:))
-            let split = AccountBackupService.partition(entries, existing: apple.accounts)
+    func decryptAndPreviewBackupAsync(data: Data, password: String) async throws -> UnifiedBackupPreview {
+        let existingAccounts = apple.accounts
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.decryptAndPreviewBackupOffActor(data: data, password: password, existingAccounts: existingAccounts)
+        }.value
+    }
+
+    nonisolated private static func previewBackupOffActor(data rawData: Data, existingAccounts: [AppleAccount]) throws -> BackupInspectResult {
+        let data = AccountProfileBackup.stripUTF8BOM(from: rawData)
+        guard data.count <= AccountProfileBackup.maxImportBytes else {
+            throw AccountBackupError.fileTooLarge
+        }
+        let topLevel = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if (topLevel?["schema"] as? String) == EncryptedBackupEnvelope.schemaIdentifier {
+            return .needsPassword(data)
+        }
+        return .ready(try inspectPlainBackupOffActor(data: data, topLevel: topLevel, wasEncrypted: false, existingAccounts: existingAccounts))
+    }
+
+    nonisolated private static func decryptAndPreviewBackupOffActor(data: Data, password: String, existingAccounts: [AppleAccount]) throws -> UnifiedBackupPreview {
+        let decrypted = try BackupCrypto.decrypt(data, password: password)
+        let stripped = AccountProfileBackup.stripUTF8BOM(from: decrypted)
+        let topLevel = try? JSONSerialization.jsonObject(with: stripped) as? [String: Any]
+        return try inspectPlainBackupOffActor(data: stripped, topLevel: topLevel, wasEncrypted: true, existingAccounts: existingAccounts)
+    }
+
+    nonisolated private static func inspectPlainBackupOffActor(
+        data: Data,
+        topLevel: [String: Any]?,
+        wasEncrypted: Bool,
+        existingAccounts: [AppleAccount]
+    ) throws -> UnifiedBackupPreview {
+        if (topLevel?["schema"] as? String) == AccountProfileBackup.schemaIdentifier {
+            let legacyBackup = try AccountProfileBackup.decode(data)
+            let entries = legacyBackup.accounts.map(AccountSessionEntry.init(from:))
+            let split = AccountBackupService.partition(entries, existing: existingAccounts)
             return UnifiedBackupPreview(
                 data: data,
                 source: .legacyAccountsOnly,
-                created: legacyAccounts.backup.created,
+                created: legacyBackup.created,
                 favoritesCount: 0,
                 accountEntries: entries,
                 newAccountEntries: split.new,
@@ -2877,7 +4768,7 @@ final class ToolStore: ObservableObject {
         }
         let backup = try AppBackup.decode(data)
         let entries = backup.effectiveAccountEntries
-        let split = AccountBackupService.partition(entries, existing: apple.accounts)
+        let split = AccountBackupService.partition(entries, existing: existingAccounts)
         return UnifiedBackupPreview(
             data: data,
             source: .unified,
@@ -2892,17 +4783,30 @@ final class ToolStore: ObservableObject {
         )
     }
 
+    private enum DecodedBackupPayload {
+        case legacy(AccountProfileBackup)
+        case unified(AppBackup)
+    }
+
     /// Replaces settings, merges followed apps/watches/kept versions/searches, and
     /// restores Apple accounts (with cookies/tokens/passwords when present), device GUID, and StoreProofs.
     func importBackup(
-        _ data: Data,
+        _ rawData: Data,
         accountPolicy: AccountBackupConflictPolicy = .skipExisting,
         restoreDeviceIdentity: Bool = true
     ) async throws {
         await cacheLoadTask?.value
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (object["schema"] as? String) == AccountProfileBackup.schemaIdentifier {
-            let legacy = try AccountProfileBackup.decode(data)
+        let decoded = try await Task.detached(priority: .userInitiated) { () -> DecodedBackupPayload in
+            let data = AccountProfileBackup.stripUTF8BOM(from: rawData)
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (object["schema"] as? String) == AccountProfileBackup.schemaIdentifier {
+                return .legacy(try AccountProfileBackup.decode(data))
+            }
+            return .unified(try AppBackup.decode(data))
+        }.value
+        let backup: AppBackup
+        switch decoded {
+        case .legacy(let legacy):
             let outcome = try apple.importAccountBackup(
                 entries: legacy.accounts.map(AccountSessionEntry.init(from:)),
                 preferredActiveID: legacy.preferredActiveID,
@@ -2911,8 +4815,9 @@ final class ToolStore: ObservableObject {
             )
             infoMessage = Self.accountImportMessage(outcome, includedSettings: false)
             return
+        case .unified(let unified):
+            backup = unified
         }
-        let backup = try AppBackup.decode(data)
         if let storageError = favoritesStorageError {
             throw ToolError.message(storageError)
         }
@@ -2979,6 +4884,13 @@ final class ToolStore: ObservableObject {
             }
             return true
         }
+        if let avatars = backup.accountAvatars, !avatars.isEmpty {
+            let knownAccountKeys = Set(apple.accounts.map { AppleAccount.normalizedIdentifier($0.id) })
+            let filteredAvatars = avatars.filter { knownAccountKeys.contains(AppleAccount.normalizedIdentifier($0.key)) }
+            if !filteredAvatars.isEmpty {
+                await AccountAvatarStore.shared.importEncodedAvatars(filteredAvatars, overwriteExisting: accountPolicy == .overwriteExisting)
+            }
+        }
         settings = restoredSettings
         updateLocalResults()
         if let accountOutcome {
@@ -3042,51 +4954,78 @@ final class ToolStore: ObservableObject {
         UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: diagnosticsText()]], options: [.localOnly: true])
         infoMessage = AppText.text("已复制到剪贴板")
     }
+    var redactionSecrets: [String] {
+        var collected: [String] = []
+        var seen = Set<String>()
+        func add(_ value: String) {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 4, seen.insert(trimmed).inserted else { return }
+            collected.append(trimmed)
+        }
+        func addCookies(_ header: String) {
+            add(header)
+            for part in header.split(separator: ";") {
+                let pair = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let eq = pair.firstIndex(of: "=") {
+                    add(String(pair[pair.index(after: eq)...]))
+                } else {
+                    add(pair)
+                }
+            }
+        }
+        for account in apple.accounts {
+            add(account.id)
+            add(account.dsid)
+            add(account.password)
+            add(account.passwordToken)
+            addCookies(account.cookie)
+        }
+        for liveCookie in apple.liveCookieStringsForRedaction {
+            addCookies(liveCookie)
+        }
+        #if canImport(TestFlightKit)
+        for account in apple.accounts {
+            if let session = TFSessionStore.load(dsid: account.dsid, email: account.id) {
+                add(session.dsid)
+                add(session.email)
+                add(session.sessionID)
+                add(session.accountID)
+                for (key, value) in session.baseHeaders {
+                    let lower = key.lowercased()
+                    if lower.contains("amd") || lower.contains("token") || lower.contains("cookie")
+                        || lower.contains("auth") || lower.contains("dsid") || lower.contains("session")
+                        || lower.contains("digest") || lower.contains("srl") || lower.contains("-md") {
+                        add(value)
+                    }
+                }
+            }
+        }
+        #endif
+        return collected
+    }
+
     func diagnosticsText() -> String {
-        let secrets = apple.accounts.flatMap { [$0.id, $0.dsid, $0.password, $0.passwordToken] }.filter { $0.count >= 4 }
-        func cleanLines(_ raw: String) -> String {
-            raw.components(separatedBy: .newlines)
-                .map { DiagnosticRedactor.sanitize($0, secrets: secrets) }
-                .joined(separator: "\n")
+        let secrets = redactionSecrets
+        func cleanBlock(_ raw: String) -> String {
+            DiagnosticRedactor.sanitize(raw, secrets: secrets)
         }
-        let installLog = InstallLog.shared.text.isEmpty ? "(empty)" : cleanLines(InstallLog.shared.text)
-        var lines: [String] = []
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        lines.append("iPadn " + version)
-        lines.append("Platform: \(settings.store.platform.title)")
-        lines.append("Region: \(settings.store.country)")
-        lines.append("Jobs: \(downloads.jobs.count)")
-        lines.append("Concurrent limit: \(settings.maxConcurrentDownloads)")
-        lines.append("Version sources: \(settings.versionSources.filter(\.enabled).count)")
-        let taskStates = downloads.jobs.map { "\($0.id.uuidString.prefix(8)): \($0.status.rawValue)" }.joined(separator: ", ")
-        lines.append("Task states: " + taskStates)
-        let installation: String
-        if settings.nativeInstallation {
-            installation = "native"
-        } else if settings.automaticInstallation {
-            installation = "one-tap"
-        } else if settings.localInstallation {
-            installation = "local certificate"
-        } else {
-            installation = "proxy"
-        }
-        lines.append("Installation: " + installation)
-        let nativeInstaller = NativeInstaller.isAvailable ? "linked" : "not linked"
-        let pairingFile = NativeInstaller.hasPairingFile ? "yes" : "no"
-        lines.append("Native installer: " + nativeInstaller + ", pairing file: " + pairingFile)
-        lines.append("Runs inside LiveContainer: " + (InstallLog.insideLiveContainer ? "yes" : "no"))
-        lines.append("Proxy or VPN on: " + (LocalHostRecord.proxyOrVPNActive ? "yes" : "no"))
-        lines.append("iOS " + UIDevice.current.systemVersion)
-        lines.append("Last login (metadata only):")
-        lines.append(cleanLines(apple.loginDiagnostic))
-        lines.append("Last update check (metadata only):")
-        lines.append(cleanLines(appUpdateDiagnostic))
-        lines.append("Recent request failures (metadata only):")
-        lines.append(cleanLines(RequestFailureLog.text))
-        lines.append("Installation server log:")
-        lines.append(installLog)
-        lines.append("Contains no credentials, cookies, Apple account names or download URLs.")
-        return lines.joined(separator: "\n")
+        let installLog = InstallLog.shared.text.isEmpty ? "(empty)" : cleanBlock(InstallLog.shared.text)
+        return [
+            "iPadn " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""), "Platform: \(settings.store.platform.title)", "Region: \(settings.store.country)",
+            "Jobs: \(downloads.jobs.count)", "Concurrent limit: \(settings.maxConcurrentDownloads)",
+            "Version sources: \(settings.versionSources.filter(\.enabled).count)",
+            "Task states: " + downloads.jobs.map { "\($0.id.uuidString.prefix(8)): \($0.status.rawValue)" }.joined(separator: ", "),
+            "Installation: " + (settings.nativeInstallation ? "native" : settings.automaticInstallation ? "one-tap" : settings.localInstallation ? "local certificate" : "proxy"),
+            "Native installer: " + (NativeInstaller.isAvailable ? "linked" : "not linked") + ", pairing file: " + (NativeInstaller.hasPairingFile ? "yes" : "no"),
+            "Runs inside LiveContainer: " + (InstallLog.insideLiveContainer ? "yes" : "no"),
+            "Proxy or VPN on: " + (LocalHostRecord.proxyOrVPNActive ? "yes" : "no"),
+            "iOS " + UIDevice.current.systemVersion,
+            "Last login (metadata only):", cleanBlock(apple.loginDiagnostic),
+            "Last update check (metadata only):", cleanBlock(appUpdateDiagnostic),
+            "Recent request failures (metadata only):", cleanBlock(RequestFailureLog.text),
+            "Installation server log:", installLog,
+            "Contains no credentials, cookies, Apple account names or download URLs."
+        ].joined(separator: "\n")
     }
 }
 

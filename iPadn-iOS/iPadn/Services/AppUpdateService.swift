@@ -75,6 +75,8 @@ struct AppRelease: Codable, Equatable {
 
 enum AppUpdateService {
     static let repository = "mengangs/ipadn"
+    static let metadataBranch = "updates"
+    static let afdianURL = URL(string: "https://afdian.com/a/mengangs")!
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
@@ -98,12 +100,15 @@ enum AppUpdateService {
         }
     }
 
-    /// API first, then the public release feed. Diagnostics contain metadata only.
+    /// Lightweight metadata-only manifest on the `updates` branch (no direct IPA links):
+    /// GitHub Raw first, then jsDelivr CDN (reachable directly in mainland China),
+    /// then GitHub Contents API. Diagnostics contain metadata only.
     @MainActor
     static func latest(session: URLSession = .shared, report: (String) -> Void = { _ in }) async -> AppRelease? {
         let sources = [
-            ("api", "https://api.github.com/repos/\(repository)/releases/latest", "application/vnd.github+json"),
-            ("feed", "https://github.com/\(repository)/releases.atom", "application/atom+xml")
+            ("raw", "https://raw.githubusercontent.com/\(repository)/\(metadataBranch)/version.json", "application/json"),
+            ("cdn", "https://cdn.jsdelivr.net/gh/\(repository)@\(metadataBranch)/version.json", "application/json"),
+            ("api", "https://api.github.com/repos/\(repository)/contents/version.json?ref=\(metadataBranch)", "application/vnd.github.raw+json")
         ]
         var diagnostics: [String] = []
         for (source, address, accept) in sources {
@@ -120,7 +125,7 @@ enum AppUpdateService {
                 if response.statusCode == 429 || response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" {
                     metadata += "; rate-limited=true"
                 }
-                if response.statusCode == 200, let release = source == "api" ? parse(data) : AppReleaseFeed.parse(data) {
+                if response.statusCode == 200, let release = parse(data) {
                     diagnostics.append(metadata + "; result=valid")
                     report(diagnostics.joined(separator: "\n"))
                     return release
@@ -142,26 +147,97 @@ enum AppUpdateService {
         return lower.contains("-lite.") || lower.contains("-lite-")
     }
 
-    static func parse(_ data: Data) -> AppRelease? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["draft"] as? Bool != true, json["prerelease"] as? Bool != true,
-              let tag = json["tag_name"] as? String,
-              let page = (json["html_url"] as? String).flatMap(URL.init(string:)) else { return nil }
-        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        guard version.first?.isNumber == true else { return nil }
+    private static let isoLock = NSLock()
+    private static let isoFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let isoStandard: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static func parseISO8601(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let date = try? Date(raw, strategy: .iso8601) { return date }
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        if let date = isoFractional.date(from: raw) { return date }
+        return isoStandard.date(from: raw)
+    }
+
+    private static let versionRegex = try? NSRegularExpression(
+        pattern: #"^[0-9]+(\.[0-9]+){1,3}(?:-[A-Za-z0-9.]+)?$"#
+    )
+
+    private static func isValidVersion(_ version: String) -> Bool {
+        guard !version.isEmpty, version.count <= 48,
+              !version.contains("/"), !version.contains("\\"), !version.contains("..") else { return false }
+        let range = NSRange(version.startIndex..., in: version)
+        return versionRegex?.firstMatch(in: version, range: range) != nil
+    }
+
+    private static func safeHTTPSURL(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw),
+              url.scheme?.lowercased() == "https", url.host != nil else { return nil }
+        return url
+    }
+
+    static func parse(_ data: Data, allowBase64Envelope: Bool = true) -> AppRelease? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        // GitHub Contents API JSON wrapper fallback when raw Accept header is ignored (at most 1 layer).
+        if allowBase64Envelope,
+           json["encoding"] as? String == "base64",
+           let encoded = json["content"] as? String,
+           let decoded = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters) {
+            return parse(decoded, allowBase64Envelope: false)
+        }
+        guard json["draft"] as? Bool != true, json["prerelease"] as? Bool != true else { return nil }
+
+        // Lightweight metadata manifest (`updates/version.json`) with no direct IPA URLs.
+        if let rawVersion = json["version"] as? String {
+            let trimmed = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            let version = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
+            guard isValidVersion(version) else { return nil }
+            let pageString = (json["page"] as? String) ?? (json["html_url"] as? String)
+            guard let page = safeHTTPSURL(pageString) else { return nil }
+            let rawNotes = (json["notes"] as? String) ?? (json["body"] as? String) ?? ""
+            let published = parseISO8601(json["published_at"] as? String)
+            return AppRelease(
+                version: version,
+                notes: notes(rawNotes),
+                page: page,
+                package: nil,
+                packageSize: 0,
+                litePackage: nil,
+                litePackageSize: 0,
+                published: published
+            )
+        }
+
+        // Legacy GitHub Releases API JSON format.
+        guard let tag = json["tag_name"] as? String,
+              let page = safeHTTPSURL(json["html_url"] as? String) else { return nil }
+        let trimmedTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = trimmedTag.hasPrefix("v") || trimmedTag.hasPrefix("V") ? String(trimmedTag.dropFirst()) : trimmedTag
+        guard isValidVersion(version) else { return nil }
         let assets = json["assets"] as? [[String: Any]] ?? []
         let ipas = assets.filter { ($0["name"] as? String)?.lowercased().hasSuffix(".ipa") == true }
         let standard = ipas.first { !isLiteAssetName($0["name"] as? String ?? "") }
         let lite = ipas.first { isLiteAssetName($0["name"] as? String ?? "") }
-        let published = (json["published_at"] as? String).flatMap { try? Date($0, strategy: .iso8601) }
+        let published = parseISO8601(json["published_at"] as? String)
+        let standardURL = safeHTTPSURL(standard?["browser_download_url"] as? String)
+        let liteURL = safeHTTPSURL(lite?["browser_download_url"] as? String)
         return AppRelease(
             version: version,
             notes: notes(json["body"] as? String ?? ""),
             page: page,
-            package: (standard?["browser_download_url"] as? String).flatMap(URL.init(string:)),
-            packageSize: (standard?["size"] as? NSNumber)?.int64Value ?? 0,
-            litePackage: (lite?["browser_download_url"] as? String).flatMap(URL.init(string:)),
-            litePackageSize: (lite?["size"] as? NSNumber)?.int64Value ?? 0,
+            package: standardURL,
+            packageSize: standardURL != nil ? ((standard?["size"] as? NSNumber)?.int64Value ?? 0) : 0,
+            litePackage: liteURL,
+            litePackageSize: liteURL != nil ? ((lite?["size"] as? NSNumber)?.int64Value ?? 0) : 0,
             published: published
         )
     }

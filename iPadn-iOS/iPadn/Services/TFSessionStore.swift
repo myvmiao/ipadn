@@ -49,6 +49,15 @@ enum TFSessionStore {
 
     // MARK: - Keychain Sessions (keyed by dsid)
 
+    private static let cacheLock = NSLock()
+    private static var cachedSessions: [String: StoredTFSession]?
+
+    static func invalidateSessionCache() {
+        cacheLock.lock()
+        cachedSessions = nil
+        cacheLock.unlock()
+    }
+
     private static func query() -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -58,19 +67,35 @@ enum TFSessionStore {
     }
 
     private static func loadAll() -> [String: StoredTFSession] {
+        cacheLock.lock()
+        if let cached = cachedSessions {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         var request = query()
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data,
-              let decoded = try? JSONDecoder().decode([String: StoredTFSession].self, from: data) else {
-            return [:]
+        let decoded: [String: StoredTFSession]
+        if status == errSecSuccess, let data = result as? Data,
+           let map = try? JSONDecoder().decode([String: StoredTFSession].self, from: data) {
+            decoded = map
+        } else {
+            decoded = [:]
         }
+        cacheLock.lock()
+        cachedSessions = decoded
+        cacheLock.unlock()
         return decoded
     }
 
     private static func saveAll(_ map: [String: StoredTFSession]) {
+        cacheLock.lock()
+        cachedSessions = map
+        cacheLock.unlock()
         guard let data = try? JSONEncoder().encode(map) else { return }
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -97,6 +122,57 @@ enum TFSessionStore {
             updatedAt: Date()
         )
         saveAll(map)
+        syncWidgetSession(map[session.dsid])
+    }
+
+    // MARK: - Shared Widget Extension Active Session Mirror (No Password / No PET / No Cookies)
+
+    private static let widgetSessionService = "app.local.iPadn.widget-tf-session"
+    private static let widgetSessionAccount = "active-tf-session-v1"
+
+    /// Mirrors the currently active `StoredTFSession` into Keychain under a stable service name
+    /// readable by `iPadnLiveActivity.appex` for zero-launch one-tap TestFlight join.
+    /// Stores zero passwords, zero PETs, and zero cookies (cookies stay in `AccountScope`).
+    static func syncWidgetSession(_ stored: StoredTFSession?) {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: widgetSessionService,
+            kSecAttrAccount as String: widgetSessionAccount,
+        ]
+        guard let stored, let data = try? JSONEncoder().encode(stored) else {
+            _ = SecItemDelete(baseQuery as CFDictionary)
+            return
+        }
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var addItem = baseQuery
+            attrs.forEach { addItem[$0.key] = $0.value }
+            _ = SecItemAdd(addItem as CFDictionary, nil)
+        }
+    }
+
+    /// Picks the best currently active persisted TF session (with valid `AccountScope` cookie jar)
+    /// and syncs it to the widget Keychain mirror. Returns `true` when direct widget join is ready.
+    @discardableResult
+    static func syncBestSessionForWidget(preferredDSID: String? = nil) -> Bool {
+        let all = loadAll()
+        let chosen: StoredTFSession?
+        if let dsid = preferredDSID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !dsid.isEmpty,
+           let direct = all[dsid],
+           AccountScope.cookies(for: direct.dsid) != nil {
+            chosen = direct
+        } else {
+            chosen = all.values
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .first { AccountScope.cookies(for: $0.dsid) != nil }
+        }
+        syncWidgetSession(chosen)
+        return chosen != nil
     }
 
     static func load(dsid: String, email: String = "") -> StoredTFSession? {

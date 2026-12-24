@@ -310,7 +310,12 @@ struct ZipDirectory {
         var eocd: Int?
         var index = tail.count - 22
         while index >= 0 {
-            if tail.le32(index) == 0x06054B50 { eocd = index; break }
+            if tail.le32(index) == 0x06054B50,
+               let commentLength = tail.le16(index + 20),
+               index + 22 + Int(commentLength) == tail.count {
+                eocd = index
+                break
+            }
             index -= 1
         }
         guard let eocd, eocd + 22 <= tail.count,
@@ -331,6 +336,7 @@ struct ZipDirectory {
         guard let directory = FileSlices.read(handle, at: UInt64(cdOffset), count: cdSize) else { return nil }
 
         var parsed: [ZipEntry] = []
+        var sawZip64 = false
         var cursor = 0
         for _ in 0..<Int(entryCount) {
             guard cursor + 46 <= directory.count, directory.le32(cursor) == 0x02014B50,
@@ -345,7 +351,9 @@ struct ZipDirectory {
             guard nameStart + Int(nameLength) <= directory.count else { break }
             let nameData = directory.subdata(in: nameStart..<(nameStart + Int(nameLength)))
             let name = String(data: nameData, encoding: .utf8) ?? ""
-            if compressed != 0xFFFF_FFFF && localOffset != 0xFFFF_FFFF {
+            if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                sawZip64 = true
+            } else {
                 parsed.append(ZipEntry(name: name, method: method,
                                        compressedSize: UInt64(compressed),
                                        uncompressedSize: UInt64(uncompressed),
@@ -353,8 +361,8 @@ struct ZipDirectory {
             }
             cursor = nameStart + Int(nameLength) + Int(extraLength) + Int(commentLength)
         }
-        self.isZip64 = false
-        self.entries = parsed
+        self.isZip64 = sawZip64
+        self.entries = sawZip64 ? [] : parsed
     }
 
     func reader(for entry: ZipEntry) -> InflatingReader? {
